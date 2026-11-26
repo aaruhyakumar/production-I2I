@@ -5,6 +5,7 @@
 
 import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl } from './api.js?v=20261119_v11';
 import { DocumentScanner, DEFAULT_QUALITY_FALLBACK } from './scanner.js?v=20261116_bug07';
+import { realtimeManager } from './realtime.js?v=20261125_rt_fix';
 
 
 // DOM Selector Utility
@@ -38,8 +39,22 @@ const state = {
   qualityWarningsBypassed: [],
   offlineQueueLength: 0,   // Phase 4: encrypted offline scan count
   missingApprovedOverride: false,
-  torchSupported: false
+  torchSupported: false,
+  reviewDirty: false,
+  isExtracting: false,
+  draftRecordId: null
 };
+
+function _generateUuidV4() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
 
 const templateCache = new Map();
 const urlParams = (typeof window !== 'undefined' && window.location) ? new URLSearchParams(window.location.search) : null;
@@ -186,7 +201,20 @@ export function go(screenId, isBack = false) {
 }
 
 export function goBack() {
-  if (state.screen === 'review' && state.activeRecord?.id) {
+  if (state.isExtracting) {
+    const leaveBusy = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm('Upload or AI extraction is still in progress. Leave this screen anyway?')
+      : true;
+    if (!leaveBusy) return false;
+  }
+  if (state.currentScreen === 'review' && state.reviewDirty) {
+    const discard = typeof window !== 'undefined' && typeof window.confirm === 'function'
+      ? window.confirm('Discard changes?\n\nOK = Discard · Cancel = Keep editing')
+      : true;
+    if (!discard) return false;
+    state.reviewDirty = false;
+  }
+  if ((state.currentScreen === 'review' || state.screen === 'review') && state.activeRecord?.id) {
     api.unlockRecord(state.activeRecord.id, state.doctorName || 'Attending Physician').catch(() => { });
   }
   if (state.screenHistory && state.screenHistory.length > 0) {
@@ -195,6 +223,7 @@ export function goBack() {
   } else {
     go('home', true);
   }
+  return true;
 }
 
 export function toggleFrame() {
@@ -329,7 +358,7 @@ export async function login() {
     localStorage.removeItem('clinic_community_code');
     localStorage.removeItem('clinic_community_name');
     if (window.supabaseClient?.auth) {
-      try {
+    try {
         window.supabaseClient.auth.signOut().catch(() => { });
       } catch (_) { }
     }
@@ -631,6 +660,7 @@ export async function register() {
 }
 
 export function logout() {
+  realtimeManager.unsubscribe();
   localStorage.removeItem('auth_token');
   localStorage.removeItem('supabase_access_token');
   localStorage.removeItem('refresh_token');
@@ -640,12 +670,14 @@ export function logout() {
   localStorage.removeItem('clinic_doctor_pin');
   localStorage.removeItem('clinic_community_code');
   localStorage.removeItem('clinic_community_name');
+  localStorage.removeItem('clinic_community_id');
   if (window.supabaseClient?.auth) {
     try {
       window.supabaseClient.auth.signOut().catch(() => { });
     } catch (_) { }
   }
   state.user = null;
+  state.selectedCampId = null;
   state.doctorProfile = null;
   state.doctorName = 'Physician';
   state.role = 'doctor';
@@ -801,7 +833,7 @@ export async function openCommunityModal() {
 
     const activeName = localStorage.getItem('clinic_community_name') || 'No Active Workspace';
     const activeCode = localStorage.getItem('clinic_community_code') || 'None';
-    const roleLabel = state.role === 'doctor' ? 'Doctor' : 'User';
+    const roleLabel = (state.role === 'community_admin' || getCurrentUserRole() === 'community_admin') ? 'Community Admin' : 'Worker';
 
     if ($('comm-active-name')) $('comm-active-name').textContent = activeName;
     if ($('comm-active-code')) $('comm-active-code').textContent = activeCode;
@@ -838,7 +870,7 @@ export function switchCommunityTab(tab) {
   if (createPanel) createPanel.style.display = (tab === 'create') ? 'block' : 'none';
 
   if (tab === 'create') {
-    const isDoc = (state.role === 'doctor');
+    const isDoc = (state.role === 'community_admin' || getCurrentUserRole() === 'community_admin');
     const restricted = $('comm-create-restricted');
     const formWrap = $('comm-create-form-wrap');
     if (restricted) restricted.style.display = isDoc ? 'none' : 'block';
@@ -881,7 +913,7 @@ export async function verifyCommunityCode() {
       const badgeEl = $('comm-preview-badge');
 
       const commName = inviteData.community_name || inviteData.name || `Community Workspace`;
-      const roleName = (inviteData.role === 'doctor' || inviteData.role_id === 'doctor') ? 'Doctor / Physician' : 'User';
+      const roleName = (inviteData.role === 'community_admin' || inviteData.role_id === 'community_admin') ? 'Community Admin' : 'Worker';
       const organizer = inviteData.community_creator_name || inviteData.created_by || 'Clinic Lead';
       const requiresApproval = !!(inviteData.requires_admin_approval || inviteData.will_require_approval);
 
@@ -1023,8 +1055,8 @@ export async function declineCommunityInvite() {
 }
 
 export async function createCommunity() {
-  if (state.role !== 'doctor') {
-    toast('Only verified Doctors may create community workspaces.', true);
+  if (state.role !== 'community_admin' && getCurrentUserRole() !== 'community_admin') {
+    toast('Only Community Administrators may create community workspaces.', true);
     return;
   }
 
@@ -1406,6 +1438,12 @@ export async function renderHome() {
       state.selectedCampId = state.camps[0].id;
     }
 
+    // Subscribe to live camp updates if community and camp are active
+    const activeCommunityId = localStorage.getItem('clinic_community_id');
+    if (state.selectedCampId && activeCommunityId) {
+      realtimeManager.subscribeToCamp(state.selectedCampId, activeCommunityId);
+    }
+
     // Update AI Indicator Chip & Telemetry Engine Badge
     const aiChip = $('ai-chip');
     if (statusRes) {
@@ -1495,24 +1533,24 @@ export async function renderHome() {
 
 export function getCurrentUserRole() {
   const token = localStorage.getItem('auth_token');
-  if (!token) return 'doctor';
+  if (!token) return null;
   try {
     const parts = token.split('.');
     if (parts.length === 3) {
       const payload = JSON.parse(atob(parts[1]));
-      const role = (payload.app_metadata?.role || payload.role || '').toLowerCase();
-      if (role === 'worker' || role === 'field_worker') return 'field_worker';
-      if (role === 'admin' || role === 'superuser') return 'admin';
-      return 'doctor';
+      const role = (payload.app_metadata?.role || payload.app_role || (payload.role !== 'authenticated' ? payload.role : '') || '').toLowerCase();
+      if (role === 'worker') return 'worker';
+      if (role === 'community_admin') return 'community_admin';
+      return null;
     }
   } catch (e) { }
-  return 'doctor';
+  return null;
 }
 
 export function applyRoleBasedUI() {
   const role = getCurrentUserRole();
-  const isWorker = role === 'field_worker';
-  const isAdmin = role === 'admin';
+  const isWorker = role === 'worker';
+  const isAdmin = role === 'community_admin';
 
   // Home Screen toggling (Rule 4.7)
   const workerSection = $('worker-home-section');
@@ -1624,6 +1662,10 @@ function renderCampsList() {
 
 export function openCampRecords(campId) {
   state.selectedCampId = campId;
+  const activeCommunityId = localStorage.getItem('clinic_community_id');
+  if (activeCommunityId) {
+    realtimeManager.subscribeToCamp(campId, activeCommunityId);
+  }
   go('records');
   const orgFilter = $('records-org-filter');
   if (orgFilter) orgFilter.value = campId;
@@ -1752,7 +1794,7 @@ export function handleNativeScanMessage(msg) {
       // Single-page retake / replace mode
       // Release existing object URL to prevent memory leaks
       if (state.pageUrls && state.pageUrls[targetIdx]) {
-        try { URL.revokeObjectURL(state.pageUrls[targetIdx]); } catch (_) { }
+    try { URL.revokeObjectURL(state.pageUrls[targetIdx]); } catch (_) { }
       }
 
       const rawBase64 = images[0];
@@ -1932,26 +1974,45 @@ export function handleAuthDeepLink(url) {
 }
 window.handleAuthDeepLink = handleAuthDeepLink;
 
-window.addEventListener('message', (event) => {
+export function handleHardwareBack() {
+  // 1. Close topmost open modal if any
+  const modals = Array.from(document.querySelectorAll('.modal'));
+  for (let i = modals.length - 1; i >= 0; i--) {
+    const m = modals[i];
+    if (m.classList.contains('on') || (m.style && m.style.display && m.style.display !== 'none')) {
+      m.classList.remove('on');
+      m.style.display = 'none';
+      return true;
+    }
+  }
+  // 2. Pop internal screen history or leave scan/pairs/review safely
+  const cur = state.currentScreen;
+  if ((state.screenHistory && state.screenHistory.length > 0) ||
+      ['scan', 'pairs', 'review', 'camps', 'students', 'records', 'analytics', 'settings', 'export'].includes(cur)) {
+    goBack();
+    return true;
+  }
+  return false;
+}
+
+function _onNativeBridgeMessage(event) {
   try {
     const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
     if (data && data.type && data.type.startsWith('NATIVE_SCAN_')) {
       handleNativeScanMessage(data);
     } else if (data && data.type === 'AUTH_DEEP_LINK' && data.url) {
       handleAuthDeepLink(data.url);
+    } else if (data && data.type === 'HARDWARE_BACK') {
+      const handled = handleHardwareBack();
+      if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'HARDWARE_BACK_RESULT', handled, requestId: data.requestId }));
+      }
     }
   } catch (_) { }
-});
-document.addEventListener('message', (event) => {
-  try {
-    const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
-    if (data && data.type && data.type.startsWith('NATIVE_SCAN_')) {
-      handleNativeScanMessage(data);
-    } else if (data && data.type === 'AUTH_DEEP_LINK' && data.url) {
-      handleAuthDeepLink(data.url);
-    }
-  } catch (_) { }
-});
+}
+
+window.addEventListener('message', _onNativeBridgeMessage);
+document.addEventListener('message', _onNativeBridgeMessage);
 
 // ==========================================================================
 // 4. Real Camera Scanner & Synthetic Fallbacks
@@ -2139,10 +2200,10 @@ export async function startScan(targetPageIndex = null) {
   // Full scan reset: revoke existing object URLs to prevent memory leaks
   if (state.pageUrls) {
     if (state.pageUrls[0]) {
-      try { URL.revokeObjectURL(state.pageUrls[0]); } catch (_) { }
+    try { URL.revokeObjectURL(state.pageUrls[0]); } catch (_) { }
     }
     if (state.pageUrls[1]) {
-      try { URL.revokeObjectURL(state.pageUrls[1]); } catch (_) { }
+    try { URL.revokeObjectURL(state.pageUrls[1]); } catch (_) { }
     }
   }
 
@@ -2378,7 +2439,7 @@ export async function captureCurrentPage() {
   // If no webcam frame, handle demo vs real camera path
   if (!captured) {
     if (isDemoSheetAllowed()) {
-      try {
+    try {
         captured = await generatePageCanvasBlob(state.currentScanPage + 1);
         if (captured) {
           sc.setPageImage(state.currentScanPage, captured.blob, captured.url, `page_${state.currentScanPage + 1}.jpg`);
@@ -2476,7 +2537,7 @@ export async function onFileUploaded(event) {
       const fileToUpload = files[0];
 
       if (state.pageUrls && state.pageUrls[pageIdx]) {
-        try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
+    try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
       }
 
       const res = await sc.handleFileUpload(fileToUpload, pageIdx);
@@ -2536,7 +2597,7 @@ export async function onFileUploaded(event) {
       const pageIdx = state.currentScanPage;
 
       if (state.pageUrls && state.pageUrls[pageIdx]) {
-        try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
+    try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
       }
 
       const res = await sc.handleFileUpload(fileToUpload, pageIdx);
@@ -2967,7 +3028,7 @@ function proceedToPairsScreen() {
 
     // 2. If user typed a new custom organization/camp name, auto-create it on the fly
     if (!campId && rawCamp) {
-      try {
+    try {
         const todayStr = new Date().toISOString().slice(0, 10);
         const newCamp = await api.createCamp(rawCamp, 100, todayStr);
         if (newCamp && newCamp.id) {
@@ -3033,6 +3094,10 @@ function proceedToPairsScreen() {
     const tUserClick = performance.now();
     const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
 
+    if (!state.draftRecordId) {
+      state.draftRecordId = _generateUuidV4();
+    }
+    state.isExtracting = true;
     try {
       toast('Transcribing document pages with Vision AI…');
       const templateIds = state.detectedTemplateIds;
@@ -3062,6 +3127,7 @@ function proceedToPairsScreen() {
         if (scanner) scanner.resetAllPages();
         state.pageBlobs = [null, null];
         state.pageUrls = [null, null];
+        state.draftRecordId = null;
         if (runBtn) {
           runBtn.disabled = false;
           runBtn.innerHTML = `✅ Saved Offline — Scan Next Patient`;
@@ -3080,6 +3146,7 @@ function proceedToPairsScreen() {
       const personName = nameInput || ext.person_name || 'Patient';
       const tplPrimary = (templateIds && templateIds[0]) || 'tpl_paediatric_history_v9_3';
       const recordPayload = {
+        id: state.draftRecordId,
         camp_id: campId,
         person_name: personName,
         template_id: tplPrimary,
@@ -3107,6 +3174,7 @@ function proceedToPairsScreen() {
 
       const tSaveStart = performance.now();
       const saved = await api.saveRecord(recordPayload, requestId);
+      state.draftRecordId = null;
       const tSaveEnd = performance.now();
       const clientSaveDurationMs = Math.round((tSaveEnd - tSaveStart) * 10) / 10;
       toast('Transcribed! Opening physician review…');
@@ -3143,10 +3211,14 @@ function proceedToPairsScreen() {
         return;
       }
 
-      const errMsg = ex.message || (ex.data && ex.data.error) || 'AI extraction failed. Please check network connection and retry.';
+      const errCode = (ex.data && ex.data.code) || '';
+      const errMsg = (errCode === 'EXTRACTION_OUTCOME_UNCERTAIN' || errCode === 'EXTRACTION_PENDING_RECONCILIATION')
+        ? 'AI extraction outcome is uncertain or pending reconciliation. Please do not rescan blindly; ask an administrator to resolve it.'
+        : (ex.message || (ex.data && ex.data.error) || 'AI extraction failed. Please check network connection and retry.');
       toast(`Extraction failed: ${errMsg}`, true);
       if (err) err.textContent = `Extraction failed: ${errMsg}`;
     } finally {
+      state.isExtracting = false;
       if (runBtn) {
         runBtn.disabled = false;
         runBtn.innerHTML = `
@@ -3165,6 +3237,14 @@ function proceedToPairsScreen() {
     try {
       const record = await api.getRecord(recordId);
       state.activeRecord = record;
+      state.reviewDirty = false;
+      const revScreen = $('review');
+      if (revScreen && !revScreen._dirtyBound) {
+        const markDirty = () => { if (state.currentScreen === 'review') state.reviewDirty = true; };
+        revScreen.addEventListener('input', markDirty);
+        revScreen.addEventListener('change', markDirty);
+        revScreen._dirtyBound = true;
+      }
 
       // Header & Titles
       if ($('review-patient-heading')) $('review-patient-heading').textContent = record.person_name || 'Patient';
@@ -3206,7 +3286,7 @@ function proceedToPairsScreen() {
       // Concurrency Lock: Try locking record for current reviewing doctor
       const lockAlert = $('review-lock-alert');
       const lockMsg = $('review-lock-msg');
-      try {
+    try {
         const lockRes = await api.lockRecord(recordId, state.doctorName || 'Attending Physician');
         if (lockRes && lockRes.locked && lockRes.locked_by && lockRes.locked_by !== (state.doctorName || 'Attending Physician')) {
           if (lockAlert) lockAlert.style.display = 'flex';
@@ -3475,6 +3555,12 @@ function proceedToPairsScreen() {
     // Tab 1: Personal
     if ($('rev-name')) $('rev-name').value = getVal(p_info, 'full_name', record.person_name || '');
     if ($('rev-age')) $('rev-age').value = getVal(p_info, 'age', record.age || '');
+    if ($('rev-age-unknown-banner')) {
+      const pscreen = record.paediatric_screening || {};
+      const ageVal = $('rev-age') ? $('rev-age').value.trim() : '';
+      const isIncomplete = pscreen.screening_status === 'incomplete' || (!ageVal && !record.age);
+      $('rev-age-unknown-banner').style.display = isIncomplete ? 'block' : 'none';
+    }
     if ($('rev-gender')) {
       const gRaw = String(getVal(p_info, 'gender', record.gender || '')).trim().toLowerCase();
       if (gRaw.startsWith('f') || gRaw === 'girl' || gRaw === 'woman') {
@@ -3725,14 +3811,14 @@ function proceedToPairsScreen() {
     let p2Src = record.page2_url || record.page2_preview || $('review-p2-img')?.src;
 
     if (p1Src) {
-      try {
+    try {
         p1Src = await getFileBlobUrl(p1Src);
       } catch (err) {
         console.warn('Could not resolve blob URL for page 1 snippet:', err);
       }
     }
     if (p2Src) {
-      try {
+    try {
         p2Src = await getFileBlobUrl(p2Src);
       } catch (err) {
         console.warn('Could not resolve blob URL for page 2 snippet:', err);
@@ -3994,7 +4080,7 @@ function proceedToPairsScreen() {
 
     clearTimeout(duplicateCheckTimeout);
     duplicateCheckTimeout = setTimeout(async () => {
-      try {
+    try {
         const res = await api.checkDuplicate(campId, name, phone, currentRecordId);
         if (res && res.has_duplicate && res.existing_record) {
           alertEl.style.display = 'block';
@@ -4110,7 +4196,7 @@ function proceedToPairsScreen() {
         if (lms && typeof normCdf === 'function') {
           const [L, M, S] = lms;
           let centile = 50;
-          try {
+    try {
             const z = (L === 0) ? (Math.log(bmiVal / M) / S) : (((Math.pow(bmiVal / M, L)) - 1.0) / (L * S));
             centile = normCdf(z) * 100.0;
           } catch (e) {
@@ -4579,7 +4665,7 @@ function proceedToPairsScreen() {
         if (calculatedBmi && lms) {
           const [L, M, S] = lms;
           let centile = 50;
-          try {
+    try {
             const z = (L === 0) ? (Math.log(calculatedBmi / M) / S) : (((Math.pow(calculatedBmi / M, L)) - 1.0) / (L * S));
             centile = normCdf(z) * 100.0;
           } catch (e) {
@@ -4648,7 +4734,7 @@ function proceedToPairsScreen() {
         if (calculatedBmi && lms) {
           const [L, M, S] = lms;
           let centile = 50;
-          try {
+    try {
             const z = (L === 0) ? (Math.log(calculatedBmi / M) / S) : (((Math.pow(calculatedBmi / M, L)) - 1.0) / (L * S));
             centile = normCdf(z) * 100.0;
           } catch (e) {
@@ -5211,6 +5297,7 @@ function proceedToPairsScreen() {
       await api.reviewRecord(state.activeRecord.id, updates, state.doctorName);
       // 2. Explicit approval action (checks no unresolved flags remain, bills quota, marks approved)
       await api.approveRecord(state.activeRecord.id, state.doctorName, updates);
+      state.reviewDirty = false;
       await api.unlockRecord(state.activeRecord.id, state.doctorName).catch(() => { });
 
       const campId = state.activeRecord.camp_id || state.selectedCampId;
@@ -5746,7 +5833,7 @@ function proceedToPairsScreen() {
 
     // Auto-fetch fresh records if state.records is empty
     if (!state.records || state.records.length === 0) {
-      try {
+    try {
         const fresh = await api.getRecords();
         if (fresh && fresh.records) {
           state.records = fresh.records;
@@ -5763,7 +5850,7 @@ function proceedToPairsScreen() {
       </div>
     `;
 
-      try {
+    try {
         const resp = await api.getFormAttributes(activeFormType);
         const attrs = (resp && resp.attributes) ? resp.attributes : [];
         const attrCountEl = $('excel-attributes-count');
@@ -5909,7 +5996,7 @@ function proceedToPairsScreen() {
         const hVal = getVal(h, 'height_cm', r.height || '');
         const wVal = getVal(h, 'weight_kg', r.weight || '');
         let bmi = '';
-        try {
+    try {
           const hm = parseFloat(String(hVal).replace(/[^\d.]/g, ''));
           const wm = parseFloat(String(wVal).replace(/[^\d.]/g, ''));
           if (hm > 0 && wm > 0) {
@@ -6137,7 +6224,7 @@ function proceedToPairsScreen() {
       if ($('settings-doctor-av')) $('settings-doctor-av').textContent = initial.toUpperCase();
 
       // Fetch Doctor Profile & Community Data from backend API
-      try {
+    try {
         const profile = await api.getDoctorProfile();
         if (profile) {
           state.doctorProfile = profile;
@@ -6195,12 +6282,11 @@ function proceedToPairsScreen() {
         localStorage.getItem('clinic_community_role') ||
         ''
       ).toLowerCase();
-      const isAdmin = ['admin', 'superuser', 'community_admin', 'super_admin'].includes(userRole) ||
-        ['admin', 'superuser', 'community_admin', 'super_admin'].includes(commRole);
+      const isAdmin = userRole === 'community_admin' || commRole === 'community_admin';
 
       if (isAdmin) {
         // Phase 4: Fetch Usage Telemetry
-        try {
+    try {
           const usage = await api.getUsage();
           if (usage) {
             if ($('billing-plan-name')) $('billing-plan-name').textContent = (usage.plan_tier ? usage.plan_tier.toUpperCase() : 'STANDARD') + ' PLAN';
@@ -6220,38 +6306,8 @@ function proceedToPairsScreen() {
           console.warn('Could not load usage telemetry:', uErr);
         }
 
-        // Phase 4: Fetch Invoices List
-        try {
-          const invoices = await api.getInvoices();
-          const listEl = $('billing-invoices-list');
-          if (listEl) {
-            const invList = Array.isArray(invoices) ? invoices : (Array.isArray(invoices?.invoices) ? invoices.invoices : []);
-            if (invList.length === 0) {
-              listEl.innerHTML = `<p style="color:var(--mute);font-size:12px;text-align:center;padding:12px 0;">No GST invoices generated yet.</p>`;
-            } else {
-              listEl.innerHTML = invList.map(inv => `
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border:1px solid #E2E8F0;border-radius:10px;background:#F8FAFC;">
-                <div>
-                  <b style="font-size:13px;color:var(--ink);">${escapeHtml(inv.invoice_number)}</b>
-                  <span style="display:block;font-size:11px;color:var(--mute);">${inv.created_at ? inv.created_at.slice(0, 10) : ''} • ${escapeHtml(inv.pack_name || 'Add-on Pack')}</span>
-                </div>
-                <div style="text-align:right;">
-                  <b style="font-size:13px;color:var(--ink);">₹${(inv.total_amount_inr || 0).toLocaleString()}</b>
-                  <span class="tag ok" style="font-size:10px;padding:2px 6px;margin-left:6px;">Paid</span>
-                  <div style="margin-top:4px;">
-                    <a href="${api.getInvoiceDownloadUrl(inv.invoice_number || inv.id)}" target="_blank" class="btn ghost" style="width:auto;display:inline-block;padding:2px 8px;font-size:11px;text-decoration:none;">PDF 📄</a>
-                  </div>
-                </div>
-              </div>
-            `).join('');
-            }
-          }
-        } catch (iErr) {
-          console.warn('Could not load invoices:', iErr);
-        }
-
         // Step 5: Fetch AI Token & Cost Breakdown Ledger
-        try {
+    try {
           const ledger = await api.getUsageLedger(1, 30);
           const ledgerList = $('billing-ledger-list');
           if (ledgerList) {
@@ -6293,6 +6349,40 @@ function proceedToPairsScreen() {
         } catch (lErr) {
           console.warn('Could not load usage ledger:', lErr);
         }
+
+        // Phase 3.2: Load held reservations for admin reconciliation
+        const heldCard = $('admin-held-reservations-card');
+        const heldList = $('held-reservations-list');
+        if (heldCard && heldList) {
+          heldCard.style.display = 'block';
+          try {
+            const heldRes = await api.getHeldReservations();
+            const items = (heldRes && heldRes.held_reservations) || [];
+            if (items.length === 0) {
+              heldList.innerHTML = `<p style="color:var(--mute);font-size:12px;text-align:center;padding:8px 0;">No held extractions pending reconciliation.</p>`;
+            } else {
+              heldList.innerHTML = items.map(it => {
+                const rid = escapeHtml(it.reservation_id || '');
+                const recId = escapeHtml(it.record_id || 'Unattached');
+                const st = escapeHtml(it.state || 'outcome_unknown');
+                const age = it.age_seconds != null ? `${Math.round(it.age_seconds / 60)}m ago` : 'N/A';
+                return `
+                  <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid #FDE68A;border-radius:8px;background:#FFFBEB;font-size:12px;gap:8px;flex-wrap:wrap;">
+                    <div>
+                      <b>${recId}</b> <span class="tag warn" style="font-size:10px;">${st}</span>
+                      <div style="color:var(--mute);font-size:11px;">Res: <code>${rid}</code> • ${age}</div>
+                    </div>
+                    <div style="display:flex;gap:6px;">
+                      <button class="btn sm" onclick="window.reconcileHeldReservation('${rid}', 'confirmed-processed')">Confirmed Processed</button>
+                      <button class="btn sm ghost" onclick="window.reconcileHeldReservation('${rid}', 'confirmed-not-processed')">Confirmed Not Processed</button>
+                    </div>
+                  </div>`;
+              }).join('');
+            }
+          } catch (hErr) {
+            heldList.innerHTML = `<p style="color:var(--mute);font-size:12px;">Could not load held reservations.</p>`;
+          }
+        }
       } else {
         // Clinician view: Informative display without triggering 403 requests
         if ($('billing-plan-name')) $('billing-plan-name').textContent = 'Clinical Practice';
@@ -6310,42 +6400,9 @@ function proceedToPairsScreen() {
         if (ledgerList) {
           ledgerList.innerHTML = `<p style="color:var(--mute);font-size:12px;text-align:center;padding:12px 0;">Organization billing telemetry is restricted to administrators.</p>`;
         }
-        const invList = $('billing-invoices-list');
-        if (invList) {
-          invList.innerHTML = `<p style="color:var(--mute);font-size:12px;text-align:center;padding:12px 0;">Invoices are managed by your community administrator.</p>`;
-        }
       }
     } catch (err) {
       console.error('Error in renderSettings:', err);
-    }
-  }
-
-  export function openBuyAddonModal() {
-    const modal = $('buy-addon-modal');
-    if (modal) modal.classList.add('on');
-  }
-
-  export function closeBuyAddonModal() {
-    const modal = $('buy-addon-modal');
-    if (modal) modal.classList.remove('on');
-  }
-
-  export async function buyAddonPack() {
-    const selectedRadio = document.querySelector('input[name="addon-pack"]:checked');
-    const papers = selectedRadio ? parseInt(selectedRadio.value, 10) : 1000;
-    const payBtn = $('pay-razorpay-btn');
-    if (payBtn) payBtn.disabled = true;
-
-    try {
-      const order = await api.createBillingOrder(papers);
-      toast(`Razorpay Order created: ${order.order_id} (₹${order.total_amount_inr})`);
-
-      closeBuyAddonModal();
-      await renderSettings();
-    } catch (err) {
-      toast('Failed to create billing order: ' + err.message, true);
-    } finally {
-      if (payBtn) payBtn.disabled = false;
     }
   }
 
@@ -6416,7 +6473,7 @@ function proceedToPairsScreen() {
 
     const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
     const commRole = state.activeCommunity?.role || state.doctorProfile?.community_role;
-    const isAdmin = commRole === 'community_admin' || commRole === 'admin' || commRole === 'lead_doctor' || commRole === 'owner';
+    const isAdmin = commRole === 'community_admin' || getCurrentUserRole() === 'community_admin';
 
     const code = state.activeCommunity?.code || state.doctorProfile?.community_code || 'CAMP-2026';
     if ($('team-modal-active-code')) $('team-modal-active-code').textContent = code;
@@ -6469,7 +6526,7 @@ function proceedToPairsScreen() {
         const u = m.user || {};
         const name = u.full_name || u.name || m.user_email || 'Applicant';
         const email = u.email || m.user_email || '';
-        const roleLabel = (m.role_id === 'doctor' || m.role === 'doctor') ? 'Physician' : 'User';
+        const roleLabel = (m.role_id === 'community_admin' || m.role === 'community_admin') ? 'Community Admin' : 'Worker';
         const dateStr = m.created_at || m.joined_at ? new Date(m.created_at || m.joined_at).toLocaleDateString() : 'Recent';
         const escapedId = escapeHtml(m.id).replace(/"/g, '&quot;');
 
@@ -6544,7 +6601,7 @@ function proceedToPairsScreen() {
       }
 
       listEl.innerHTML = invites.map(inv => {
-        const roleLabel = (inv.role_id === 'doctor' || inv.role === 'doctor') ? 'Physician' : 'User';
+        const roleLabel = (inv.role_id === 'community_admin' || inv.role === 'community_admin') ? 'Community Admin' : 'Worker';
         const uses = `${inv.use_count || 0}/${inv.max_uses || 1}`;
         const isExpired = inv.expires_at && new Date(inv.expires_at) < new Date();
         const statusText = inv.is_revoked ? 'Revoked' : (isExpired ? 'Expired' : 'Active');
@@ -6607,8 +6664,8 @@ function proceedToPairsScreen() {
 
       listEl.innerHTML = members.map(m => {
         const isCurrent = state.doctorProfile && (m.id === state.doctorProfile.id || m.email === state.doctorProfile.email);
-        const roleLabel = (m.community_role === 'admin' || m.community_role === 'community_admin') ? 'Administrator' : (m.community_role === 'field_worker' ? 'User' : 'Physician');
-        const roleBg = (m.community_role === 'admin' || m.community_role === 'community_admin') ? '#FEE2E2;color:#991B1B' : (m.community_role === 'field_worker' ? '#FEF3C7;color:#92400E' : '#E0E7FF;color:#3730A3');
+        const roleLabel = (m.community_role === 'community_admin') ? 'Community Admin' : 'Worker';
+        const roleBg = (m.community_role === 'community_admin') ? '#FEE2E2;color:#991B1B' : '#E0E7FF;color:#3730A3';
         const initial = (m.full_name || 'U').replace(/^Dr\.?\s*/i, '').charAt(0) || 'U';
 
         return `
@@ -6964,8 +7021,86 @@ function proceedToPairsScreen() {
     });
   }
 
+  async function onRealtimeCampUpdate(event) {
+    if (!event) return;
+    const currentCampId = state.selectedCampId;
+    if (!currentCampId || event.camp_id === currentCampId) {
+    try {
+        const [campsRes, statsRes] = await Promise.all([
+          api.getCamps().catch(() => []),
+          api.getStats().catch(() => null)
+        ]);
+        if (Array.isArray(campsRes)) {
+          state.camps = campsRes;
+          renderCampsList();
+          const activeCamp = state.camps.find(c => c.id === currentCampId) || state.camps[0];
+          if (activeCamp) {
+            const toCheckBadge = $('bento-tocheck-badge');
+            if (toCheckBadge) toCheckBadge.textContent = `${activeCamp.to_check || 0} to check`;
+          }
+        }
+        if (statsRes) {
+          state.stats = statsRes;
+          if ($('kpi-scanned')) $('kpi-scanned').textContent = statsRes.total_scanned ?? 0;
+          if ($('kpi-tocheck')) $('kpi-tocheck').textContent = statsRes.to_check ?? 0;
+          if ($('kpi-verified')) $('kpi-verified').textContent = statsRes.reviewed ?? 0;
+          if ($('header-notif-count')) $('header-notif-count').textContent = statsRes.to_check ?? 0;
+        }
+        if (state.currentScreen === 'records') {
+          const recordsRes = await api.getRecords(currentCampId, null).catch(() => []);
+          if (Array.isArray(recordsRes)) {
+            state.records = recordsRes;
+            filterRecords();
+          }
+        }
+        const label = event.event_type === 'RECORD_APPROVED' 
+          ? 'Record reviewed' 
+          : (event.event_type === 'INTAKE_COMPLETED' ? 'New screening recorded' : 'Camp updated');
+        toast(`⚡ Live update: ${label}`);
+      } catch (err) {
+        console.debug('[Realtime] UI update error:', err);
+      }
+    }
+  }
+
+  export function openWorkerJoinCampModal() {
+    const modal = $('worker-join-camp-modal');
+    if (modal) modal.style.display = 'flex';
+    const inp = $('worker-camp-code-input');
+    if (inp) inp.value = '';
+    const err = $('worker-camp-code-error');
+    if (err) err.textContent = '';
+  }
+
+  export function closeWorkerJoinCampModal() {
+    const modal = $('worker-join-camp-modal');
+    if (modal) modal.style.display = 'none';
+  }
+
+  export async function submitWorkerJoinCamp() {
+    const inp = $('worker-camp-code-input');
+    const err = $('worker-camp-code-error');
+    const code = (inp?.value || '').trim().toUpperCase();
+    if (!code) {
+      if (err) err.textContent = 'Please enter a valid camp code (e.g. CAMP-XXXXXX).';
+      return;
+    }
+    try {
+      const res = await api.joinCamp(code);
+      toast(res.status === 'ALREADY_MEMBER' ? `Already assigned to ${res.camp_name || 'camp'}` : `Joined ${res.camp_name || 'camp'} successfully!`);
+      closeWorkerJoinCampModal();
+      await refreshHomeData();
+    } catch (e) {
+      if (err) err.textContent = e.message || 'Failed to join camp';
+    }
+  }
+
   // Global App Export
   window.app = {
+    openWorkerJoinCampModal,
+    closeWorkerJoinCampModal,
+    submitWorkerJoinCamp,
+    onRealtimeCampUpdate,
     state,  // Export state so api.js can check currentScreen
     api,
     classifyFooterLocally,
@@ -7144,7 +7279,7 @@ function proceedToPairsScreen() {
 
     // ── Phase 4: Encrypted Offline Queue + ServiceWorker ────────────────────
     (async () => {
-      try {
+    try {
         const { supported, queueLength } = await offlineQueue.init((evt) => {
           // Update badge on every queue event
           offlineQueue.length().then((n) => {
@@ -7241,7 +7376,7 @@ function proceedToPairsScreen() {
 
     // Notify React Native wrapper that WebView is fully ready to receive deep links
     if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
-      try {
+    try {
         window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'WEBVIEW_READY' }));
       } catch (_) { }
     }
@@ -7251,7 +7386,7 @@ function proceedToPairsScreen() {
       const href = window.location.href;
       if (href.includes('access_token=') || href.includes('error=') || href.includes('type=recovery') || href.includes('type=signup')) {
         handleAuthDeepLink(href);
-        try {
+    try {
           window.history.replaceState(null, '', window.location.pathname);
         } catch (_) { }
       }
@@ -7338,38 +7473,13 @@ function proceedToPairsScreen() {
     let primaryModel = '-';
     let fallbackModel = '-';
 
-    if (k.startsWith('nvapi-')) {
-      provider = 'nvidia';
-      provName = 'NVIDIA NIM (Auto-detected)';
-      primaryModel = 'meta/llama-3.2-11b-vision-instruct';
-      fallbackModel = 'meta/llama-3.2-90b-vision-instruct';
-    } else if (k.startsWith('gsk_')) {
-      provider = 'groq';
-      provName = 'Groq Vision (Auto-detected)';
-      primaryModel = 'qwen/qwen3.8-27b';
-      fallbackModel = 'qwen/qwen3.8-27b';
-    } else if (k.startsWith('AIzaSy') || k.startsWith('AQ.')) {
-      provider = 'gemini';
-      provName = 'Google Gemini Vision (Auto-detected)';
-      primaryModel = 'gemini-3.6-flash';
-      fallbackModel = 'gemini-3.1-pro-preview';
-    } else if (k.startsWith('sk-ant-')) {
+    if (k.startsWith('sk-ant-')) {
       provider = 'anthropic';
       provName = 'Anthropic Claude (Auto-detected)';
       primaryModel = 'claude-3-5-sonnet-20241022';
       fallbackModel = 'claude-3-5-sonnet-20241022';
-    } else if (k.startsWith('sk-or-')) {
-      provider = 'openrouter';
-      provName = 'OpenRouter (Auto-detected)';
-      primaryModel = 'google/gemini-flash-1.5';
-      fallbackModel = 'meta-llama/llama-3.2-11b-vision-instruct';
-    } else if (k.startsWith('sk-')) {
-      provider = 'openai';
-      provName = 'OpenAI Vision (Auto-detected)';
-      primaryModel = 'gpt-4o-mini';
-      fallbackModel = 'gpt-4o';
     } else {
-      provName = 'Custom Key (Auto-detecting provider)';
+      provName = 'Custom Key (Anthropic Claude)';
     }
 
     if (dot) dot.style.background = provider !== 'unknown' ? '#10B981' : '#F59E0B';
@@ -7389,6 +7499,17 @@ function proceedToPairsScreen() {
       localStorage.removeItem('i2i_ai_api_key');
     }
     window.closeAISettingsModal();
+  };
+
+  window.reconcileHeldReservation = async function (reservationId, decision) {
+    try {
+      const commId = (state.activeCommunity && state.activeCommunity.id) || (state.user && state.user.org_id) || 'org_default';
+      await api.reconcileReservation({ reservation_id: reservationId, community_id: commId, decision });
+      toast('Reservation reconciled.');
+      if (typeof renderSettings === 'function') await renderSettings();
+    } catch (e) {
+      toast('Reconciliation failed: ' + (e.message || 'error'), true);
+    }
   };
 
   window.clearAISettings = function () {

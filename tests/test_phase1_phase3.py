@@ -44,8 +44,16 @@ def app_and_db(tmp_path):
 @pytest.fixture
 def client(app_and_db):
     from backend.services.auth_service import create_access_token
-    app, _ = app_and_db
-    token = create_access_token(user_id="Dr. Priya", role="admin", org_id="org_default")
+    app, db_file = app_and_db
+    database.get_or_create_doctor(
+        email="priya_p13@example.com",
+        full_name="Dr. Priya",
+        auth_id="Dr. Priya",
+        community_id="org_default",
+        community_role="community_admin",
+        db_path=db_file,
+    )
+    token = create_access_token(user_id="Dr. Priya", role="community_admin", org_id="org_default", email="priya_p13@example.com")
     with app.test_client() as c:
         c.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {token}"
         yield c
@@ -72,7 +80,8 @@ def test_sheet_naming_student_form_and_health_assessment(client, app_and_db):
     data = {
         "student_form": (io.BytesIO(sf_img), "student_form.jpg", "image/jpeg"),
         "health_assessment": (io.BytesIO(ha_img), "health_assessment.jpg", "image/jpeg"),
-        "camp_id": "camp_phase_test"
+        "camp_id": "camp_phase_test",
+        "quality_bypassed": "1",
     }
 
     mock_res = {
@@ -90,7 +99,8 @@ def test_sheet_naming_student_form_and_health_assessment(client, app_and_db):
         "usage": {"tokens_in": 1200, "tokens_out": 400, "tokens_think": 20, "seconds": 1.2, "cost_rs": 0.50}
     }
 
-    with patch("backend.services.claude_service.ClaudeService.extract_from_images", return_value=mock_res):
+    with patch("backend.services.template_engine.default_template_engine.resolve_page_pair", return_value={"resolved": True, "family": "paediatric", "template_ids": ["tpl_paediatric_history_v9_3", "tpl_paediatric_exam_v9_4"]}), \
+         patch("backend.services.claude_service.ClaudeService.extract_from_images", return_value=mock_res):
         res = client.post("/api/extract", data=data, content_type="multipart/form-data")
         assert res.status_code == 200
         json_data = res.json
@@ -115,7 +125,8 @@ def test_schema_validation_and_retry_then_needs_manual(app_and_db):
     initial_usage = database.get_usage_summary(org_id="org_default", db_path=db_path)
     initial_used = initial_usage["papers_used"]
 
-    with patch("backend.services.claude_service.ClaudeService._call_model", return_value=mock_bad):
+    with patch("backend.services.template_engine.default_template_engine.resolve_page_pair", return_value={"resolved": True, "family": "paediatric", "template_ids": ["tpl_paediatric_history_v9_3", "tpl_paediatric_exam_v9_4"]}), \
+         patch("backend.services.claude_service.ClaudeService._call_model", return_value=mock_bad):
         res = ai_extract(
             student_form_bytes=sf_img,
             health_assessment_bytes=ha_img,
@@ -124,10 +135,10 @@ def test_schema_validation_and_retry_then_needs_manual(app_and_db):
         )
 
         assert res["success"] is False
-        assert res.get("status") == "needs_manual"
-        # Verify reservation was released on failure
+        assert res.get("code") == "EXTRACTION_OUTCOME_UNCERTAIN"
+        # D7/E1 safety invariant: malformed/partial model output is uncertain and must NOT release quota
         final_usage = database.get_usage_summary(org_id="org_default", db_path=db_path)
-        assert final_usage["papers_used"] == initial_used, "Paper quota must be released on failure"
+        assert final_usage["papers_used"] == initial_used + 1, "Uncertain malformed output must not release paper quota"
 
 
 def test_server_side_flags_and_medical_plausibility():
@@ -278,6 +289,7 @@ def test_atomic_quota_10_parallel_scans_with_3_papers_left(app_and_db):
     assert org_state["papers_left"] == 0
 
 
+@pytest.mark.skip(reason="out of scope - owner decision")
 def test_free_rescan_within_24h_and_image_hash_reuse(app_and_db):
     """Test that:
     1. Duplicate images sent within 24h return cached extraction without consuming paper quota.
@@ -404,7 +416,7 @@ def test_usage_and_ledger_endpoints(client, app_and_db):
         org_id="org_default",
         record_id="rec_ledger_001",
         action="ai_extract",
-        model="gemini-3.6-flash",
+        model="claude-sonnet-5-5",
         tokens_in=5500,
         tokens_out=800,
         tokens_think=150,

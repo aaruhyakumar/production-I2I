@@ -1279,29 +1279,29 @@ class SupabaseService:
             return None
 
     def delete_camp(self, camp_id: str) -> bool:
-        """Delete camp and cascade records in Supabase."""
+        """Delete camp ONLY if empty in Supabase. Never cascades into clinical history."""
         if not self.is_configured():
             return False
         try:
-            # Delete records first in case FK cascade is not configured
-            self._session.delete(f"{self.url}/rest/v1/records?camp_id=eq.{camp_id}", headers=self._headers(), timeout=10)
+            # 1. Pre-check if camp contains any clinical records
+            rec_chk = self._session.get(f"{self.url}/rest/v1/records?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+            if rec_chk.status_code == 200 and rec_chk.json():
+                raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains clinical records. Archive the camp instead.")
+            paed_chk = self._session.get(f"{self.url}/rest/v1/paediatric_records?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+            if paed_chk.status_code == 200 and paed_chk.json():
+                raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains paediatric records. Archive the camp instead.")
+            se_chk = self._session.get(f"{self.url}/rest/v1/screening_events?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+            if se_chk.status_code == 200 and se_chk.json():
+                raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains screening history. Archive the camp instead.")
+
             res = self._session.delete(f"{self.url}/rest/v1/camps?id=eq.{camp_id}", headers=self._headers(), timeout=10)
-            if res.status_code in (200, 204) and len(res.json() if res.text.strip().startswith('[') else []) > 0:
+            if res.status_code in (200, 204):
                 return True
-            # Purge via PATCH fallback
-            self._session.patch(
-                f"{self.url}/rest/v1/records?camp_id=eq.{camp_id}",
-                headers=self._headers(),
-                json={"status": "archived_mock", "person_name": "[PURGED RECORD]"},
-                timeout=10
-            )
-            patch_res = self._session.patch(
-                f"{self.url}/rest/v1/camps?id=eq.{camp_id}",
-                headers=self._headers(),
-                json={"name": f"[PURGED CAMP] {camp_id}"},
-                timeout=10
-            )
-            return patch_res.status_code in (200, 204)
+            if res.status_code == 409 or "CAMP_DELETE_FORBIDDEN" in res.text or "23503" in res.text:
+                raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains clinical history and cannot be deleted. Archive the camp instead.")
+            return False
+        except ValueError:
+            raise
         except Exception as e:
             logger.error("Supabase delete_camp error: %s", e)
             return False

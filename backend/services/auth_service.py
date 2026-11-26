@@ -36,13 +36,27 @@ DEFAULT_TOKEN_EXPIRY_HOURS = 12
 
 def get_jwt_secret() -> str:
     """Retrieve secret signing key from environment or fallback to default in dev.
-    Fails closed if keys are missing in production.
-    
-    SECURITY FIX: Added strict validation and warning for default secret usage.
+    Fails closed if keys are missing in staging or production.
     """
-    secret = os.environ.get("SUPABASE_JWT_SECRET") or os.environ.get("JWT_SECRET")
     app_env = (os.environ.get("APP_ENV") or "production").strip().lower()
-    
+
+    if app_env == "staging":
+        # Staging requirement: strictly SUPABASE_JWT_SECRET, no fallback to JWT_SECRET or dev default
+        secret = os.environ.get("SUPABASE_JWT_SECRET")
+        if not secret:
+            raise RuntimeError(
+                "CRITICAL SECURITY ERROR: SUPABASE_JWT_SECRET is missing in staging environment. "
+                "Staging token generation blocked for security."
+            )
+        if len(secret) < 32:
+            raise RuntimeError(
+                f"CRITICAL SECURITY ERROR: SUPABASE_JWT_SECRET must be at least 32 bytes long in staging. "
+                f"Current length: {len(secret)} bytes."
+            )
+        return secret
+
+    secret = os.environ.get("SUPABASE_JWT_SECRET") or os.environ.get("JWT_SECRET")
+
     if not secret:
         if app_env == "production":
             raise RuntimeError(
@@ -53,10 +67,10 @@ def get_jwt_secret() -> str:
         # Development fallback with warning
         logger.warning(
             "SECURITY WARNING: Using default JWT secret in development. "
-            "This is INSECURE for production. Set JWT_SECRET environment variable."
+            "This is INSECURE for production/staging. Set SUPABASE_JWT_SECRET environment variable."
         )
         return DEFAULT_JWT_SECRET
-    
+
     # Validate secret length (minimum 32 bytes)
     if len(secret) < 32:
         raise RuntimeError(
@@ -64,7 +78,7 @@ def get_jwt_secret() -> str:
             f"Current length: {len(secret)} bytes. Generate a secure secret: "
             f"python -c 'import secrets; print(secrets.token_urlsafe(32))'"
         )
-    
+
     return secret
 
 
@@ -74,20 +88,27 @@ def get_jwt_secret() -> str:
 
 def create_access_token(
     user_id: str,
-    role: str = "doctor",
+    role: Optional[str] = "worker",
     org_id: str = "org_default",
     email: Optional[str] = None,
     name: Optional[str] = None,
-    account_type: str = "doctor",
+    account_type: str = "user",
     expires_hours: int = DEFAULT_TOKEN_EXPIRY_HOURS,
     issuer: str = "supabase",
-    orig_iat: Optional[int] = None
+    orig_iat: Optional[int] = None,
+    email_verified: bool = False
 ) -> str:
     """Generate a signed Supabase-compatible JWT access token valid for `expires_hours` (default 12 hours)."""
     now = datetime.now(timezone.utc)
-    clean_role = str(role).lower()
-    if clean_role == "worker":
-        clean_role = "field_worker"
+    
+    # Strict role handling: only "community_admin" and "worker" are valid application roles.
+    # Unsupported or legacy roles fail closed (app_role = None) and receive no application permissions.
+    clean_role_input = str(role or "").strip().lower()
+    if clean_role_input in ("community_admin", "worker"):
+        app_role = clean_role_input
+    else:
+        app_role = None
+
     clean_org = str(org_id)
     clean_account_type = "user" if account_type == "user" else "doctor"
     origin_timestamp = int(orig_iat if orig_iat is not None else now.timestamp())
@@ -95,14 +116,22 @@ def create_access_token(
         "iss": issuer,
         "sub": str(user_id),
         "aud": "authenticated",
+        # Top-level role MUST be 'authenticated' for Supabase Realtime & PostgreSQL RLS session role
+        "role": "authenticated",
+        # Explicit application role claim for backend authorization consumers
+        "app_role": app_role,
         "email": email or "",
-        # Security Rule: store role and org_id in app_metadata, not user_metadata
+        "email_verified": email_verified,
+        "email_confirmed_at": now.isoformat() if email_verified else None,
+        # Security Rule: store role, org_id, and community_id in app_metadata, not user_metadata
         "app_metadata": {
             "provider": "email",
-            "role": clean_role,
+            "role": app_role,
             "org_id": clean_org,
+            "community_id": clean_org,
             "account_type": clean_account_type,
-            "orig_iat": origin_timestamp
+            "orig_iat": origin_timestamp,
+            "email_verified": email_verified
         },
         "user_metadata": {
             "full_name": name or "",
@@ -111,8 +140,8 @@ def create_access_token(
         },
         # Top-level claims for convenience & legacy parity
         "user_id": str(user_id),
-        "role": clean_role,
         "org_id": clean_org,
+        "community_id": clean_org,
         "account_type": clean_account_type,
         "name": name or "",
         "iat": int(now.timestamp()),
@@ -138,38 +167,31 @@ def extract_claims(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not user_id:
         raise jwt.InvalidTokenError("Missing required claim: sub (user_id)")
 
-    raw_role = app_meta.get("role")
+    raw_role = app_meta.get("role") or payload.get("app_role")
     if not raw_role or str(raw_role).strip().lower() in ("authenticated", "anon"):
-        meta_role = user_meta.get("role") or user_meta.get("account_type") or app_meta.get("account_type")
-        if meta_role and str(meta_role).strip().lower() not in ("authenticated", "anon"):
-            raw_role = meta_role
-        else:
-            token_role = payload.get("role")
-            if token_role and str(token_role).strip().lower() not in ("authenticated", "anon"):
-                raw_role = token_role
+        token_role = payload.get("app_role")
+        if token_role and str(token_role).strip().lower() not in ("authenticated", "anon"):
+            raw_role = token_role
 
-    clean_role = str(raw_role or "doctor").strip().lower()
-    if clean_role in ("worker", "field_worker", "user"):
-        clean_role = "field_worker"
-    elif clean_role in ("doctor", "physician"):
-        clean_role = "doctor"
-    elif clean_role in ("admin", "superuser", "community_admin", "super_admin"):
-        pass
-    elif clean_role in ("authenticated", "anon", ""):
-        clean_role = "doctor"
+    clean_raw = str(raw_role or "").strip().lower()
+    if clean_raw in ("community_admin", "worker"):
+        clean_role = clean_raw
+    else:
+        clean_role = None  # Unsupported legacy roles fail closed and receive no application permissions
 
     # Security Rule: Never use JWT user_metadata, app_metadata, or token claims as independent community authorization evidence.
     clean_community_ids = []
     clean_org = None
 
     name = user_meta.get("full_name") or user_meta.get("name") or payload.get("name") or str(user_id)
-    account_type = app_meta.get("account_type") or ("doctor" if clean_role == "doctor" else "user")
+    account_type = app_meta.get("account_type") or ("doctor" if clean_role == "community_admin" else "user")
     orig_iat = payload.get("orig_iat") or app_meta.get("orig_iat") or payload.get("iat")
 
     return {
         "sub": str(user_id),
         "user_id": str(user_id),
         "role": clean_role,
+        "app_role": clean_role,
         "org_id": clean_org,
         "community_id": clean_org,
         "community_ids": clean_community_ids,
@@ -642,9 +664,10 @@ def require_auth(roles: Optional[List[str]] = None):
 
             # Attach to Flask request context
             g.current_user = payload
-            g.user_id = payload.get("user_id") or payload.get("sub")
-            g.user_role = (payload.get("role") or "").lower()
-            g.org_id = payload.get("org_id")
+            claims = extract_claims(payload)
+            g.user_id = claims.get("user_id") or payload.get("sub")
+            g.user_role = (claims.get("role") or payload.get("app_role") or "").lower()
+            g.org_id = claims.get("org_id") or payload.get("org_id")
 
             if roles:
                 allowed_roles = [r.lower() for r in roles]

@@ -1397,6 +1397,33 @@ def extract(
 
     # Step 2: Check free re-scan within 24 hours (limited to 3 free re-scans per record in 24 hours)
     is_free_rescan = False
+    pg_mode = database.is_postgres_mode(target_db)
+    pg_billing_org = org_id
+    if pg_mode and not is_free_rescan:
+        from backend.services.postgres_service import postgres_service
+        mapped_org = postgres_service.resolve_billing_org(org_id)
+        if not mapped_org:
+            return {
+                "success": False,
+                "error": "Community is not mapped to a billing organization.",
+                "code": "BILLING_ORG_UNMAPPED",
+                "http_status": 403,
+            }
+        pg_billing_org = mapped_org
+
+    # Phase 3.1: Block blind rescan when record already has an unresolved uncertain/held extraction
+    if record_id and database.has_held_reservation(
+        record_id=record_id,
+        org_id=pg_billing_org if pg_mode else org_id,
+        db_path=target_db,
+    ):
+        return {
+            "success": False,
+            "error": "This record has a pending extraction awaiting administrator reconciliation. Please do not rescan until an administrator resolves it.",
+            "code": "EXTRACTION_PENDING_RECONCILIATION",
+            "http_status": 409,
+        }
+
     if record_id and database.is_recent_record_rescan(record_id, max_hours=24, db_path=target_db):
         rescan_cnt = database.get_record_rescan_count(record_id, max_hours=24, db_path=target_db)
         if rescan_cnt < 3:
@@ -1410,38 +1437,78 @@ def extract(
             )
 
     # Step 3: Atomic reservation if not a free re-scan
-    has_reserved_paper = False
-    if not is_free_rescan:
-        reserved, res_code, papers_left = database.reserve_paper(org_id=org_id, record_id=record_id, db_path=target_db)
-        if not reserved:
-            if res_code == "ai_paused":
-                return {
-                    "success": False,
-                    "error": "AI processing is currently paused by administrator kill switch.",
-                    "code": "AI_PAUSED",
-                    "http_status": 403
-                }
-            if res_code == "daily_cap_reached":
-                return {
-                    "success": False,
-                    "error": "Daily paper intake cap has been reached for this organization.",
-                    "code": "DAILY_CAP_REACHED",
-                    "http_status": 429
-                }
-            if res_code in ("limit_reached", "grace_exceeded"):
-                return {
-                    "success": False,
-                    "error": "Paper quota limit reached. Please purchase add-on papers or upgrade plan.",
-                    "code": "LIMIT_REACHED",
-                    "http_status": 402
-                }
+    pg_exec_id = None
+    pg_res_id = None
+    pg_lease_token = None
+    pg_attempt_id = f"att_{request_id or os.urandom(4).hex()}"
+
+    if pg_mode and not is_free_rescan:
+        from backend.services.postgres_service import postgres_service
+        pg_res = postgres_service.reserve_paper(
+            community_id=org_id,
+            org_id=pg_billing_org,
+            request_id=request_id or f"req_{os.urandom(6).hex()}",
+            request_fingerprint=img_hash,
+            img_hash=img_hash,
+            worker_id="ai_service",
+            record_id=record_id,
+        )
+        if not pg_res.get("reserved"):
+            sc = pg_res.get("status_code") or "limit_reached"
+            http_map = {"ai_paused": 403, "daily_cap_reached": 429}
+            return {
+                "success": False,
+                "error": f"Quota reservation refused ({sc}).",
+                "code": sc.upper(),
+                "http_status": http_map.get(sc, 402),
+            }
+        pg_exec_id = pg_res.get("execution_id")
+        pg_res_id = pg_res.get("reservation_id")
+        pg_lease_token = pg_res.get("lease_token")
         has_reserved_paper = True
+    else:
+        has_reserved_paper = False
+        if not is_free_rescan:
+            reserved, res_code, papers_left = database.reserve_paper(org_id=org_id, record_id=record_id, db_path=target_db)
+            if not reserved:
+                if res_code == "ai_paused":
+                    return {
+                        "success": False,
+                        "error": "AI processing is currently paused by administrator kill switch.",
+                        "code": "AI_PAUSED",
+                        "http_status": 403
+                    }
+                if res_code == "daily_cap_reached":
+                    return {
+                        "success": False,
+                        "error": "Daily paper intake cap has been reached for this organization.",
+                        "code": "DAILY_CAP_REACHED",
+                        "http_status": 429
+                    }
+                if res_code in ("limit_reached", "grace_exceeded"):
+                    return {
+                        "success": False,
+                        "error": "Paper quota limit reached. Please purchase add-on papers or upgrade plan.",
+                        "code": "LIMIT_REACHED",
+                        "http_status": 402
+                    }
+            has_reserved_paper = True
 
     def _safe_release_paper(reason: str):
         nonlocal has_reserved_paper
         if has_reserved_paper and not is_free_rescan:
             try:
-                database.release_paper(org_id=org_id, record_id=record_id, reason=reason, db_path=target_db)
+                if pg_mode:
+                    from backend.services.postgres_service import postgres_service
+                    postgres_service.release_paper(
+                        community_id=org_id,
+                        org_id=pg_billing_org,
+                        record_id=record_id,
+                        reservation_id=pg_res_id,
+                        reason=reason,
+                    )
+                else:
+                    database.release_paper(org_id=org_id, record_id=record_id, reason=reason, db_path=target_db)
                 has_reserved_paper = False
             except Exception as rel_err:
                 logger.warning("Could not release paper quota (reason: %s): %s", reason, rel_err)
@@ -1505,6 +1572,28 @@ def extract(
     # Step 2: Use paediatric extraction prompt exclusively
     prompt_to_use = PAEDIATRIC_EXTRACTION_PROMPT
 
+    from backend.services.extraction_outcome import classify_extraction_outcome
+
+    if pg_mode and pg_exec_id:
+        from backend.services.postgres_service import postgres_service
+        dispatched_ok = postgres_service.mark_extraction_dispatched(
+            execution_id=pg_exec_id,
+            worker_id="ai_service",
+            lease_token=pg_lease_token,
+            attempt_id=pg_attempt_id,
+            attempt_no=1,
+            model=getattr(service, "primary_model", "claude-sonnet"),
+        )
+        if not dispatched_ok:
+            return {
+                "success": False,
+                "error": "Could not record provider dispatch; extraction aborted before calling AI.",
+                "code": "DISPATCH_MARK_FAILED",
+                "http_status": 503,
+            }
+
+    extraction_exc = None
+    extraction_res = None
     try:
         try:
             extraction_res = service.extract_from_images(
@@ -1523,40 +1612,89 @@ def extract(
                 health_assessment_mime="image/jpeg"
             )
     except Exception as e:
-        logger.exception("AI extraction exception: %s", e)
-        _safe_release_paper("exception")
+        logger.error("AI extraction exception (%s) for req_id=%s", type(e).__name__, request_id)
+        extraction_exc = e
+
+    outcome = classify_extraction_outcome(result=extraction_res, exc=extraction_exc)
+    if outcome != "settle":
+        if pg_mode and pg_exec_id:
+            from backend.services.postgres_service import postgres_service
+            pg_outcome = "definite_failure" if outcome == "definite_failure" else "outcome_unknown"
+            postgres_service.fail_or_mark_unknown_extraction(
+                execution_id=pg_exec_id,
+                worker_id="ai_service",
+                lease_token=pg_lease_token,
+                outcome=pg_outcome,
+                error_code=type(extraction_exc).__name__ if extraction_exc else str((extraction_res or {}).get("code") or "EXTRACTION_FAILED"),
+                attempt_id=pg_attempt_id,
+                http_status=(extraction_res or {}).get("http_status") if isinstance(extraction_res, dict) else None,
+                reason="definite_failure" if outcome == "definite_failure" else "uncertain_outcome",
+            )
+        elif outcome == "definite_failure":
+            _safe_release_paper("definite_failure")
+        elif outcome == "uncertain":
+            database.log_usage_ledger(
+                org_id=org_id,
+                record_id=record_id or request_id or f"hold_{os.urandom(4).hex()}",
+                action="uncertain_hold",
+                notes="Extraction outcome uncertain; held pending admin reconciliation",
+                db_path=target_db,
+            )
+
+        if outcome == "uncertain":
+            return {
+                "success": False,
+                "error": "AI extraction outcome is uncertain (the scan may have been processed). Please do not rescan blindly; ask an administrator to resolve this pending extraction.",
+                "code": "EXTRACTION_OUTCOME_UNCERTAIN",
+                "http_status": 502,
+            }
+        if isinstance(extraction_res, dict):
+            extraction_res["status"] = "needs_manual"
+            extraction_res.setdefault("http_status", 422)
+            return extraction_res
         return {
             "success": False,
-            "error": f"Claude extraction error: {str(e)}",
-            "code": "EXTRACTION_EXCEPTION",
-            "http_status": 500
+            "error": "AI extraction was rejected before processing.",
+            "code": "EXTRACTION_DEFINITE_FAILURE",
+            "http_status": 422,
         }
 
     # Log calls in usage_ledger
     calls = extraction_res.get("calls", [])
-    for call_info in calls:
-        if call_info:
-            action = "escalation_call" if call_info.get("model") == service.fallback_model else "extract_call"
-            database.log_usage_ledger(
-                org_id=org_id,
-                record_id=record_id,
-                action=action,
-                model=call_info.get("model"),
-                tokens_in=call_info.get("tokens_in", 0),
-                tokens_out=call_info.get("tokens_out", 0),
-                tokens_think=call_info.get("tokens_think", 0),
-                seconds=call_info.get("seconds", 0.0),
-                cost_rs=call_info.get("cost_rs", 0.0),
-                notes=f"template:{authoritative_primary_tid}",
-                db_path=target_db
-            )
-
-    if not extraction_res.get("success"):
-        # Failed reads are free: release paper
-        _safe_release_paper("extraction_failed")
-        extraction_res["status"] = "needs_manual"
-        extraction_res["http_status"] = 422
-        return extraction_res
+    if pg_mode and pg_exec_id:
+        from backend.services.postgres_service import postgres_service
+        c0 = calls[0] if calls and calls[0] else {}
+        postgres_service.complete_extraction_execution(
+            execution_id=pg_exec_id,
+            worker_id="ai_service",
+            lease_token=pg_lease_token,
+            attempt_id=pg_attempt_id,
+            http_status=200,
+            tokens_in=int(c0.get("tokens_in", 0)),
+            tokens_out=int(c0.get("tokens_out", 0)),
+            tokens_think=int(c0.get("tokens_think", 0)),
+            seconds=float(c0.get("seconds", 0.0)),
+            cost_rs=float(c0.get("cost_rs", 0.0)),
+            notes=f"template:{authoritative_primary_tid}",
+            result_json=extraction_res.get("data") or {},
+        )
+    else:
+        for call_info in calls:
+            if call_info:
+                action = "escalation_call" if call_info.get("model") == service.fallback_model else "extract_call"
+                database.log_usage_ledger(
+                    org_id=org_id,
+                    record_id=record_id,
+                    action=action,
+                    model=call_info.get("model"),
+                    tokens_in=call_info.get("tokens_in", 0),
+                    tokens_out=call_info.get("tokens_out", 0),
+                    tokens_think=call_info.get("tokens_think", 0),
+                    seconds=call_info.get("seconds", 0.0),
+                    cost_rs=call_info.get("cost_rs", 0.0),
+                    notes=f"template:{authoritative_primary_tid}",
+                    db_path=target_db
+                )
 
     # Normalization via default_extraction_pipeline (glossary + invariants)
     # Normalizes BOTH Page 1 (History) and Page 2 (Examination) templates with safe cross-page coalescence

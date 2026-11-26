@@ -1,9 +1,18 @@
 """Unit tests for Claude Vision AI service abstraction and error handling."""
 
 import os
+import io
 import pytest
 from unittest.mock import patch, MagicMock
+from PIL import Image
 from backend.services.claude_service import ClaudeService, DEFAULT_CLAUDE_MODEL
+
+
+def _valid_test_image_bytes():
+    buf = io.BytesIO()
+    img = Image.new("RGB", (100, 100), color=(255, 255, 255))
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
 
 
 def test_claude_service_unconfigured():
@@ -37,7 +46,8 @@ def test_claude_service_auth_error(mock_post):
     mock_post.return_value = mock_resp
 
     service = ClaudeService(api_key="sk-ant-invalid_key_testing")
-    res = service.extract_from_images(b"img1", "image/jpeg", b"img2", "image/jpeg")
+    img = _valid_test_image_bytes()
+    res = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
     assert res["success"] is False
     assert res["code"] == "AUTH_ERROR"
     assert res["manual_entry_allowed"] is True
@@ -62,7 +72,8 @@ def test_claude_service_successful_extraction(mock_post):
     mock_post.return_value = mock_resp
 
     service = ClaudeService(api_key="sk-ant-valid_testing_key")
-    res = service.extract_from_images(b"img1", "image/jpeg", b"img2", "image/jpeg")
+    img = _valid_test_image_bytes()
+    res = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
     assert res["success"] is True
     assert res["data"]["person_name"] == "Rohan M"
     assert res["data"]["age"] == "42"

@@ -1,7 +1,7 @@
 """Unified AI Backend Pipeline for Clinical Intake Document OCR.
 
-A single unified pipeline for all vision AI providers:
-- Auto-detects provider from API key format (NVIDIA NIM, Groq, Gemini, OpenAI, Anthropic, OpenRouter)
+A single unified pipeline for Anthropic Claude Vision:
+- Uses Anthropic Claude exclusively for clinical intake OCR
 - Allows dynamic API key, model, and provider injection via request, headers, or environment
 - Pre-flight image optimization (orientation correction, max-edge resizing, compression, stitching)
 - Comprehensive clinical parameter checking (8 clinical sections, 95+ fields, [value, confidence])
@@ -96,14 +96,6 @@ def resolve_api_key_for_provider(provider: str = "claude", explicit_key: Optiona
     if explicit_key and len(explicit_key.strip()) > 8:
         return explicit_key.strip()
     return os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if prov == "openai":
-        return os.getenv("OPENAI_API_KEY", "").strip()
-    if prov == "openrouter":
-        return os.getenv("OPENROUTER_API_KEY", "").strip()
-    if prov in ("anthropic", "claude"):
-        return os.getenv("ANTHROPIC_API_KEY", "").strip()
-    
-    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +350,7 @@ def preprocess_clinical_image(
 
 
 def stitch_pages_side_by_side(p1_bytes: bytes, p2_bytes: bytes, target_h: int = 1200, quality: int = 82) -> bytes:
-    """Stitch 2 document pages side-by-side into 1 image for single-image vision endpoints (e.g. NVIDIA NIM)."""
+    """Stitch 2 document pages side-by-side into 1 image for single-image vision endpoints."""
     try:
         im1 = Image.open(io.BytesIO(p1_bytes))
         im2 = Image.open(io.BytesIO(p2_bytes))

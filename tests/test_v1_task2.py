@@ -44,12 +44,13 @@ def _create_dark_image(width=600, height=800, brightness=30):
 
 
 def _create_glare_image(width=600, height=800):
-    """Generate an image with a severe white specular glare blowout (> 15% clipped at 255)."""
-    img = Image.new("RGB", (width, height), color=(140, 140, 140))
+    """Generate a realistic camera-lit document image with a circular white glare spot (> 12% saturated)."""
+    img = Image.new("RGB", (width, height), color=(215, 215, 215))
     draw = ImageDraw.Draw(img)
-    glare_w = int(width * 0.5)
-    glare_h = int(height * 0.5)
-    draw.rectangle([100, 100, 100 + glare_w, 100 + glare_h], fill=(255, 255, 255))
+    draw.rectangle([8, 8, width - 9, height - 9], outline=(20, 20, 20), width=4)
+    for y in range(50, height - 50, 35):
+        draw.text((40, y), "PATIENT HISTORY & CLINICAL SCREENING FORM", fill=(20, 20, 20))
+    draw.ellipse([int(width * 0.22), int(height * 0.25), int(width * 0.78), int(height * 0.65)], fill=(255, 255, 255))
     return img
 
 
@@ -65,7 +66,15 @@ def test_client_and_db(tmp_path, monkeypatch):
     db_file = str(tmp_path / "test_task2.db")
     app = create_app(db_path=db_file)
     app.config["TESTING"] = True
-    token = create_access_token(user_id="doc_task2", role="admin", org_id="org_default")
+    database.get_or_create_doctor(
+        email="doc_task2@example.com",
+        full_name="Dr Task2",
+        auth_id="doc_task2",
+        community_id="org_default",
+        community_role="community_admin",
+        db_path=db_file,
+    )
+    token = create_access_token(user_id="doc_task2", role="community_admin", org_id="org_default", email="doc_task2@example.com")
     with app.test_client() as client:
         client.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {token}"
         yield client, db_file
@@ -87,7 +96,7 @@ def test_assess_image_quality_blurred():
     blurred_img = sharp_img.filter(ImageFilter.GaussianBlur(radius=6))
     res = assess_image_quality(_image_to_bytes(blurred_img))
     assert res["ok"] is False
-    assert any("Blurry" in issue for issue in res["issues"])
+    assert any("blurry" in issue.lower() for issue in res["issues"])
     assert res["blur_score"] < 200.0
 
 

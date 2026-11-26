@@ -135,6 +135,12 @@ export async function refreshAuthSession() {
         if (data.refresh_token) {
           localStorage.setItem('refresh_token', data.refresh_token);
         }
+        // Propagate refreshed token to active Realtime connection
+        if (typeof window !== 'undefined' && window.realtimeManager && typeof window.realtimeManager.setAuth === 'function') {
+          window.realtimeManager.setAuth(data.access_token);
+        } else if (typeof window !== 'undefined' && window.supabaseClient?.realtime?.setAuth) {
+          window.supabaseClient.realtime.setAuth(data.access_token).catch(() => {});
+        }
         return data.access_token;
       }
     }
@@ -155,6 +161,15 @@ export const api = {
     return request('/api/status');
   },
 
+  async getRealtimeConfig() {
+    return request('/api/config/realtime');
+  },
+
+  async getCampLiveEvents(campId, sinceId = 0) {
+    const q = sinceId > 0 ? `?since_id=${sinceId}` : '';
+    return request(`/api/camps/${encodeURIComponent(campId)}/live-events${q}`);
+  },
+
   async getQualityConfig() {
     return request('/api/config/quality');
   },
@@ -168,8 +183,10 @@ export const api = {
     });
   },
 
-  async getStats() {
-    return request('/api/stats');
+  async getStats(communityId = null) {
+    const commId = communityId || (typeof localStorage !== 'undefined' ? localStorage.getItem('clinic_community_id') : null);
+    const qs = commId ? `?community_id=${encodeURIComponent(commId)}` : '';
+    return request(`/api/stats${qs}`);
   },
 
   async login(payload) {
@@ -314,11 +331,69 @@ export const api = {
     return request('/api/camps');
   },
 
-  async createCamp(name, expectedRecords = 100, dateStr = 'Today') {
+  async createCamp(name, expectedRecords = 100, dateStr = 'Today', location = 'Chennai Health Camp', targetGroup = 'adult') {
     return request('/api/camps', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, expected_records: expectedRecords, date_str: dateStr })
+      body: JSON.stringify({ name, expected_records: expectedRecords, date_str: dateStr, location, target_group: targetGroup })
+    });
+  },
+
+  async joinCamp(campCode) {
+    return request('/api/camps/join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ camp_code: campCode })
+    });
+  },
+
+  async archiveCamp(campId, isArchived = true) {
+    return request(`/api/camps/${encodeURIComponent(campId)}/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ is_archived: isArchived })
+    });
+  },
+
+  async deleteCamp(campId) {
+    return request(`/api/camps/${encodeURIComponent(campId)}`, {
+      method: 'DELETE'
+    });
+  },
+
+  async getStudents(query = null, communityId = null) {
+    const params = new URLSearchParams();
+    if (query) params.append('q', query);
+    if (communityId) params.append('community_id', communityId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return request(`/api/students${qs}`);
+  },
+
+  async createStudent(studentData) {
+    return request('/api/students', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(studentData)
+    });
+  },
+
+  async getStudent(studentId) {
+    return request(`/api/students/${encodeURIComponent(studentId)}`);
+  },
+
+  async updateStudent(studentId, data) {
+    return request(`/api/students/${encodeURIComponent(studentId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+  },
+
+  async createScreeningEvent(campId, studentId, classAndSection = '') {
+    return request('/api/screening-events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ camp_id: campId, student_id: studentId, class_and_section: classAndSection })
     });
   },
 
@@ -397,19 +472,40 @@ export const api = {
   async saveRecord(recordData, requestId = null) {
     const headers = { 'Content-Type': 'application/json' };
     if (requestId) headers['X-Request-ID'] = requestId;
-    return request('/api/records', {
+    const res = await request('/api/records', {
       method: 'POST',
       headers,
       body: JSON.stringify(recordData)
     });
+    if (window.realtimeManager && typeof window.realtimeManager.broadcastCampUpdate === 'function') {
+      window.realtimeManager.broadcastCampUpdate('INTAKE_COMPLETED', recordData?.camp_id, recordData?.community_id);
+    }
+    return res;
+  },
+
+  async getHeldReservations(communityId = null) {
+    const q = communityId ? `?community_id=${encodeURIComponent(communityId)}` : '';
+    return request(`/api/admin/held-reservations${q}`);
+  },
+
+  async reconcileReservation(payload) {
+    return request('/api/admin/reconcile-reservation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {})
+    });
   },
 
   async reviewRecord(recordId, updateData, reviewer = 'Attending Physician') {
-    return request(`/api/records/${encodeURIComponent(recordId)}/review`, {
+    const res = await request(`/api/records/${encodeURIComponent(recordId)}/review`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...updateData, reviewed_by: reviewer })
     });
+    if (window.realtimeManager && typeof window.realtimeManager.broadcastCampUpdate === 'function') {
+      window.realtimeManager.broadcastCampUpdate('RECORD_APPROVED');
+    }
+    return res;
   },
 
   async clearAllData() {
@@ -527,11 +623,15 @@ export const api = {
     if (recordUpdates && typeof recordUpdates === 'object') {
       Object.assign(payload, recordUpdates);
     }
-    return request(`/api/records/${encodeURIComponent(recordId)}/approve`, {
+    const res = await request(`/api/records/${encodeURIComponent(recordId)}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
+    if (window.realtimeManager && typeof window.realtimeManager.broadcastCampUpdate === 'function') {
+      window.realtimeManager.broadcastCampUpdate('RECORD_APPROVED');
+    }
+    return res;
   },
 
   async getUsage() {
@@ -544,22 +644,6 @@ export const api = {
     return request(`/api/usage/ledger?page=${page}&limit=${limit}`, {
       headers: { 'X-Admin-Key': 'admin_secret_key' }
     });
-  },
-
-  async createBillingOrder(papers = 1000) {
-    return request('/api/billing/order', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ papers })
-    });
-  },
-
-  async getInvoices() {
-    return request('/api/billing/invoices');
-  },
-
-  getInvoiceDownloadUrl(invoiceNumber) {
-    return `${API_BASE}/api/billing/invoices/${encodeURIComponent(invoiceNumber)}/download`;
   },
 
   async setAiPause(orgId = null, paused = true) {

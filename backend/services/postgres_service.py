@@ -1,0 +1,1693 @@
+"""PostgreSQL integration service for Ink2Insights.
+Provides authoritative PostgreSQL persistence for Staging (and future Production).
+
+Enforces:
+1. Strict database backend mode ('sqlite' vs 'postgresql').
+2. NO silent fallback to SQLite when PostgreSQL is configured.
+3. Decoupled paediatric and adult clinical record routing.
+4. Student identity management and atomic duplicate screening prevention.
+5. Multi-tenant Row Level Security (RLS) context establishment.
+"""
+
+import os
+import re
+import json
+import secrets
+import logging
+import urllib.parse
+from typing import Dict, Any, List, Optional, Tuple
+from datetime import datetime, timezone
+import requests
+
+try:
+    import psycopg2
+    from psycopg2 import pool, extras
+    PSYCOPG2_AVAILABLE = True
+except ImportError:
+    PSYCOPG2_AVAILABLE = False
+
+logger = logging.getLogger("doc_scanner.postgres")
+
+class DuplicateScreeningError(Exception):
+    """Raised when a student has already been screened in the specified camp session."""
+    pass
+
+# Explicit schema columns for strict mapping and payload sanitation
+TABLE_COLUMNS = {
+    "communities": {
+        'id', 'name', 'code', 'creator_name', 'creator_email', 'created_at', 'expires_at'
+    },
+    "doctors": {
+        'id', 'auth_id', 'email', 'full_name', 'specialization', 'avatar_url',
+        'phone', 'community_id', 'community_code', 'community_role', 'is_active',
+        'pin_hash', 'pin_salt', 'created_at', 'updated_at'
+    },
+    "camps": {
+        'id', 'name', 'date_str', 'expected_records', 'location', 'created_by',
+        'community_id', 'target_group', 'camp_code', 'is_archived', 'created_at', 'updated_at'
+    },
+    "camp_members": {
+        'id', 'camp_id', 'community_id', 'user_id', 'joined_via', 'joined_at', 'is_active'
+    },
+    "record_audit_log": {
+        'id', 'record_id', 'org_id', 'user_id', 'user_role', 'action',
+        'field_name', 'old_value', 'new_value', 'created_at'
+    },
+    "students": {
+        'id', 'community_id', 'school_name', 'canonical_school_name', 'admission_id',
+        'canonical_admission_id', 'full_name', 'canonical_name', 'dob', 'gender',
+        'parent_guardian_name', 'emergency_contact_phone', 'address', 'created_at', 'updated_at'
+    },
+    "screening_events": {
+        'id', 'camp_id', 'student_id', 'community_id', 'class_and_section', 'status', 'created_at'
+    },
+    "files": {
+        'id', 'org_id', 'record_id', 'file_type', 'original_filename', 'storage_path', 'mime_type', 'file_size', 'created_at'
+    },
+    "records": {
+        'id', 'camp_id', 'person_name', 'age', 'gender', 'height', 'weight',
+        'blood_pressure', 'examination_details', 'referral_details', 'missing_fields',
+        'uncertain_fields', 'extraction_notes', 'structured_record', 'status',
+        'page1_preview', 'page2_preview', 'reviewer_notes', 'reviewed_by',
+        'reviewed_at', 'scanned_by', 'community_id', 'target_group', 'is_paediatric',
+        'paediatric_alerts', 'created_at', 'updated_at', 'edit_history', 'version',
+        'confidence_scores', 'consent_given', 'consent_signature', 'locked_by',
+        'locked_at', 'approved_by', 'approved_at', 'original_ai_extraction',
+        'quality_warning_bypassed', 'quality_bypassed', 'template_id',
+        'template_version', 'form_family'
+    },
+    "paediatric_records": {
+        'id', 'camp_id', 'community_id', 'student_id', 'screening_event_id',
+        'person_name', 'age', 'gender', 'height', 'weight', 'bmi', 'bmi_centile',
+        'bmi_classification', 'blood_pressure', 'bp_percentile', 'bp_classification',
+        'pulse', 'spinal_caliper_atr', 'head_circumference', 'muac', 'screening_type',
+        'school_name', 'class_and_section', 'admission_id', 'moc_doc_id', 'dob',
+        'blood_group', 'parent_guardian_name', 'emergency_contact_phone', 'address',
+        'birth_history', 'milestones', 'immunization_status', 'dietary_habits',
+        'known_allergies', 'vital_signs_status', 'gait_status', 'ears_hearing_status',
+        'otoscopy_findings', 'oral_cavity_throat', 'lymph_nodes', 'systemic_findings',
+        'vision_distant_right', 'vision_distant_left', 'color_vision',
+        'squint_strabismus', 'dental_caries', 'malocclusion', 'oral_hygiene',
+        'examination_details', 'referral_specialist', 'referral_reason',
+        'referral_details', 'paediatric_alerts', 'consent_given', 'consent_signature',
+        'status', 'missing_fields', 'uncertain_fields', 'extraction_notes',
+        'structured_record', 'page1_preview', 'page2_preview', 'reviewer_notes',
+        'reviewed_by', 'reviewed_at', 'approved_by', 'approved_at', 'scanned_by',
+        'edit_history', 'version', 'confidence_scores', 'locked_by', 'locked_at',
+        'original_ai_extraction', 'quality_warning_bypassed', 'created_at',
+        'updated_at', 'quality_bypassed', 'template_id', 'template_version', 'form_family'
+    },
+    "adult_records": {
+        'id', 'camp_id', 'community_id', 'person_name', 'age', 'gender', 'height',
+        'weight', 'blood_pressure', 'pulse', 'rbs', 'waist_circumference',
+        'ecg_notes', 'echo_notes', 'examination_details', 'referral_details',
+        'marital_status', 'parent_spouse_name', 'no_of_children', 'address',
+        'mobile_number', 'blood_group', 'dob', 'admission_id', 'moc_doc_id',
+        'school_college_name', 'staff_student_type', 'shift', 'year_of_study',
+        'course_dept', 'section', 'medical_history', 'family_history',
+        'vision_category', 'distant_vision_right', 'distant_vision_left',
+        'dental_status', 'dental_abnormality', 'dental_advice', 'consent_given',
+        'consent_signature', 'status', 'missing_fields', 'uncertain_fields',
+        'extraction_notes', 'structured_record', 'page1_preview', 'page2_preview',
+        'reviewer_notes', 'reviewed_by', 'reviewed_at', 'approved_by',
+        'approved_at', 'scanned_by', 'edit_history', 'version', 'confidence_scores',
+        'locked_by', 'locked_at', 'original_ai_extraction',
+        'quality_warning_bypassed', 'created_at', 'updated_at', 'quality_bypassed',
+        'template_id', 'template_version', 'form_family'
+    }
+}
+
+JSON_FIELDS = {
+    "missing_fields", "uncertain_fields", "structured_record",
+    "paediatric_alerts", "original_ai_extraction",
+    "edit_history", "confidence_scores"
+}
+
+BOOLEAN_FIELDS = {
+    "quality_warning_bypassed", "quality_bypassed", "is_paediatric", "is_active", "consent_given"
+}
+
+def sanitize_for_table(table_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Sanitize and format fields for the target PostgreSQL table."""
+    valid_cols = TABLE_COLUMNS.get(table_name, set())
+    sanitized: Dict[str, Any] = {}
+    for k, v in payload.items():
+        if valid_cols and k not in valid_cols:
+            continue
+        if k in BOOLEAN_FIELDS:
+            if isinstance(v, list):
+                v = bool(len(v) > 0)
+            elif isinstance(v, (int, str)):
+                v = v in (1, "1", "true", "True", True)
+            elif v is not None:
+                v = bool(v)
+        elif k in JSON_FIELDS and isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except Exception:
+                pass
+        sanitized[k] = v
+    return sanitized
+
+class PostgresService:
+    def __init__(self, url: Optional[str] = None, key: Optional[str] = None, db_url: Optional[str] = None):
+        self.backend_mode = os.getenv("DATABASE_BACKEND", "sqlite").strip().lower()
+        self.supabase_url = (url or os.getenv("SUPABASE_URL", "")).rstrip("/")
+        self.supabase_key = key or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "") or os.getenv("SUPABASE_KEY", "")
+        self.db_url = db_url or os.getenv("DATABASE_URL", "")
+        
+        self._session = requests.Session()
+        self._pg_pool = None
+        
+        if self.db_url and PSYCOPG2_AVAILABLE:
+            try:
+                self._pg_pool = pool.ThreadedConnectionPool(1, 10, self.db_url)
+                logger.info("Direct PostgreSQL connection pool initialized.")
+            except Exception as e:
+                logger.warning("Could not initialize direct psycopg2 pool: %s", e)
+
+    def is_postgresql_mode(self) -> bool:
+        """Return True if backend is explicitly configured for PostgreSQL."""
+        mode = os.getenv("DATABASE_BACKEND", self.backend_mode).strip().lower()
+        return mode in ("postgresql", "postgres")
+
+    def _headers(self) -> Dict[str, str]:
+        """Headers for Supabase PostgreSQL REST execution."""
+        return {
+            "apikey": self.supabase_key,
+            "Authorization": f"Bearer {self.supabase_key}",
+            "Content-Type": "application/json",
+            "Prefer": "return=representation"
+        }
+
+    def _rpc(self, fn_name: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        """Execute a PostgreSQL 003 RPC via Supabase PostgREST using service-role credentials."""
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/rpc/{fn_name}",
+            headers=self._headers(),
+            json=params or {},
+            timeout=10,
+        )
+        if r.status_code not in (200, 201, 204):
+            raise RuntimeError(f"RPC {fn_name} failed ({r.status_code}): {r.text[:250]}")
+        if r.status_code == 204:
+            return None
+        try:
+            return r.json()
+        except Exception:
+            return None
+
+    def resolve_billing_org(self, community_id: str) -> Optional[str]:
+        """Resolve billing org_id from community_billing_orgs; returns None if unmapped."""
+        if not community_id:
+            return None
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/community_billing_orgs?community_id=eq.{community_id}&select=org_id&limit=1",
+            headers=self._headers(),
+            timeout=5,
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0].get("org_id")
+        return None
+
+    def reserve_paper(
+        self,
+        community_id: str,
+        org_id: str,
+        request_id: str,
+        request_fingerprint: str,
+        img_hash: str,
+        worker_id: str,
+        record_id: Optional[str] = None,
+        lease_seconds: int = 60,
+    ) -> Dict[str, Any]:
+        out = self._rpc(
+            "rpc_reserve_paper",
+            {
+                "p_community_id": community_id,
+                "p_org_id": org_id,
+                "p_request_id": request_id,
+                "p_request_fingerprint": request_fingerprint,
+                "p_img_hash": img_hash,
+                "p_worker_id": worker_id,
+                "p_record_id": record_id,
+                "p_lease_seconds": lease_seconds,
+            },
+        )
+        return out[0] if isinstance(out, list) and out else (out or {})
+
+    def mark_extraction_dispatched(
+        self,
+        execution_id: str,
+        worker_id: str,
+        lease_token: int,
+        attempt_id: str,
+        attempt_no: int,
+        model: str,
+        is_fallback: bool = False,
+        lease_seconds: int = 240,
+    ) -> bool:
+        return bool(
+            self._rpc(
+                "rpc_mark_extraction_dispatched",
+                {
+                    "p_execution_id": execution_id,
+                    "p_worker_id": worker_id,
+                    "p_lease_token": lease_token,
+                    "p_attempt_id": attempt_id,
+                    "p_attempt_no": attempt_no,
+                    "p_model": model,
+                    "p_is_fallback": is_fallback,
+                    "p_lease_seconds": lease_seconds,
+                },
+            )
+        )
+
+    def complete_extraction_execution(
+        self,
+        execution_id: str,
+        worker_id: str,
+        lease_token: int,
+        attempt_id: str,
+        http_status: int,
+        tokens_in: int,
+        tokens_out: int,
+        tokens_think: int,
+        seconds: float,
+        cost_rs: float,
+        notes: str,
+        result_json: Dict[str, Any],
+    ) -> bool:
+        return bool(
+            self._rpc(
+                "rpc_complete_extraction_execution",
+                {
+                    "p_execution_id": execution_id,
+                    "p_worker_id": worker_id,
+                    "p_lease_token": lease_token,
+                    "p_attempt_id": attempt_id,
+                    "p_http_status": http_status,
+                    "p_tokens_in": tokens_in,
+                    "p_tokens_out": tokens_out,
+                    "p_tokens_think": tokens_think,
+                    "p_seconds": seconds,
+                    "p_cost_rs": cost_rs,
+                    "p_notes": notes,
+                    "p_result_json": result_json,
+                },
+            )
+        )
+
+    def fail_or_mark_unknown_extraction(
+        self,
+        execution_id: str,
+        worker_id: str,
+        lease_token: int,
+        outcome: str,
+        error_code: str,
+        attempt_id: Optional[str] = None,
+        http_status: Optional[int] = None,
+        reason: str = "extraction_failed",
+    ) -> str:
+        res = self._rpc(
+            "rpc_fail_or_mark_unknown_extraction",
+            {
+                "p_execution_id": execution_id,
+                "p_worker_id": worker_id,
+                "p_lease_token": lease_token,
+                "p_outcome": outcome,
+                "p_error_code": error_code,
+                "p_attempt_id": attempt_id,
+                "p_http_status": http_status,
+                "p_reason": reason,
+            },
+        )
+        return str(res or "")
+
+    def release_paper(
+        self,
+        community_id: str,
+        org_id: str,
+        record_id: Optional[str] = None,
+        reservation_id: Optional[str] = None,
+        reason: str = "manual_release",
+    ) -> int:
+        res = self._rpc(
+            "rpc_release_paper",
+            {
+                "p_community_id": community_id,
+                "p_org_id": org_id,
+                "p_record_id": record_id,
+                "p_reservation_id": reservation_id,
+                "p_reason": reason,
+            },
+        )
+        return int(res or 0)
+
+    def reconcile_held_reservation(
+        self,
+        reservation_id: str,
+        org_id: str,
+        admin_user_id: str,
+        decision: str,
+        reason: str,
+        evidence_ref: str,
+    ) -> str:
+        res = self._rpc(
+            "rpc_reconcile_held_reservation",
+            {
+                "p_reservation_id": reservation_id,
+                "p_org_id": org_id,
+                "p_admin_user_id": admin_user_id,
+                "p_decision": decision,
+                "p_reason": reason,
+                "p_evidence_ref": evidence_ref,
+            },
+        )
+        return str(res or "")
+
+    def release_expired_reservations(self, expiry_days: int = 7) -> int:
+        out = self._rpc("rpc_release_expired_reservations", {"p_expiry_days": expiry_days})
+        row = out[0] if isinstance(out, list) and out else (out if isinstance(out, dict) else {})
+        return int(row.get("released_count", 0))
+
+    def get_usage_ledger(self, org_id: str, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/usage_ledger?org_id=eq.{org_id}&order=created_at.desc&limit={limit}&offset={offset}",
+            headers=self._headers(),
+            timeout=5,
+        )
+        return r.json() if r.status_code == 200 else []
+
+    def get_daily_cap_status(self, org_id: str) -> Dict[str, Any]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/orgs?id=eq.{org_id}&select=id,papers_included,papers_used,daily_cap&limit=1",
+            headers=self._headers(),
+            timeout=5,
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return {}
+
+    def has_held_reservation_for_record(self, record_id: str, org_id: Optional[str] = None) -> bool:
+        """Return True if record_id has an active outcome_unknown or provider_dispatched reservation."""
+        if not record_id:
+            return False
+        q = (
+            f"{self.supabase_url}/rest/v1/paper_reservations"
+            f"?record_id=eq.{urllib.parse.quote(str(record_id))}"
+            f"&status=in.(outcome_unknown,provider_dispatched)&select=id&limit=1"
+        )
+        if org_id:
+            q += f"&org_id=eq.{urllib.parse.quote(str(org_id))}"
+        r = self._session.get(q, headers=self._headers(), timeout=5)
+        return bool(r.status_code == 200 and r.json())
+
+    def list_held_reservations(self, org_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        """List held/uncertain reservations for an org without any PHI."""
+        if not org_id:
+            return []
+        q = (
+            f"{self.supabase_url}/rest/v1/paper_reservations"
+            f"?org_id=eq.{urllib.parse.quote(str(org_id))}"
+            f"&status=in.(outcome_unknown,provider_dispatched)"
+            f"&select=id,record_id,status,created_at&order=created_at.desc&limit={max(1, int(limit))}"
+        )
+        r = self._session.get(q, headers=self._headers(), timeout=5)
+        if r.status_code != 200:
+            return []
+        now_dt = datetime.now(timezone.utc)
+        items: List[Dict[str, Any]] = []
+        for row in (r.json() or []):
+            created_at = row.get("created_at")
+            age_seconds = None
+            if created_at:
+                try:
+                    dt = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+                    age_seconds = max(0, int((now_dt - dt).total_seconds()))
+                except Exception:
+                    age_seconds = None
+            items.append({
+                "reservation_id": row.get("id"),
+                "record_id": row.get("record_id"),
+                "state": row.get("status"),
+                "age_seconds": age_seconds,
+                "created_at": created_at,
+            })
+        return items
+
+    def assert_healthy(self):
+        """Verify PostgreSQL connectivity. Fail fast if configured as PostgreSQL."""
+        if not self.is_postgresql_mode():
+            return
+        
+        # Ensure credentials re-loaded from current environment
+        url = (os.getenv("SUPABASE_URL", "") or self.supabase_url).rstrip("/")
+        key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "") or os.getenv("SUPABASE_KEY", "") or self.supabase_key
+        
+        if not url or not key:
+            raise RuntimeError(
+                "DATABASE_BACKEND is configured as 'postgresql', but SUPABASE_URL or SUPABASE_KEY is missing. "
+                "Silent fallback to SQLite is prohibited."
+            )
+            
+        try:
+            r = self._session.get(
+                f"{url}/rest/v1/",
+                headers={"apikey": key, "Authorization": f"Bearer {key}"},
+                timeout=5
+            )
+            if r.status_code != 200:
+                raise RuntimeError(
+                    f"PostgreSQL backend responded with HTTP {r.status_code}: {r.text[:200]}. "
+                    "Silent fallback to SQLite is prohibited."
+                )
+        except Exception as e:
+            raise RuntimeError(
+                f"PostgreSQL connection check failed: {e}. Silent fallback to SQLite is prohibited."
+            )
+
+    # -------------------------------------------------------------------------
+    # COMMUNITIES & DOCTORS
+    # -------------------------------------------------------------------------
+    def get_community_by_id(self, community_id: str) -> Optional[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/communities?id=eq.{community_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return None
+
+    def get_community_by_code(self, code: str) -> Optional[Dict[str, Any]]:
+        clean_code = str(code).strip()
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/communities?code=ilike.{clean_code}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return None
+
+    def create_community(self, comm_data: Dict[str, Any]) -> Dict[str, Any]:
+        clean = sanitize_for_table("communities", comm_data)
+        if not clean.get("created_at"):
+            clean["created_at"] = datetime.now(timezone.utc).isoformat()
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/communities",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code in (200, 201) and r.json():
+            return r.json()[0]
+        raise RuntimeError(f"Failed creating community in PostgreSQL: {r.text}")
+
+    def list_communities(self) -> List[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/communities?select=*&order=created_at.desc",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200:
+            return r.json()
+        return []
+
+    def get_doctor_by_email_or_auth(self, identifier: str) -> Optional[Dict[str, Any]]:
+        clean = str(identifier).strip()
+        import uuid
+        is_uuid = False
+        try:
+            uuid.UUID(clean)
+            is_uuid = True
+        except (ValueError, AttributeError):
+            is_uuid = False
+
+        if is_uuid:
+            query = f"or=(email.ilike.{clean.lower()},auth_id.eq.{clean},id.eq.{clean})"
+        else:
+            query = f"or=(email.ilike.{clean.lower()},id.eq.{clean})"
+
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/doctors?{query}&select=*&limit=1",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return None
+
+    def get_doctor_profile(self, doctor_id: str) -> Optional[Dict[str, Any]]:
+        return self.get_doctor_by_email_or_auth(doctor_id)
+
+    def create_doctor(self, doc_data: Dict[str, Any]) -> Dict[str, Any]:
+        clean = sanitize_for_table("doctors", doc_data)
+        now = datetime.now(timezone.utc).isoformat()
+        if not clean.get("created_at"):
+            clean["created_at"] = now
+        if not clean.get("updated_at"):
+            clean["updated_at"] = now
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/doctors",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code in (200, 201) and r.json():
+            return r.json()[0]
+        raise RuntimeError(f"Failed creating doctor in PostgreSQL: {r.text}")
+
+    def get_or_create_doctor(self, email: str, full_name: str, specialization: str = "General Physician",
+                            avatar_url: Optional[str] = None, auth_id: Optional[str] = None,
+                            community_id: Optional[str] = None, community_code: Optional[str] = None,
+                            community_role: Optional[str] = None) -> Dict[str, Any]:
+        existing = self.get_doctor_by_email_or_auth(email)
+        if existing:
+            return existing
+        clean_role = str(community_role).strip().lower() if community_role else None
+        if clean_role not in ("community_admin", "worker"):
+            clean_role = None
+        doc_data = {
+            "id": f"doc_{os.urandom(4).hex()}",
+            "auth_id": auth_id,
+            "email": email.strip().lower(),
+            "full_name": full_name.strip(),
+            "specialization": specialization.strip(),
+            "avatar_url": avatar_url,
+            "community_id": community_id,
+            "community_code": community_code,
+            "community_role": clean_role
+        }
+        return self.create_doctor(doc_data)
+
+    # -------------------------------------------------------------------------
+    # CAMPS
+    # -------------------------------------------------------------------------
+    def list_camps(self, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        url = f"{self.supabase_url}/rest/v1/camps?select=*&order=created_at.desc"
+        if community_id:
+            url += f"&community_id=eq.{community_id}"
+        r = self._session.get(url, headers=self._headers(), timeout=5)
+        if r.status_code == 200:
+            return r.json()
+        return []
+
+    def list_camps_with_stats(self, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        camps = self.list_camps(community_id)
+        # Fetch records summary to compute live statistics
+        url = f"{self.supabase_url}/rest/v1/records?select=id,camp_id,status"
+        if community_id:
+            url += f"&community_id=eq.{community_id}"
+        r_rec = self._session.get(url, headers=self._headers(), timeout=5)
+        records = r_rec.json() if r_rec.status_code == 200 else []
+
+        # Count per camp
+        counts: Dict[str, Dict[str, int]] = {}
+        for rec in records:
+            cid = rec.get("camp_id")
+            if not cid:
+                continue
+            if cid not in counts:
+                counts[cid] = {"total": 0, "to_check": 0, "reviewed": 0}
+            counts[cid]["total"] += 1
+            st = str(rec.get("status", "")).lower()
+            if st == "needs_review":
+                counts[cid]["to_check"] += 1
+            elif st in ("reviewed", "approved"):
+                counts[cid]["reviewed"] += 1
+
+        enriched = []
+        for c in camps:
+            cid = c.get("id")
+            stats = counts.get(cid, {"total": 0, "to_check": 0, "reviewed": 0})
+            exp = c.get("expected_records") or 100
+            scanned = stats["total"]
+            pct = round((scanned / exp * 100), 1) if exp > 0 else 0
+            enriched.append({
+                "id": cid,
+                "name": c.get("name"),
+                "date_str": c.get("date_str"),
+                "expected_records": exp,
+                "location": c.get("location"),
+                "created_by": c.get("created_by"),
+                "community_id": c.get("community_id"),
+                "target_group": c.get("target_group", "adult"),
+                "created_at": c.get("created_at"),
+                "total_scanned": scanned,
+                "to_check": stats["to_check"],
+                "reviewed": stats["reviewed"],
+                "percent_complete": pct,
+                "status": "completed" if (exp > 0 and scanned >= exp) else "in_progress"
+            })
+        return enriched
+
+    def get_camp_by_id(self, camp_id: str) -> Optional[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/camps?id=eq.{camp_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return None
+
+    def create_camp(self, camp_data: Dict[str, Any]) -> Dict[str, Any]:
+        clean = sanitize_for_table("camps", camp_data)
+        now = datetime.now(timezone.utc).isoformat()
+        if not clean.get("id"):
+            clean["id"] = f"camp_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
+        if not clean.get("created_at"):
+            clean["created_at"] = now
+        if not clean.get("updated_at"):
+            clean["updated_at"] = now
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/camps",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code in (200, 201) and r.json():
+            res = r.json()[0]
+            self.emit_camp_live_event(res.get("id"), res.get("community_id"), "CAMP_DATA_UPDATED")
+            return res
+        raise RuntimeError(f"Failed creating camp in PostgreSQL: {r.text}")
+
+    def update_camp(self, camp_id: str, camp_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        clean = sanitize_for_table("camps", camp_data)
+        clean["updated_at"] = datetime.now(timezone.utc).isoformat()
+        r = self._session.patch(
+            f"{self.supabase_url}/rest/v1/camps?id=eq.{camp_id}",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code in (200, 204):
+            updated = self.get_camp_by_id(camp_id)
+            if updated:
+                self.emit_camp_live_event(camp_id, updated.get("community_id"), "CAMP_DATA_UPDATED")
+            return updated
+        return None
+
+    def get_camp_by_code(self, camp_code: str) -> Optional[Dict[str, Any]]:
+        """Fetch camp by camp_code."""
+        code = (camp_code or "").strip().upper()
+        if not code:
+            return None
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/camps?camp_code=eq.{code}&select=*&limit=1",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return None
+
+    def archive_camp(self, camp_id: str, is_archived: bool = True) -> bool:
+        """Set camp is_archived status."""
+        r = self._session.patch(
+            f"{self.supabase_url}/rest/v1/camps?id=eq.{camp_id}",
+            headers=self._headers(),
+            json={"is_archived": is_archived, "updated_at": datetime.now(timezone.utc).isoformat()},
+            timeout=5
+        )
+        return r.status_code in (200, 204)
+
+    def delete_camp(self, camp_id: str) -> bool:
+        """Delete camp ONLY if empty. Fails closed if camp contains clinical records."""
+        # 1. Pre-check if camp contains records or events
+        r_rec = self._session.get(f"{self.supabase_url}/rest/v1/records?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+        if r_rec.status_code == 200 and r_rec.json():
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains clinical records. Archive the camp instead.")
+        r_p = self._session.get(f"{self.supabase_url}/rest/v1/paediatric_records?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+        if r_p.status_code == 200 and r_p.json():
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains paediatric records. Archive the camp instead.")
+        r_se = self._session.get(f"{self.supabase_url}/rest/v1/screening_events?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+        if r_se.status_code == 200 and r_se.json():
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains screening history. Archive the camp instead.")
+
+        r = self._session.delete(
+            f"{self.supabase_url}/rest/v1/camps?id=eq.{camp_id}",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 409 or "CAMP_DELETE_FORBIDDEN" in r.text or "23503" in r.text:
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains clinical history and cannot be physically deleted. Archive the camp instead.")
+        return r.status_code in (200, 204)
+
+    def join_camp_by_code(
+        self,
+        camp_code: str,
+        user_id: str,
+        user_role: str = "worker",
+        user_community_id: Optional[str] = None,
+        is_verified: bool = False,
+        joined_via: str = "camp_code"
+    ) -> Dict[str, Any]:
+        """Join camp via camp code using deployed Migration 002 camp_members schema."""
+        if not is_verified:
+            raise PermissionError("EMAIL_NOT_VERIFIED: Verified email required to join a camp")
+        if str(user_role or "").strip().lower() != "worker":
+            raise PermissionError(
+                "ROLE_INELIGIBLE: Only workers can join camps via camp code. "
+                "Administrators inherit community-wide camp access."
+            )
+
+        code = (camp_code or "").strip().upper()
+        camp = self.get_camp_by_code(code)
+        if not camp:
+            raise LookupError("CAMP_NOT_FOUND: Invalid camp code")
+        if bool(camp.get("is_archived")):
+            raise PermissionError("CAMP_ARCHIVED: Cannot join an archived camp")
+
+        camp_id = camp["id"]
+        camp_comm = camp.get("community_id")
+        if user_community_id and camp_comm and user_community_id != camp_comm:
+            raise PermissionError("COMMUNITY_MISMATCH: Worker cannot join a camp outside their registered community")
+
+        # Check existing membership using deployed user_id column
+        r_chk = self._session.get(
+            f"{self.supabase_url}/rest/v1/camp_members?camp_id=eq.{camp_id}&user_id=eq.{user_id}&select=id,is_active",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r_chk.status_code == 200 and r_chk.json():
+            existing_mem = r_chk.json()[0]
+            return {
+                "success": True,
+                "status": "ALREADY_MEMBER",
+                "membership_id": existing_mem.get("id"),
+                "camp_id": camp_id,
+                "camp_name": camp.get("name"),
+                "camp_code": camp.get("camp_code"),
+                "community_id": camp_comm
+            }
+
+        mid = f"cm_{os.urandom(8).hex()}"
+        payload = sanitize_for_table("camp_members", {
+            "id": mid,
+            "camp_id": camp_id,
+            "community_id": camp_comm,
+            "user_id": user_id,
+            "joined_via": joined_via if joined_via in ("camp_code", "invite", "admin_assigned") else "camp_code",
+            "joined_at": datetime.now(timezone.utc).isoformat(),
+            "is_active": True
+        })
+        r_ins = self._session.post(
+            f"{self.supabase_url}/rest/v1/camp_members",
+            headers=self._headers(),
+            json=payload,
+            timeout=5
+        )
+        if r_ins.status_code in (200, 201):
+            return {
+                "success": True,
+                "status": "JOINED",
+                "membership_id": mid,
+                "camp_id": camp_id,
+                "camp_name": camp.get("name"),
+                "camp_code": camp.get("camp_code"),
+                "community_id": camp_comm
+            }
+        err_text = r_ins.text or ""
+        if r_ins.status_code == 409 and ("23505" in err_text or "uq_camp_member" in err_text):
+            return {
+                "success": True,
+                "status": "ALREADY_MEMBER",
+                "camp_id": camp_id,
+                "camp_name": camp.get("name"),
+                "camp_code": camp.get("camp_code"),
+                "community_id": camp_comm
+            }
+        raise RuntimeError(f"Failed to join camp ({r_ins.status_code}): {err_text}")
+
+    def list_worker_assigned_camps(self, user_id: str, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List active camps assigned to this worker using deployed camp_members.user_id."""
+        url_mem = f"{self.supabase_url}/rest/v1/camp_members?user_id=eq.{user_id}&is_active=eq.true&select=camp_id"
+        if community_id:
+            url_mem += f"&community_id=eq.{community_id}"
+        r = self._session.get(url_mem, headers=self._headers(), timeout=5)
+        if r.status_code != 200 or not r.json():
+            return []
+        camp_ids = [m["camp_id"] for m in r.json() if m.get("camp_id")]
+        if not camp_ids:
+            return []
+        url = f"{self.supabase_url}/rest/v1/camps?id=in.({','.join(camp_ids)})&order=created_at.desc"
+        if community_id:
+            url += f"&community_id=eq.{community_id}"
+        r_camps = self._session.get(url, headers=self._headers(), timeout=5)
+        if r_camps.status_code == 200:
+            return [c for c in r_camps.json() if not bool(c.get("is_archived"))]
+        return []
+
+    # -------------------------------------------------------------------------
+    # STUDENTS & SCREENING EVENTS (DUPLICATE PREVENTION)
+    # -------------------------------------------------------------------------
+    def create_student(self, student_data: Dict[str, Any]) -> Dict[str, Any]:
+        import re
+        clean = sanitize_for_table("students", student_data)
+        now = datetime.now(timezone.utc).isoformat()
+        if not clean.get("id"):
+            clean["id"] = f"stu_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
+        if not clean.get("created_at"):
+            clean["created_at"] = now
+        if not clean.get("updated_at"):
+            clean["updated_at"] = now
+        if not clean.get("canonical_school_name"):
+            clean["canonical_school_name"] = re.sub(r'[^a-z0-9]', '', str(clean.get("school_name", "")).lower()) or "unknownschool"
+        if not clean.get("canonical_admission_id"):
+            clean["canonical_admission_id"] = re.sub(r'[^a-z0-9]', '', str(clean.get("admission_id", "")).lower()) or "unknownadm"
+        if not clean.get("canonical_name"):
+            clean["canonical_name"] = re.sub(r'[^a-z0-9]', '', str(clean.get("full_name", "")).lower()) or "unknownname"
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/students",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code in (200, 201) and r.json():
+            ev = r.json()[0]
+            self.emit_camp_live_event(clean.get("camp_id"), clean.get("community_id"), "INTAKE_COMPLETED")
+            return ev
+        raise RuntimeError(f"Failed creating student in PostgreSQL: {r.text}")
+
+    def get_student_by_id(self, student_id: str) -> Optional[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/students?id=eq.{student_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return None
+
+    def update_student(self, student_id: str, update_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Update permitted student profile fields with canonical search-key recomputation."""
+        existing = self.get_student_by_id(student_id)
+        if not existing:
+            return None
+        allowed = (
+            "school_name", "admission_id", "full_name", "dob",
+            "gender", "parent_guardian_name", "emergency_contact_phone", "address"
+        )
+        patch_payload: Dict[str, Any] = {}
+        for k in allowed:
+            if k in update_data:
+                patch_payload[k] = update_data[k]
+                if k == "school_name":
+                    patch_payload["canonical_school_name"] = re.sub(r"[^a-z0-9]", "", str(update_data[k] or "").lower())
+                elif k == "admission_id":
+                    patch_payload["canonical_admission_id"] = re.sub(r"[^a-z0-9]", "", str(update_data[k] or "").lower())
+                elif k == "full_name":
+                    patch_payload["canonical_name"] = re.sub(r"[^a-z0-9]", "", str(update_data[k] or "").lower())
+        if not patch_payload:
+            return existing
+        patch_payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        clean = sanitize_for_table("students", patch_payload)
+        r = self._session.patch(
+            f"{self.supabase_url}/rest/v1/students?id=eq.{student_id}",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code not in (200, 201, 204):
+            raise RuntimeError(f"Failed updating student in PostgreSQL ({r.status_code}): {r.text}")
+        return self.get_student_by_id(student_id)
+
+    def get_student_screening_history(self, student_id: str) -> List[Dict[str, Any]]:
+        """Fetch screening events and associated camp metadata for a student."""
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/screening_events?student_id=eq.{student_id}&select=*,camps(name,date_str,location)&order=created_at.desc",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"Failed fetching student screening history ({r.status_code}): {r.text}")
+        rows = r.json() or []
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            camp_info = row.pop("camps", None) or {}
+            if isinstance(camp_info, dict):
+                row["camp_name"] = camp_info.get("name")
+                row["date_str"] = camp_info.get("date_str")
+                row["camp_location"] = camp_info.get("location")
+            results.append(row)
+        return results
+
+    def create_screening_event(self, event_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Insert screening event. Enforces atomic uniqueness on (camp_id, student_id)."""
+        clean = sanitize_for_table("screening_events", event_data)
+        if not clean.get("id"):
+            clean["id"] = f"se_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
+        if not clean.get("created_at"):
+            clean["created_at"] = datetime.now(timezone.utc).isoformat()
+
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/screening_events",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code in (200, 201) and r.json():
+            ev = r.json()[0]
+            self.emit_camp_live_event(clean.get("camp_id"), clean.get("community_id"), "INTAKE_COMPLETED")
+            return ev
+        
+        err_msg = r.text
+        if "uq_screening_event_student_camp" in err_msg or "23505" in err_msg or r.status_code == 409:
+            raise DuplicateScreeningError(
+                f"Student '{clean.get('student_id')}' has already been screened in camp '{clean.get('camp_id')}'."
+            )
+        raise RuntimeError(f"Failed creating screening event in PostgreSQL: {r.text}")
+
+    # -------------------------------------------------------------------------
+    # CLINICAL RECORDS (DECOUPLED PAEDIATRIC & ADULT)
+    # -------------------------------------------------------------------------
+    def insert_record(self, record_data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Inserts a clinical record, routing to paediatric_records or adult_records,
+        and synchronizing the concrete records table for backward compatibility.
+        """
+        rec_id = record_data.get("id") or f"rec_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
+        record_data["id"] = rec_id
+        now = datetime.now(timezone.utc).isoformat()
+        if not record_data.get("created_at"):
+            record_data["created_at"] = now
+        if not record_data.get("updated_at"):
+            record_data["updated_at"] = now
+
+        is_paed = bool(record_data.get("is_paediatric") or str(record_data.get("target_group", "")).lower() == "paediatric")
+        record_data["is_paediatric"] = is_paed
+        record_data["target_group"] = "paediatric" if is_paed else "adult"
+
+        # Atomic record + reservation attachment via 003 RPC (replaces 2-step POST + DELETE)
+        target_table = "paediatric_records" if is_paed else "adult_records"
+        exec_id = record_data.get("execution_id")
+        res_id = record_data.get("reservation_id")
+        req_id = record_data.get("request_id")
+        clean_spec = sanitize_for_table(target_table, record_data)
+        clean_rec = sanitize_for_table("records", record_data)
+        rpc_res = self._rpc(
+            "rpc_create_record_and_attach_reservation",
+            {
+                "p_record_json": clean_rec,
+                "p_detail_json": clean_spec,
+                "p_is_paediatric": bool(is_paed),
+                "p_community_id": str(record_data.get("community_id") or ""),
+                "p_org_id": record_data.get("org_id"),
+                "p_execution_id": exec_id,
+                "p_reservation_id": res_id,
+                "p_request_id": req_id,
+            },
+        )
+        if not rpc_res:
+            raise RuntimeError("Failed atomic rpc_create_record_and_attach_reservation in PostgreSQL.")
+
+        # Emit zero-PHI realtime notification
+        cid = record_data.get("camp_id")
+        comm_id = record_data.get("community_id")
+        if cid and comm_id:
+            self.emit_camp_live_event(cid, comm_id, "INTAKE_COMPLETED")
+
+        return record_data
+
+    def get_record_by_id(self, record_id: str) -> Optional[Dict[str, Any]]:
+        # Check paediatric_records first
+        r_p = self._session.get(
+            f"{self.supabase_url}/rest/v1/paediatric_records?id=eq.{record_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r_p.status_code == 200 and r_p.json():
+            rec = r_p.json()[0]
+            rec["is_paediatric"] = True
+            rec["target_group"] = "paediatric"
+            return rec
+
+        # Check adult_records
+        r_a = self._session.get(
+            f"{self.supabase_url}/rest/v1/adult_records?id=eq.{record_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r_a.status_code == 200 and r_a.json():
+            rec = r_a.json()[0]
+            rec["is_paediatric"] = False
+            rec["target_group"] = "adult"
+            return rec
+
+        # Fallback to records table
+        r_r = self._session.get(
+            f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r_r.status_code == 200 and r_r.json():
+            return r_r.json()[0]
+
+        return None
+
+    def get_paediatric_record_by_id(self, record_id: str) -> Optional[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/paediatric_records?id=eq.{record_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            rec = r.json()[0]
+            rec["is_paediatric"] = True
+            rec["target_group"] = "paediatric"
+            return rec
+        return None
+
+    def get_adult_record_by_id(self, record_id: str) -> Optional[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/adult_records?id=eq.{record_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            rec = r.json()[0]
+            rec["is_paediatric"] = False
+            rec["target_group"] = "adult"
+            return rec
+        return None
+
+    def list_records(
+        self,
+        camp_id: Optional[str] = None,
+        status: Optional[str] = None,
+        query: Optional[str] = None,
+        scanned_by: Optional[str] = None,
+        page: Optional[int] = None,
+        limit: int = 50,
+        community_id: Optional[str] = None,
+        org_id: Optional[str] = None
+    ) -> Any:
+        """List records with server-side tenant, worker, status, search, camp-name, and pagination support."""
+        base_params = ["select=*,camps(name)", "order=created_at.desc"]
+        tenant = (org_id or community_id or "").strip()
+        if tenant:
+            base_params.append(f"community_id=eq.{urllib.parse.quote(tenant)}")
+        if camp_id:
+            base_params.append(f"camp_id=eq.{urllib.parse.quote(str(camp_id))}")
+        if status:
+            base_params.append(f"status=eq.{urllib.parse.quote(str(status))}")
+        if scanned_by:
+            base_params.append(f"scanned_by=eq.{urllib.parse.quote(str(scanned_by))}")
+        if query and query.strip():
+            # Strip PostgREST `or=(...)` reserved grammar characters (, ) ( *) to prevent filter injection
+            safe_q = re.sub(r"[(),*]", " ", query.strip())
+            safe_q = re.sub(r"\s+", " ", safe_q).strip()
+            if safe_q:
+                q_enc = urllib.parse.quote(safe_q, safe="")
+                base_params.append(
+                    f"or=(person_name.ilike.*{q_enc}*,id.ilike.*{q_enc}*,"
+                    f"blood_pressure.ilike.*{q_enc}*,examination_details.ilike.*{q_enc}*)"
+                )
+
+        headers = self._headers()
+        if page is not None and page > 0:
+            page_size = max(1, min(int(limit), 200))
+            offset = (int(page) - 1) * page_size
+            base_params.append(f"limit={page_size}")
+            base_params.append(f"offset={offset}")
+            headers = {**headers, "Prefer": "count=exact"}
+        else:
+            base_params.append(f"limit={max(1, int(limit))}")
+
+        url = f"{self.supabase_url}/rest/v1/records?{'&'.join(base_params)}"
+        r = self._session.get(url, headers=headers, timeout=10)
+        if r.status_code not in (200, 206):
+            raise RuntimeError(f"Failed listing records from PostgreSQL ({r.status_code}): {r.text}")
+
+        rows = r.json() or []
+        formatted: List[Dict[str, Any]] = []
+        for row in rows:
+            camp_obj = row.pop("camps", None)
+            if isinstance(camp_obj, dict) and camp_obj.get("name"):
+                row["camp_name"] = camp_obj["name"]
+            formatted.append(row)
+
+        if page is not None and page > 0:
+            total_count = len(formatted)
+            content_range = r.headers.get("Content-Range", "")
+            if "/" in content_range:
+                total_part = content_range.split("/")[-1].strip()
+                if total_part.isdigit():
+                    total_count = int(total_part)
+            page_size = max(1, min(int(limit), 200))
+            total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 1
+            return {
+                "records": formatted,
+                "total": total_count,
+                "page": int(page),
+                "limit": page_size,
+                "total_pages": total_pages,
+                "has_more": int(page) < total_pages
+            }
+
+        return formatted
+
+    def list_paediatric_records(self, camp_id: Optional[str] = None, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        url = f"{self.supabase_url}/rest/v1/paediatric_records?select=*&order=created_at.desc"
+        if camp_id:
+            url += f"&camp_id=eq.{camp_id}"
+        if community_id:
+            url += f"&community_id=eq.{community_id}"
+        r = self._session.get(url, headers=self._headers(), timeout=5)
+        if r.status_code == 200:
+            return r.json()
+        return []
+
+    def list_adult_records(self, camp_id: Optional[str] = None, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        url = f"{self.supabase_url}/rest/v1/adult_records?select=*&order=created_at.desc"
+        if camp_id:
+            url += f"&camp_id=eq.{camp_id}"
+        if community_id:
+            url += f"&community_id=eq.{community_id}"
+        r = self._session.get(url, headers=self._headers(), timeout=5)
+        if r.status_code == 200:
+            return r.json()
+        return []
+
+    def update_record(self, record_id: str, update_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        payload_in = dict(update_data)
+        payload_in["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+        existing = self.get_record_by_id(record_id)
+        if not existing:
+            return None
+
+        target_table = "paediatric_records" if existing.get("is_paediatric") else "adult_records"
+        clean_spec = sanitize_for_table(target_table, payload_in)
+
+        # Update specialized table
+        if clean_spec:
+            r_spec = self._session.patch(
+                f"{self.supabase_url}/rest/v1/{target_table}?id=eq.{record_id}",
+                headers=self._headers(),
+                json=clean_spec,
+                timeout=5
+            )
+            if r_spec.status_code not in (200, 201, 204):
+                raise RuntimeError(f"Failed updating {target_table} in PostgreSQL ({r_spec.status_code}): {r_spec.text}")
+
+        # Update records table
+        clean_rec = sanitize_for_table("records", payload_in)
+        if clean_rec:
+            r_rec = self._session.patch(
+                f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}",
+                headers=self._headers(),
+                json=clean_rec,
+                timeout=5
+            )
+            if r_rec.status_code not in (200, 201, 204):
+                raise RuntimeError(f"Failed updating records table in PostgreSQL ({r_rec.status_code}): {r_rec.text}")
+
+        # Emit zero-PHI realtime notification
+        cid = existing.get("camp_id")
+        comm_id = existing.get("community_id")
+        if cid and comm_id:
+            ev_type = "RECORD_APPROVED" if payload_in.get("status") in ("reviewed", "approved") else "CAMP_DATA_UPDATED"
+            self.emit_camp_live_event(cid, comm_id, ev_type)
+
+        return self.get_record_by_id(record_id)
+
+    def update_reviewed_record(
+        self,
+        record_id: str,
+        update_data: Dict[str, Any],
+        reviewer: str
+    ) -> Optional[Dict[str, Any]]:
+        """Update fields and set status='reviewed' in PostgreSQL, preserving edit_history and version bump."""
+        existing = self.get_record_by_id(record_id)
+        if not existing:
+            return None
+
+        now = datetime.now(timezone.utc).isoformat()
+        edit_history = existing.get("edit_history") or []
+        if isinstance(edit_history, str):
+            try:
+                edit_history = json.loads(edit_history)
+            except Exception:
+                edit_history = []
+        if not isinstance(edit_history, list):
+            edit_history = []
+
+        tracked_fields = [
+            ("person_name", "Patient Name"),
+            ("age", "Age"),
+            ("gender", "Gender"),
+            ("blood_pressure", "Blood Pressure"),
+            ("height", "Height"),
+            ("weight", "Weight"),
+            ("examination_details", "Examination"),
+            ("referral_details", "Referral"),
+        ]
+        for key, label in tracked_fields:
+            if key in update_data:
+                old_val = str(existing.get(key) or "")
+                new_val = str(update_data.get(key) or "")
+                if old_val != new_val and old_val != "":
+                    edit_history.append({
+                        "field": key,
+                        "label": label,
+                        "old": old_val,
+                        "new": new_val,
+                        "by": reviewer,
+                        "at": now,
+                    })
+
+        review_payload = dict(update_data)
+        review_payload["status"] = "reviewed"
+        review_payload["reviewed_by"] = reviewer
+        review_payload["reviewed_at"] = now
+        review_payload["edit_history"] = edit_history
+        review_payload["version"] = int(existing.get("version") or 1) + 1
+        review_payload["updated_at"] = now
+        return self.update_record(record_id, review_payload)
+
+    def approve_record(
+        self,
+        record_id: str,
+        approved_by: str,
+        org_id: str = "org_default"
+    ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+        """Explicitly approve a record in PostgreSQL with consent and unresolved-flag gates."""
+        rec = self.get_record_by_id(record_id)
+        if not rec:
+            return False, None, "Record not found"
+
+        consent_given = rec.get("consent_given")
+        sr = rec.get("structured_record") or {}
+        if isinstance(sr, str):
+            try:
+                sr = json.loads(sr)
+            except Exception:
+                sr = {}
+        p_info = sr.get("personal_information") or {}
+        cs = p_info.get("consent_screening")
+        cs_val = cs.get("value") if isinstance(cs, dict) else (str(cs) if cs is not None else None)
+        if consent_given is False or (cs_val and str(cs_val).strip().lower() in ("no", "false", "denied", "withheld", "0")):
+            return False, rec, "consent_withheld"
+
+        uncertain = rec.get("uncertain_fields") or []
+        if isinstance(uncertain, str):
+            try:
+                uncertain = json.loads(uncertain)
+            except Exception:
+                uncertain = [uncertain]
+        if uncertain and len(uncertain) > 0:
+            return False, rec, "flags_unresolved"
+
+        if rec.get("status") == "approved":
+            return True, rec, None
+
+        if rec.get("reconciliation_hold"):
+            return False, rec, "reconciliation_hold"
+
+        comm_id = str(rec.get("community_id") or "")
+        rpc_out = self._rpc(
+            "rpc_approve_record_and_settle",
+            {
+                "p_record_id": record_id,
+                "p_approved_by": approved_by,
+                "p_community_id": comm_id,
+                "p_org_id": org_id,
+            },
+        )
+        row = rpc_out[0] if isinstance(rpc_out, list) and rpc_out else (rpc_out if isinstance(rpc_out, dict) else {})
+        if not row.get("ok"):
+            return False, rec, row.get("error_code") or "approval_failed"
+        return True, row.get("record_json") or self.get_record_by_id(record_id), None
+
+    def log_record_audit(
+        self,
+        record_id: str,
+        org_id: str,
+        user_id: str,
+        user_role: str,
+        action: str,
+        field_name: Optional[str] = None,
+        old_value: Optional[str] = None,
+        new_value: Optional[str] = None
+    ) -> str:
+        """Insert-only audit trail entry into PostgreSQL record_audit_log."""
+        entry_id = f"aud_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}"
+        payload = sanitize_for_table("record_audit_log", {
+            "id": entry_id,
+            "record_id": record_id,
+            "org_id": org_id,
+            "user_id": user_id,
+            "user_role": user_role,
+            "action": action,
+            "field_name": field_name,
+            "old_value": old_value,
+            "new_value": new_value,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        })
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/record_audit_log",
+            headers=self._headers(),
+            json=payload,
+            timeout=5
+        )
+        if r.status_code not in (200, 201):
+            raise RuntimeError(f"Failed writing record_audit_log in PostgreSQL ({r.status_code}): {r.text}")
+        return entry_id
+
+    def get_record_audit_log(self, record_id: str) -> List[Dict[str, Any]]:
+        """Retrieve audit history for a record in chronological order."""
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/record_audit_log?record_id=eq.{record_id}&select=*&order=created_at.asc",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"Failed fetching record_audit_log ({r.status_code}): {r.text}")
+        return r.json() or []
+
+    get_record_audit_logs = get_record_audit_log
+
+    def get_camp_analytics(self, camp_id: Optional[str] = None) -> Dict[str, Any]:
+        """Compute aggregate analytics for clinical dashboard from PostgreSQL records."""
+        url = (
+            f"{self.supabase_url}/rest/v1/records"
+            "?select=status,gender,age,blood_pressure,examination_details,referral_details,extraction_notes,created_at"
+        )
+        if camp_id:
+            url += f"&camp_id=eq.{urllib.parse.quote(str(camp_id), safe='')}"
+        r = self._session.get(url, headers=self._headers(), timeout=10)
+        if r.status_code != 200:
+            raise RuntimeError(f"Failed fetching camp analytics ({r.status_code}): {r.text}")
+
+        rows = r.json() or []
+        total = len(rows)
+        reviewed = sum(1 for row in rows if row.get("status") == "reviewed")
+        needs_review = sum(1 for row in rows if row.get("status") == "needs_review")
+        failed = sum(1 for row in rows if row.get("status") == "failed")
+
+        gender_map = {"Male": 0, "Female": 0, "Other": 0}
+        age_groups = {"0-18": 0, "19-35": 0, "36-55": 0, "56+": 0}
+        valid_ages: List[int] = []
+
+        bp_classes = {
+            "Normal (<120/80)": 0,
+            "Elevated (120-129/<80)": 0,
+            "Stage 1 (130-139/80-89)": 0,
+            "Stage 2 (>=140/>=90)": 0,
+            "Unspecified": 0
+        }
+        vision_stats = {"normal": 0, "refraction_deficit": 0, "cataract_suspect": 0}
+        dental_stats = {"healthy": 0, "caries_identified": 0}
+        pallor_stats = {"normal": 0, "pallor_positive": 0}
+        referral_counts = {
+            "Cardiology": 0,
+            "Ophthalmology": 0,
+            "Dental": 0,
+            "General Hospital": 0,
+            "No Referral Required": 0
+        }
+        daily_counts: Dict[str, int] = {}
+
+        for row in rows:
+            # Gender distribution
+            g = str(row.get("gender") or "").strip().capitalize()
+            if "Male" in g or g == "M":
+                gender_map["Male"] += 1
+            elif "Female" in g or g == "F":
+                gender_map["Female"] += 1
+            else:
+                gender_map["Other"] += 1
+
+            # Daily volume
+            created = str(row.get("created_at") or "")
+            d_str = created[:10] if len(created) >= 10 else "Recent"
+            daily_counts[d_str] = daily_counts.get(d_str, 0) + 1
+
+            # Age parsing
+            raw_age = str(row.get("age") or "").strip()
+            num_match = re.search(r"\d+", raw_age)
+            if num_match:
+                age_val = int(num_match.group(0))
+                valid_ages.append(age_val)
+                if age_val <= 18:
+                    age_groups["0-18"] += 1
+                elif age_val <= 35:
+                    age_groups["19-35"] += 1
+                elif age_val <= 55:
+                    age_groups["36-55"] += 1
+                else:
+                    age_groups["56+"] += 1
+
+            # BP classification
+            bp_str = str(row.get("blood_pressure") or "").strip()
+            classified = False
+            if "/" in bp_str:
+                parts = bp_str.split("/")
+                sys_m = re.search(r"\d+", parts[0])
+                dia_m = re.search(r"\d+", parts[1])
+                if sys_m and dia_m:
+                    sys_val = int(sys_m.group(0))
+                    dia_val = int(dia_m.group(0))
+                    if sys_val >= 140 or dia_val >= 90:
+                        bp_classes["Stage 2 (>=140/>=90)"] += 1
+                    elif sys_val >= 130 or dia_val >= 80:
+                        bp_classes["Stage 1 (130-139/80-89)"] += 1
+                    elif sys_val >= 120 and dia_val < 80:
+                        bp_classes["Elevated (120-129/<80)"] += 1
+                    else:
+                        bp_classes["Normal (<120/80)"] += 1
+                    classified = True
+            if not classified:
+                bp_classes["Unspecified"] += 1
+
+            # Vision, Dental, Pallor & Referral indicators
+            exam_text = (str(row.get("examination_details") or "") + " " + str(row.get("extraction_notes") or "")).lower()
+            ref_text = str(row.get("referral_details") or "").lower()
+
+            if "cataract" in exam_text or "cataract" in ref_text:
+                vision_stats["cataract_suspect"] += 1
+            elif any(w in exam_text or w in ref_text for w in ["vision", "eye", "blur", "refraction", "spectacles", "glasses"]):
+                vision_stats["refraction_deficit"] += 1
+            else:
+                vision_stats["normal"] += 1
+
+            if any(w in exam_text or w in ref_text for w in ["dental", "caries", "teeth", "tooth", "cavity", "gum", "periodont"]):
+                dental_stats["caries_identified"] += 1
+            else:
+                dental_stats["healthy"] += 1
+
+            if any(w in exam_text for w in ["pallor", "pale", "anemia", "anemic", "hb low"]):
+                pallor_stats["pallor_positive"] += 1
+            else:
+                pallor_stats["normal"] += 1
+
+            if any(w in ref_text for w in ["cardio", "heart", "ecg"]):
+                referral_counts["Cardiology"] += 1
+            elif any(w in ref_text for w in ["eye", "ophthalm", "vision", "cataract"]):
+                referral_counts["Ophthalmology"] += 1
+            elif any(w in ref_text for w in ["dental", "tooth", "teeth"]):
+                referral_counts["Dental"] += 1
+            elif ref_text and len(ref_text) > 3 and "no referral" not in ref_text:
+                referral_counts["General Hospital"] += 1
+            else:
+                referral_counts["No Referral Required"] += 1
+
+        avg_age = round(sum(valid_ages) / len(valid_ages), 1) if valid_ages else 0.0
+        review_rate = round((reviewed / total * 100), 1) if total > 0 else 0.0
+        abnormal_bp = bp_classes["Stage 1 (130-139/80-89)"] + bp_classes["Stage 2 (>=140/>=90)"]
+        sorted_daily = [{"date": k, "count": v} for k, v in sorted(daily_counts.items())]
+
+        return {
+            "camp_id": camp_id,
+            "total_patients": total,
+            "reviewed": reviewed,
+            "needs_review": needs_review,
+            "failed": failed,
+            "review_rate_pct": review_rate,
+            "avg_age": avg_age,
+            "average_age": avg_age,
+            "abnormal_bp_count": abnormal_bp,
+            "gender_distribution": gender_map,
+            "age_distribution": age_groups,
+            "bp_classification": bp_classes,
+            "bp_distribution": bp_classes,
+            "vision_screening": vision_stats,
+            "vision_stats": vision_stats,
+            "dental_screening": dental_stats,
+            "dental_stats": dental_stats,
+            "pallor_indicators": pallor_stats,
+            "pallor_stats": pallor_stats,
+            "referral_breakdown": referral_counts,
+            "referral_distribution": referral_counts,
+            "triage_distribution": {
+                "reviewed": reviewed,
+                "needs_review": needs_review,
+                "failed": failed
+            },
+            "daily_volume": sorted_daily
+        }
+
+    def delete_record(self, record_id: str) -> bool:
+        existing = self.get_record_by_id(record_id)
+        self._session.delete(f"{self.supabase_url}/rest/v1/paediatric_records?id=eq.{record_id}", headers=self._headers(), timeout=5)
+        self._session.delete(f"{self.supabase_url}/rest/v1/adult_records?id=eq.{record_id}", headers=self._headers(), timeout=5)
+        r = self._session.delete(f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}", headers=self._headers(), timeout=5)
+        if existing and existing.get("camp_id") and existing.get("community_id"):
+            self.emit_camp_live_event(existing["camp_id"], existing["community_id"], "CAMP_DATA_UPDATED")
+        return r.status_code in (200, 204)
+
+    # -------------------------------------------------------------------------
+    # FILES
+    # -------------------------------------------------------------------------
+    def create_file_record(self, file_data: Dict[str, Any]) -> Dict[str, Any]:
+        clean = sanitize_for_table("files", file_data)
+        now = datetime.now(timezone.utc).isoformat()
+        if not clean.get("created_at"):
+            clean["created_at"] = now
+        r = self._session.post(
+            f"{self.supabase_url}/rest/v1/files",
+            headers=self._headers(),
+            json=clean,
+            timeout=5
+        )
+        if r.status_code in (200, 201) and r.json():
+            ev = r.json()[0]
+            self.emit_camp_live_event(clean.get("camp_id"), clean.get("community_id"), "INTAKE_COMPLETED")
+            return ev
+        raise RuntimeError(f"Failed creating file record in PostgreSQL: {r.text}")
+
+    def get_file_by_id(self, file_id: str) -> Optional[Dict[str, Any]]:
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/files?id=eq.{file_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()[0]
+        return None
+
+    # -------------------------------------------------------------------------
+    # TEST DATA CLEANUP
+    # -------------------------------------------------------------------------
+    # REALTIME NOTIFICATION BUS (ZERO-PHI EVENT LOG)
+    # -------------------------------------------------------------------------
+    def get_overall_stats(self, community_id: Optional[str] = None) -> Dict[str, int]:
+        base_url = (self.supabase_url or os.getenv("SUPABASE_URL", "")).rstrip("/")
+        camps_url = f"{base_url}/rest/v1/camps?select=id"
+        recs_url = f"{base_url}/rest/v1/records?select=status"
+        if community_id:
+            camps_url += f"&community_id=eq.{community_id}"
+            recs_url += f"&community_id=eq.{community_id}"
+        
+        camps_res = self._session.get(camps_url, headers=self._headers(), timeout=5)
+        total_camps = len(camps_res.json()) if camps_res.status_code == 200 and isinstance(camps_res.json(), list) else 0
+        
+        recs_res = self._session.get(recs_url, headers=self._headers(), timeout=5)
+        recs = recs_res.json() if recs_res.status_code == 200 and isinstance(recs_res.json(), list) else []
+        total_scanned = len(recs)
+        to_check = sum(1 for r in recs if r.get("status") == "needs_review")
+        reviewed = sum(1 for r in recs if r.get("status") in ("reviewed", "approved"))
+        return {
+            "total_camps": total_camps,
+            "total_scanned": total_scanned,
+            "to_check": to_check,
+            "reviewed": reviewed
+        }
+
+    def emit_camp_live_event(self, camp_id: Optional[str], community_id: Optional[str], event_type: str = "CAMP_DATA_UPDATED") -> Optional[Dict[str, Any]]:
+        """Emit a zero-PHI realtime notification event to camp_live_events table."""
+        if not self.is_postgresql_mode() or not camp_id or not community_id:
+            return None
+        valid_types = {"CAMP_DATA_UPDATED", "INTAKE_COMPLETED", "RECORD_APPROVED"}
+        if event_type not in valid_types:
+            event_type = "CAMP_DATA_UPDATED"
+        payload = {
+            "camp_id": str(camp_id),
+            "community_id": str(community_id),
+            "event_type": event_type,
+            "sequence_num": int(datetime.now(timezone.utc).timestamp() * 1000),
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        try:
+            r = self._session.post(
+                f"{self.supabase_url}/rest/v1/camp_live_events",
+                headers=self._headers(),
+                json=payload,
+                timeout=3
+            )
+            if r.status_code in (200, 201):
+                return r.json()[0] if r.json() else payload
+            logger.warning("Failed to emit camp live event: status=%s, text=%s", r.status_code, r.text)
+        except Exception as e:
+            logger.warning("Error emitting camp live event: %s", e)
+        return None
+
+    def get_camp_live_events(self, camp_id: str, community_id: str, since_event_id: int = 0, limit: int = 50) -> List[Dict[str, Any]]:
+        """Retrieve recent camp live events for a specific camp and community."""
+        if not self.is_postgresql_mode():
+            return []
+        query = f"camp_id=eq.{camp_id}&community_id=eq.{community_id}&order=event_id.asc&limit={limit}"
+        if since_event_id > 0:
+            query += f"&event_id=gt.{since_event_id}"
+        r = self._session.get(
+            f"{self.supabase_url}/rest/v1/camp_live_events?{query}",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r.status_code == 200 and r.json():
+            return r.json()
+        return []
+
+    # -------------------------------------------------------------------------
+    # TEST DATA CLEANUP
+    # -------------------------------------------------------------------------
+    def cleanup_test_data(self, prefix: str = "test_"):
+        """Safely clean up any test records created during integration tests."""
+        headers = self._headers()
+        # 0. Delete camp live events matching prefix
+        self._session.delete(f"{self.supabase_url}/rest/v1/camp_live_events?camp_id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/camp_live_events?community_id=like.{prefix}*", headers=headers)
+
+        # 1. Delete child screening events by prefix on id, student_id, camp_id, or community_id
+        self._session.delete(f"{self.supabase_url}/rest/v1/screening_events?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/screening_events?community_id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/screening_events?camp_id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/screening_events?student_id=like.{prefix}*", headers=headers)
+
+        # 2. Delete files matching prefix on id or org_id
+        self._session.delete(f"{self.supabase_url}/rest/v1/files?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/files?org_id=like.{prefix}*", headers=headers)
+
+        # 3. Delete clinical records matching prefix on id, camp_id, or community_id
+        self._session.delete(f"{self.supabase_url}/rest/v1/paediatric_records?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/paediatric_records?community_id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/adult_records?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/adult_records?community_id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/records?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/records?community_id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/records?camp_id=like.{prefix}*", headers=headers)
+
+        # 4. Delete students matching prefix on id or community_id
+        self._session.delete(f"{self.supabase_url}/rest/v1/students?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/students?community_id=like.{prefix}*", headers=headers)
+
+        # 5. Delete camps matching prefix on id or community_id
+        self._session.delete(f"{self.supabase_url}/rest/v1/camps?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/camps?community_id=like.{prefix}*", headers=headers)
+
+        # 6. Delete doctors matching prefix on id, email, or community_id
+        self._session.delete(f"{self.supabase_url}/rest/v1/doctors?id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/doctors?community_id=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/doctors?email=like.{prefix}*", headers=headers)
+
+        # 7. Delete communities matching prefix on id, code, or creator_email
+        self._session.delete(f"{self.supabase_url}/rest/v1/communities?code=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/communities?creator_email=like.{prefix}*", headers=headers)
+        self._session.delete(f"{self.supabase_url}/rest/v1/communities?id=like.{prefix}*", headers=headers)
+
+# Global singleton
+postgres_service = PostgresService()

@@ -20,9 +20,8 @@ def test_environment():
     print_header("1. ENVIRONMENT CONFIGURATION")
     
     checks = {
-        "AI_PROVIDER": os.getenv('AI_PROVIDER'),
-        "GROQ_API_KEY": "Set" if os.getenv('GROQ_API_KEY') else "NOT SET",
-        "GROQ_MODEL": os.getenv('GROQ_MODEL'),
+        "ANTHROPIC_API_KEY": "Set" if os.getenv('ANTHROPIC_API_KEY') else "NOT SET",
+        "ANTHROPIC_MODEL": os.getenv('ANTHROPIC_MODEL'),
         "DATABASE_PATH": os.getenv('DATABASE_PATH'),
         "APP_ENV": os.getenv('APP_ENV'),
         "DEMO_MODE": os.getenv('DEMO_MODE'),
@@ -56,8 +55,8 @@ def test_backend():
             print(f"  ✅ Network: http://192.168.1.8:5001")
             
             issues = []
-            if data.get('provider') != 'groq':
-                issues.append(f"Provider is {data.get('provider')}, expected groq")
+            if data.get('provider') != 'claude':
+                issues.append(f"Provider is {data.get('provider')}, expected claude")
             if data.get('database') != 'ok':
                 issues.append("Database not healthy")
             

@@ -721,6 +721,8 @@ def classify_paediatric(fields: Dict[str, Any]) -> Dict[str, Any]:
         "age_recorded": age_raw,
         "age_calculated": calc_age_val,
         "has_age_discrepancy": (age_discrepancy_alert is not None),
+        "screening_status": "incomplete" if age_f is None else "complete",
+        "screening_reasons": ["age_unknown"] if age_f is None else [],
     }
 
 

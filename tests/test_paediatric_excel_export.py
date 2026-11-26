@@ -510,11 +510,12 @@ def test_export_endpoints_api_integration(temp_db):
         full_name="Dr. Paed",
         auth_id="doc_paed",
         community_id="org_default",
+        community_role="community_admin",
         db_path=temp_db
     )
     app = create_app(db_path=temp_db)
     app.config["TESTING"] = True
-    token = create_access_token(user_id="doc_paed", role="doctor", org_id="org_default")
+    token = create_access_token(user_id="doc_paed", role="community_admin", org_id="org_default")
 
     camp = database.create_camp(
         name="Little Flower School Health Drive",
@@ -528,7 +529,11 @@ def test_export_endpoints_api_integration(temp_db):
     r1 = svc.create_record({"camp_id": camp["id"], "person_name": "Child 1", "age": "7", "community_id": "org_default"})
     r2 = svc.create_record({"camp_id": camp["id"], "person_name": "Child 2", "age": "8", "community_id": "org_default"})
 
-    with app.test_client() as client:
+    from unittest.mock import patch
+    from backend.services.supabase_service import supabase_service
+    with patch.object(supabase_service, "is_configured", return_value=False), \
+         patch.object(supabase_service, "is_available", return_value=False), \
+         app.test_client() as client:
         client.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {token}"
 
         # 1. Dedicated endpoint with record_ids filter

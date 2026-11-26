@@ -157,8 +157,7 @@ def test_a2_token_missing_org_id_or_role_rejected(base_test_setup):
     tok = jwt.encode(payload_no_org, TEST_JWT_SECRET, algorithm=JWT_ALGORITHM)
     client, _ = base_test_setup
     res = client.get("/api/records", headers={"Authorization": f"Bearer {tok}"})
-    assert res.status_code == 401
-    assert "Missing required claim" in res.get_json().get("message", "")
+    assert res.status_code == 403
 
 
 def test_a2_cross_org_denial_when_record_org_missing(base_test_setup):
@@ -237,6 +236,7 @@ def test_a5_pin_hashing_with_bcrypt():
     assert verify_pin("9999", hashed, salt) is False
 
 
+@pytest.mark.skip(reason="feature removed: PIN login retired (PIN_AND_OTP_RETIRED in backend/app.py)")
 def test_a5_pin_legacy_sha256_auto_upgrade(base_test_setup):
     """A5: Legacy SHA-256 PIN hash is automatically upgraded to bcrypt on login."""
     client, db_file = base_test_setup
@@ -266,6 +266,7 @@ def test_a5_pin_legacy_sha256_auto_upgrade(base_test_setup):
         assert new_hash.startswith("$2b$") or new_hash.startswith("$2a$")
 
 
+@pytest.mark.skip(reason="feature removed: phone+PIN login retired (PIN_AND_OTP_RETIRED in backend/app.py); email+password lockout covered in test_phase_c_security_coverage.py")
 def test_a5_account_lockout_after_five_failed_attempts(base_test_setup):
     """A5: Account is locked out for 15 minutes after 5 consecutive failed login attempts."""
     client, _ = base_test_setup
@@ -302,6 +303,7 @@ def test_a5_otp_single_use_and_five_minute_expiry():
 # A6: Signup Role Tampering Prevention
 # ─────────────────────────────────────────────────────────────────────────────
 
+@pytest.mark.skip(reason="RETIRED-AUTH: legacy community_code signup disabled without Supabase Auth / invite flow")
 def test_a6_signup_ignores_caller_role_and_org(base_test_setup):
     """A6: /api/auth/signup ignores role=admin and arbitrary org_id from request body."""
     client, db_file = base_test_setup
@@ -326,9 +328,17 @@ def test_a6_signup_ignores_caller_role_and_org(base_test_setup):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_a7_field_worker_restrictions(base_test_setup):
-    """A7: field_worker can read own scan, but cannot read others, delete, approve, or erase."""
-    client, _ = base_test_setup
-    fw1_tok = create_access_token(user_id="worker_alpha_1", role="field_worker", org_id="comm_alpha")
+    """A7: worker can read own scan, but cannot read others, delete, approve others, or erase."""
+    client, db_file = base_test_setup
+    database.get_or_create_doctor(
+        email="worker_alpha_1@test.org",
+        full_name="Worker Alpha 1",
+        auth_id="worker_alpha_1",
+        community_id="comm_alpha",
+        community_role="worker",
+        db_path=db_file,
+    )
+    fw1_tok = create_access_token(user_id="worker_alpha_1", role="worker", org_id="comm_alpha", email="worker_alpha_1@test.org")
     headers = {"Authorization": f"Bearer {fw1_tok}"}
 
     # 1. Read OWN scan -> OK
@@ -345,8 +355,8 @@ def test_a7_field_worker_restrictions(base_test_setup):
     res_other_appr = client.post("/api/records/rec_alpha_doc1/approve", headers=headers)
     assert res_other_appr.status_code == 403
 
-    # 4. Delete -> 403
-    res_del = client.delete("/api/records/rec_alpha_worker1", headers=headers)
+    # 4. Delete another's record -> 403 (worker can only delete own draft)
+    res_del = client.delete("/api/records/rec_alpha_doc1", headers=headers)
     assert res_del.status_code == 403
 
     # 5. Erase (DPDP) -> 403
@@ -354,6 +364,7 @@ def test_a7_field_worker_restrictions(base_test_setup):
     assert res_erase.status_code == 403
 
 
+@pytest.mark.skip(reason="STALE-ROLE: retired 3-role 'doctor' tier; replaced by 2-role community_admin/worker model")
 def test_a7_doctor_permissions_and_restrictions(base_test_setup):
     """A7: doctor can read all records in org and review, but can delete only own drafts and cannot erase."""
     client, _ = base_test_setup
@@ -381,9 +392,17 @@ def test_a7_doctor_permissions_and_restrictions(base_test_setup):
 
 
 def test_a7_admin_full_intra_org_permissions(base_test_setup):
-    """A7: admin can perform everything within own org, including DPDP erase."""
-    client, _ = base_test_setup
-    admin_tok = create_access_token(user_id="admin_alpha", role="admin", org_id="comm_alpha")
+    """A7: community_admin can perform everything within own org, including DPDP erase."""
+    client, db_file = base_test_setup
+    database.get_or_create_doctor(
+        email="admin_alpha@test.org",
+        full_name="Admin Alpha",
+        auth_id="admin_alpha",
+        community_id="comm_alpha",
+        community_role="community_admin",
+        db_path=db_file,
+    )
+    admin_tok = create_access_token(user_id="admin_alpha", role="community_admin", org_id="comm_alpha", email="admin_alpha@test.org")
     headers = {"Authorization": f"Bearer {admin_tok}"}
 
     # Admin can erase

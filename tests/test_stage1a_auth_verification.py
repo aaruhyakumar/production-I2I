@@ -266,7 +266,7 @@ class TestAuthServiceJWT(unittest.TestCase):
 
     def test_06_supabase_issuer_token_accepted(self):
         """Tokens issued directly by Supabase Auth (with iss = .../auth/v1) are accepted."""
-        supa_url = supabase_service.url
+        supa_url = os.environ.get("SUPABASE_URL") or supabase_service.url
         supabase_token = sys.modules["jwt"].encode(
             {
                 "sub": self.test_uuid,

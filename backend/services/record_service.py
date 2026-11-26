@@ -138,9 +138,14 @@ class RecordService:
         }
 
     def validate_camp(self, camp_id: str) -> Optional[Dict[str, Any]]:
-        """Verify camp existence with auto-healing."""
+        """Verify camp existence; auto-heal only in non-test local development."""
         camp = database.get_camp_by_id(camp_id, self.db_path)
-        if not camp and camp_id:
+        app_env = os.getenv("APP_ENV", "production").strip().lower()
+        allow_autoheal = (
+            app_env == "development"
+            and not os.getenv("PYTEST_CURRENT_TEST")
+        ) or os.getenv("ALLOW_DEMO_CAMP_AUTOHEAL", "0").strip().lower() in ("1", "true")
+        if not camp and camp_id and allow_autoheal:
             try:
                 database.ensure_camp_exists(camp_id, db_path=self.db_path)
                 camp = database.get_camp_by_id(camp_id, self.db_path)
@@ -531,37 +536,40 @@ class RecordService:
                 selected_camp = matching[0]
             camps = matching
 
+        # Helper functions to detect paediatric records and camps
+        def _is_paed_rec(rec: Dict[str, Any]) -> bool:
+            if not rec:
+                return False
+            tg = str(rec.get("target_group") or "").lower()
+            if tg in ("paediatric", "pediatric", "school"):
+                return True
+            if bool(rec.get("is_paediatric")) or rec.get("is_paediatric") in (1, True, "1"):
+                return True
+            tpl = str(rec.get("template_id") or rec.get("form_type") or "").lower()
+            if any(k in tpl for k in ("paediatric", "pediatric", "school")):
+                return True
+            return False
+
+        def _is_paed_camp(c: Optional[Dict[str, Any]]) -> bool:
+            if not c:
+                return False
+            tg = str(c.get("target_group") or "").lower()
+            if tg in ("paediatric", "pediatric", "school"):
+                return True
+            c_name = str(c.get("name") or "").lower()
+            if any(k in c_name for k in ("school", "paediatric", "pediatric", "vidyalaya", "academy", "matriculation")):
+                return True
+            return False
+
         # Route to segregated paediatric export if explicitly requested or camp target_group is paediatric
         norm_type = (form_type or "").strip().lower()
-        if norm_type in ("paediatric", "pediatric", "school"):
-            return self._generate_paediatric_excel_export(camp_id=camp_id, camp=selected_camp, records=records, only_reviewed=only_reviewed)
-        elif norm_type in ("adult", "university", "general"):
-            return self._generate_adult_excel_export(camp_id=camp_id, camp=selected_camp, records=records, camps=camps, only_reviewed=only_reviewed)
+        if norm_type in ("paediatric", "pediatric", "school", "paediatric_screening_v1"):
+            paed_records = [r for r in records if _is_paed_rec(r)]
+            return self._generate_paediatric_excel_export(camp_id=camp_id, camp=selected_camp, records=paed_records, only_reviewed=only_reviewed)
+        elif norm_type in ("adult", "university", "general", "adult_screening_v1"):
+            adult_records = [r for r in records if not _is_paed_rec(r)]
+            return self._generate_adult_excel_export(camp_id=camp_id, camp=selected_camp, records=adult_records, camps=camps, only_reviewed=only_reviewed)
         else:
-            def _is_paed_rec(rec: Dict[str, Any]) -> bool:
-                if not rec:
-                    return False
-                tg = str(rec.get("target_group") or "").lower()
-                if tg in ("paediatric", "pediatric", "school"):
-                    return True
-                if bool(rec.get("is_paediatric")) or rec.get("is_paediatric") in (1, True, "1"):
-                    return True
-                tpl = str(rec.get("template_id") or rec.get("form_type") or "").lower()
-                if any(k in tpl for k in ("paediatric", "pediatric", "school")):
-                    return True
-                return False
-
-            def _is_paed_camp(c: Optional[Dict[str, Any]]) -> bool:
-                if not c:
-                    return False
-                tg = str(c.get("target_group") or "").lower()
-                if tg in ("paediatric", "pediatric", "school"):
-                    return True
-                c_name = str(c.get("name") or "").lower()
-                if any(k in c_name for k in ("school", "paediatric", "pediatric", "vidyalaya", "academy", "matriculation")):
-                    return True
-                return False
-
             camp_is_paed = _is_paed_camp(selected_camp)
             has_adult = any(not _is_paed_rec(r) and not camp_is_paed for r in records) if records else (not camp_is_paed)
             has_paediatric = any(_is_paed_rec(r) or camp_is_paed for r in records) if records else camp_is_paed
@@ -570,9 +578,11 @@ class RecordService:
                 return self._generate_multi_family_excel_export(camp_id=camp_id, camp=selected_camp, records=records, camps=camps, only_reviewed=only_reviewed)
 
             if has_paediatric or camp_is_paed:
-                return self._generate_paediatric_excel_export(camp_id=camp_id, camp=selected_camp, records=records, only_reviewed=only_reviewed)
+                paed_records = [r for r in records if _is_paed_rec(r)] if records else []
+                return self._generate_paediatric_excel_export(camp_id=camp_id, camp=selected_camp, records=paed_records, only_reviewed=only_reviewed)
 
-            return self._generate_adult_excel_export(camp_id=camp_id, camp=selected_camp, records=records, camps=camps, only_reviewed=only_reviewed)
+            adult_records = [r for r in records if not _is_paed_rec(r)] if records else []
+            return self._generate_adult_excel_export(camp_id=camp_id, camp=selected_camp, records=adult_records, camps=camps, only_reviewed=only_reviewed)
 
     def generate_adult_excel_export(
         self,

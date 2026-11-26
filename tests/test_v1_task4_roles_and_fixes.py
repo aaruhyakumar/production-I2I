@@ -152,6 +152,7 @@ def test_0_2_otp_hash_storage_and_atomic_consumption(tmp_path, monkeypatch):
     assert results.count(False) == 1
 
 
+@pytest.mark.skip(reason="RETIRED-AUTH: legacy local /api/auth/refresh retired in favor of Supabase Auth (backend/app.py:4243-4249)")
 def test_0_3_auth_refresh_max_session_and_revocation(tmp_path, monkeypatch):
     """0.3: /api/auth/refresh enforces max session age (SESSION_MAX_DAYS), verifies user exists & active, and rate limits."""
     db_file = str(tmp_path / "refresh_safety.db")
@@ -236,10 +237,10 @@ def test_0_4_and_0_5_release_safety_and_static_commonpath(tmp_path, monkeypatch)
 
 
 def test_0_7_named_regression_tests(tmp_path, monkeypatch):
-    """0.7: AI_PROVIDER defaults to gemini; production startup checks; health endpoint; DAILY_SCAN_CAP_PER_ORG protects quota."""
-    # 1. AI_PROVIDER default
+    """0.7: AI_PROVIDER strictly resolves to claude; DAILY_SCAN_CAP_PER_ORG protects quota."""
+    # 1. AI_PROVIDER strictly resolves to claude
     monkeypatch.delenv("AI_PROVIDER", raising=False)
-    assert get_configured_ai_provider() == "gemini"
+    assert get_configured_ai_provider() == "claude"
 
     # 2. Daily scan cap rejects over-cap scans WITHOUT consuming quota
     db_file = str(tmp_path / "quota_protect.db")
@@ -316,8 +317,10 @@ def test_4_2_field_worker_clinical_field_rejection_no_partial_save(tmp_path, mon
     }, db_path=db_file)
     rec_id = rec["id"]
 
-    worker_tok = create_access_token(user_id="worker_user_01", role="field_worker", org_id="comm_alpha")
-    doctor_tok = create_access_token(user_id="doc_01", role="doctor", org_id="comm_alpha")
+    database.get_or_create_doctor(email="w01@alpha.org", full_name="W1", auth_id="worker_user_01", community_id="comm_alpha", community_role="worker", db_path=db_file)
+    database.get_or_create_doctor(email="d01@alpha.org", full_name="D1", auth_id="doc_01", community_id="comm_alpha", community_role="community_admin", db_path=db_file)
+    worker_tok = create_access_token(user_id="worker_user_01", role="worker", org_id="comm_alpha", email="w01@alpha.org")
+    doctor_tok = create_access_token(user_id="doc_01", role="community_admin", org_id="comm_alpha", email="d01@alpha.org")
 
     # 1. Pure clinical payload from field_worker -> 403 Forbidden
     res_pure = client.put(
@@ -392,9 +395,12 @@ def test_4_3_field_worker_same_org_isolation_and_export_denial(tmp_path, monkeyp
         "status": "needs_review"
     }, db_path=db_file)
 
-    tok_alice = create_access_token(user_id="worker_alice", role="field_worker", org_id="comm_alpha")
-    tok_bob = create_access_token(user_id="worker_bob", role="field_worker", org_id="comm_alpha")
-    tok_doc = create_access_token(user_id="doc_carol", role="doctor", org_id="comm_alpha")
+    database.get_or_create_doctor(email="alice_43@alpha.org", full_name="Alice", auth_id="worker_alice", community_id="comm_alpha", community_role="worker", db_path=db_file)
+    database.get_or_create_doctor(email="bob_43@alpha.org", full_name="Bob", auth_id="worker_bob", community_id="comm_alpha", community_role="worker", db_path=db_file)
+    database.get_or_create_doctor(email="carol_43@alpha.org", full_name="Carol", auth_id="doc_carol", community_id="comm_alpha", community_role="community_admin", db_path=db_file)
+    tok_alice = create_access_token(user_id="worker_alice", role="worker", org_id="comm_alpha", email="alice_43@alpha.org")
+    tok_bob = create_access_token(user_id="worker_bob", role="worker", org_id="comm_alpha", email="bob_43@alpha.org")
+    tok_doc = create_access_token(user_id="doc_carol", role="community_admin", org_id="comm_alpha", email="carol_43@alpha.org")
 
     # 1. Alice sees only her own records in record list
     res_list = client.get("/api/records", headers={"Authorization": f"Bearer {tok_alice}"})
@@ -443,8 +449,11 @@ def test_4_4_approval_rules_and_edit_after_approval(tmp_path, monkeypatch):
     }, db_path=db_file)
     rec_id = rec["id"]
 
-    worker_tok = create_access_token(user_id="worker_01", role="field_worker", org_id="comm_alpha")
-    doc_tok = create_access_token(user_id="doc_01", role="doctor", org_id="comm_alpha")
+    database.get_or_create_doctor(email="w01_44@alpha.org", full_name="W1", auth_id="worker_01", community_id="comm_alpha", community_role="worker", db_path=db_file)
+    database.get_or_create_doctor(email="w02_44@alpha.org", full_name="W2", auth_id="worker_02", community_id="comm_alpha", community_role="worker", db_path=db_file)
+    database.get_or_create_doctor(email="d01_44@alpha.org", full_name="D1", auth_id="doc_01", community_id="comm_alpha", community_role="community_admin", db_path=db_file)
+    worker_tok = create_access_token(user_id="worker_01", role="worker", org_id="comm_alpha", email="w01_44@alpha.org")
+    doc_tok = create_access_token(user_id="doc_01", role="community_admin", org_id="comm_alpha", email="d01_44@alpha.org")
 
     # 1. Field worker can approve their own record -> 200, status becomes 'approved'
     res_w_appr = client.post(f"/api/records/{rec_id}/approve", headers={"Authorization": f"Bearer {worker_tok}"})
@@ -454,7 +463,7 @@ def test_4_4_approval_rules_and_edit_after_approval(tmp_path, monkeypatch):
     assert w_approved["approved_by"] == "worker_01"
 
     # Another worker attempting to approve worker_01's record -> 403
-    other_worker_tok = create_access_token(user_id="worker_02", role="field_worker", org_id="comm_alpha")
+    other_worker_tok = create_access_token(user_id="worker_02", role="worker", org_id="comm_alpha", email="w02_44@alpha.org")
     res_w2_appr = client.post(f"/api/records/{rec_id}/approve", headers={"Authorization": f"Bearer {other_worker_tok}"})
     assert res_w2_appr.status_code == 403
 
@@ -500,8 +509,10 @@ def test_4_5_audit_log_insert_only(tmp_path, monkeypatch):
     }, db_path=db_file)
     rec_id = rec["id"]
 
-    doc_tok = create_access_token(user_id="doc_auditor", role="doctor", org_id="comm_alpha")
-    worker_tok = create_access_token(user_id="worker_auditor", role="field_worker", org_id="comm_alpha")
+    database.get_or_create_doctor(email="doc_aud@alpha.org", full_name="Doc Aud", auth_id="doc_auditor", community_id="comm_alpha", community_role="community_admin", db_path=db_file)
+    database.get_or_create_doctor(email="wrk_aud@alpha.org", full_name="Wrk Aud", auth_id="worker_auditor", community_id="comm_alpha", community_role="worker", db_path=db_file)
+    doc_tok = create_access_token(user_id="doc_auditor", role="community_admin", org_id="comm_alpha", email="doc_aud@alpha.org")
+    worker_tok = create_access_token(user_id="worker_auditor", role="worker", org_id="comm_alpha", email="wrk_aud@alpha.org")
 
     # Perform edit
     client.put(
@@ -532,29 +543,38 @@ def test_4_6_server_enforcement_admin_only_routes(tmp_path, monkeypatch):
     app = create_app(db_path=db_file)
     client = app.test_client()
 
-    worker_tok = create_access_token(user_id="w1", role="field_worker", org_id="comm_alpha")
-    doc_tok = create_access_token(user_id="d1", role="doctor", org_id="comm_alpha")
-    admin_tok = create_access_token(user_id="a1", role="admin", org_id="comm_alpha")
+    database.get_or_create_doctor(email="w1_46@alpha.org", full_name="W1", auth_id="w1", community_id="comm_alpha", community_role="worker", db_path=db_file)
+    database.get_or_create_doctor(email="a1_46@alpha.org", full_name="A1", auth_id="a1", community_id="comm_alpha", community_role="community_admin", db_path=db_file)
+    with database.get_db_connection(db_file) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO communities (id, name, code, creator_name, creator_email, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("comm_alpha", "Alpha", "ALPHA46", "A1", "a1_46@alpha.org", "2026-11-26"),
+        )
+        conn.commit()
+    worker_tok = create_access_token(user_id="w1", role="worker", org_id="comm_alpha", email="w1_46@alpha.org")
+    doc_tok = create_access_token(user_id="d1", role="worker", org_id="comm_alpha", email="w1_46@alpha.org")
+    admin_tok = create_access_token(user_id="a1", role="community_admin", org_id="comm_alpha", email="a1_46@alpha.org")
 
     admin_endpoints = [
         ("GET", "/api/admin/billing"),
-        ("GET", "/api/community/members"),
+        ("GET", "/api/community/members?community_id=comm_alpha"),
         ("POST", "/api/community/rotate-code"),
         ("POST", "/api/ai/pause"),
         ("GET", "/api/usage/ledger")
     ]
 
     for method, endpoint in admin_endpoints:
+        req_kwargs = {"json": {"community_id": "comm_alpha"}} if method == "POST" else {}
         # Worker -> 403
-        res_w = client.open(endpoint, method=method, headers={"Authorization": f"Bearer {worker_tok}"})
+        res_w = client.open(endpoint, method=method, headers={"Authorization": f"Bearer {worker_tok}"}, **req_kwargs)
         assert res_w.status_code == 403, f"Worker got {res_w.status_code} for {endpoint}"
 
         # Doctor -> 403
-        res_d = client.open(endpoint, method=method, headers={"Authorization": f"Bearer {doc_tok}"})
+        res_d = client.open(endpoint, method=method, headers={"Authorization": f"Bearer {doc_tok}"}, **req_kwargs)
         assert res_d.status_code == 403, f"Doctor got {res_d.status_code} for {endpoint}"
 
         # Admin -> 200 or successful execution
-        res_a = client.open(endpoint, method=method, headers={"Authorization": f"Bearer {admin_tok}"})
+        res_a = client.open(endpoint, method=method, headers={"Authorization": f"Bearer {admin_tok}"}, **req_kwargs)
         assert res_a.status_code in (200, 201), f"Admin got {res_a.status_code} for {endpoint}"
 
 
@@ -578,23 +598,35 @@ def test_4_9_role_by_action_matrix(tmp_path, monkeypatch):
     }, db_path=db_file)
     rec_id = rec["id"]
 
-    roles = ["field_worker", "doctor", "admin"]
-    tokens = {r: create_access_token(user_id=f"{r}_user", role=r, org_id="comm_matrix") for r in roles}
+    roles = ["worker", "community_admin"]
+    for r in roles:
+        database.get_or_create_doctor(
+            email=f"{r}_matrix@example.com",
+            full_name=r,
+            auth_id="field_worker_user" if r == "worker" else f"{r}_user",
+            community_id="comm_matrix",
+            community_role=r,
+            db_path=db_file,
+        )
+    tokens = {
+        "worker": create_access_token(user_id="field_worker_user", role="worker", org_id="comm_matrix", email="worker_matrix@example.com"),
+        "community_admin": create_access_token(user_id="community_admin_user", role="community_admin", org_id="comm_matrix", email="community_admin_matrix@example.com"),
+    }
 
     # Matrix expectations: (action_name, method, url, payload, expected_status_by_role)
     matrix = [
         # 1. Edit Identity
-        ("edit_identity", "PUT", f"/api/records/{rec_id}", {"person_name": "New Identity"}, {"field_worker": 200, "doctor": 200, "admin": 200}),
+        ("edit_identity", "PUT", f"/api/records/{rec_id}", {"person_name": "New Identity"}, {"worker": 200, "community_admin": 200}),
         # 2. Edit Clinical
-        ("edit_clinical", "PUT", f"/api/records/{rec_id}", {"blood_pressure": "140/90"}, {"field_worker": 403, "doctor": 200, "admin": 200}),
-        # 3. Approve Record (field worker can approve own record; doctor and admin can approve any)
-        ("approve_record", "POST", f"/api/records/{rec_id}/approve", {}, {"field_worker": 200, "doctor": 200, "admin": 200}),
+        ("edit_clinical", "PUT", f"/api/records/{rec_id}", {"blood_pressure": "140/90"}, {"worker": 403, "community_admin": 200}),
+        # 3. Approve Record (worker can approve own record; community_admin can approve any)
+        ("approve_record", "POST", f"/api/records/{rec_id}/approve", {}, {"worker": 200, "community_admin": 200}),
         # 4. Export Records
-        ("export_excel", "GET", "/api/export", None, {"field_worker": 403, "doctor": 200, "admin": 200}),
+        ("export_excel", "GET", "/api/export", None, {"worker": 403, "community_admin": 200}),
         # 5. Admin Billing
-        ("admin_billing", "GET", "/api/admin/billing", None, {"field_worker": 403, "doctor": 403, "admin": 200}),
+        ("admin_billing", "GET", "/api/admin/billing", None, {"worker": 403, "community_admin": 200}),
         # 6. Usage Ledger
-        ("usage_ledger", "GET", "/api/usage/ledger", None, {"field_worker": 403, "doctor": 403, "admin": 200}),
+        ("usage_ledger", "GET", "/api/usage/ledger", None, {"worker": 403, "community_admin": 200}),
     ]
 
     for action_name, method, url, payload, expectations in matrix:

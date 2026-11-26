@@ -103,9 +103,9 @@ def validate_field_worker_edits(payload: Dict[str, Any]) -> Tuple[bool, List[str
 
 def filter_editable_fields(payload: Dict[str, Any], role: str) -> Dict[str, Any]:
     """Filter fields that can be edited by the given role."""
-    norm_role = "field_worker" if role == "worker" else (role or "field_worker").lower()
-    if norm_role in ("doctor", "admin", "superuser"):
+    norm_role = (role or "worker").lower()
+    if norm_role in ("community_admin", "admin", "superuser", "doctor"):
         return payload
 
-    # field_worker: keep only identity fields
+    # worker / field_worker: keep only identity fields
     return {k: v for k, v in payload.items() if is_identity_field(k)}

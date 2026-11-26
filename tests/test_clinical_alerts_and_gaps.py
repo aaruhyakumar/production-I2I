@@ -176,7 +176,15 @@ def test_referral_slip_pdf_endpoint(tmp_path):
         }
     }, db_path=db_file)
 
-    token = create_access_token(user_id="doc_alerts", role="doctor", org_id="comm_alerts")
+    database.get_or_create_doctor(
+        email="doc_alerts@test.org",
+        full_name="Dr Alerts",
+        auth_id="doc_alerts",
+        community_id="comm_alerts",
+        community_role="community_admin",
+        db_path=db_file,
+    )
+    token = create_access_token(user_id="doc_alerts", role="community_admin", org_id="comm_alerts", email="doc_alerts@test.org")
     with app.test_client() as client:
         client.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {token}"
         res = client.get(f"/api/records/{rec['id']}/referral-slip")

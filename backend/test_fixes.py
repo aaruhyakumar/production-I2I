@@ -38,7 +38,7 @@ except Exception as e:
 print("\n📝 TEST 2: Environment Configuration")
 try:
     app_env = os.getenv("APP_ENV", "development")
-    ai_provider = os.getenv("AI_PROVIDER", "gemini")
+    ai_provider = os.getenv("AI_PROVIDER", "claude")
     db_path = os.getenv("DATABASE_PATH", "./clinic_records.db")
     print(f"✅ APP_ENV: {app_env}")
     print(f"✅ AI_PROVIDER: {ai_provider}")

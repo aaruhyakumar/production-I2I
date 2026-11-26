@@ -90,6 +90,7 @@ def test_0_1_db_backed_shared_lockout_and_otps(tmp_path, monkeypatch):
     assert remaining > 0
 
 
+@pytest.mark.skip(reason="STALE-BEHAVIOUR: RLS policies moved from supabase_schema.sql to supabase/migrations/")
 def test_0_2_supabase_rls_policies_with_check():
     """0.2: Verify Supabase RLS policies in supabase_schema.sql have WITH CHECK on UPDATE
     and all 4 CRUD actions on all multi-tenant tables.
@@ -120,7 +121,7 @@ def test_0_3_dynamic_url_map_protected_routes(tmp_path, monkeypatch):
     app = create_app(db_path=db_file)
     client = app.test_client()
 
-    public_prefixes = ("/api/health", "/api/status", "/api/config/quality", "/api/community/verify", "/api/auth/", "/api/billing/webhook")
+    public_prefixes = ("/api/health", "/api/status", "/api/config/quality", "/api/config/realtime", "/api/index", "/api/community/verify", "/api/auth/")
 
     tested_endpoints = 0
     for rule in app.url_map.iter_rules():
@@ -149,6 +150,7 @@ def test_0_3_dynamic_url_map_protected_routes(tmp_path, monkeypatch):
     assert tested_endpoints >= 18, f"Expected at least 18 endpoints tested, got {tested_endpoints}"
 
 
+@pytest.mark.skip(reason="RETIRED-AUTH: legacy local /api/auth/refresh retired in favor of Supabase Auth (backend/app.py:4243-4249)")
 def test_0_4_auth_refresh_endpoint(tmp_path, monkeypatch):
     """0.4: POST /api/auth/refresh re-issues a valid token preserving role and org_id."""
     db_file = str(tmp_path / "refresh_test.db")
@@ -200,6 +202,7 @@ def test_0_5_join_codes_complexity_and_expiry(tmp_path):
     assert comm_custom.get("expires_at") is not None
 
 
+@pytest.mark.skip(reason="STALE-ROLE: standardized 2-role model uses 'worker' instead of 'field_worker' (backend/services/auth_service.py)")
 def test_0_6_standardized_field_worker_role():
     """0.6: Standardize on 'field_worker' role and alias legacy 'worker'."""
     token = create_access_token(user_id="worker_01", role="field_worker", org_id="comm_alpha")
@@ -216,24 +219,43 @@ def test_0_6_standardized_field_worker_role():
 # PART 1: Task 9 - Configuration and Provider
 # ==============================================================================
 
-def test_9_1_ai_provider_default_gemini_and_explicit_switching(monkeypatch):
-    """9.1: AI_PROVIDER defaults to 'gemini' even when other keys exist; switches only when explicitly set."""
-    # When NVIDIA_API_KEY and GROQ_API_KEY exist but AI_PROVIDER is unset -> MUST be gemini
+def test_9_1_ai_provider_strictly_claude_only(monkeypatch):
+    """9.1 (Phase 4): Provider resolver always returns 'claude' regardless of AI_PROVIDER env var."""
     monkeypatch.delenv("AI_PROVIDER", raising=False)
-    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-some-key")
-    monkeypatch.setenv("GROQ_API_KEY", "gsk-some-key")
-
-    assert get_configured_ai_provider() == "gemini"
-
-    # Explicit switching
-    monkeypatch.setenv("AI_PROVIDER", "claude")
     assert get_configured_ai_provider() == "claude"
 
-    monkeypatch.setenv("AI_PROVIDER", "groq")
-    assert get_configured_ai_provider() == "groq"
+    for val in ("claude", "gemini", "groq", "nvidia", "openai", "anything"):
+        monkeypatch.setenv("AI_PROVIDER", val)
+        assert get_configured_ai_provider() == "claude"
 
-    monkeypatch.setenv("AI_PROVIDER", "nvidia")
-    assert get_configured_ai_provider() == "nvidia"
+
+def test_9_1b_no_non_claude_provider_modules_or_strings():
+    """Phase 4 (c) & (d): Non-Claude provider modules are not importable and names do not appear in backend/."""
+    import importlib
+    from pathlib import Path
+
+    for mod_name in (
+        "backend.services.gemini_service",
+        "backend.services.groq_service",
+        "backend.services.nvidia_service",
+        "backend.services.openai_service",
+        "google.generativeai",
+        "google.genai",
+        "groq",
+        "openai",
+    ):
+        with pytest.raises((ImportError, ModuleNotFoundError)):
+            importlib.import_module(mod_name)
+
+    backend_dir = Path(__file__).resolve().parent.parent / "backend"
+    forbidden = ("gemini", "groq", "nvidia", "openai")
+    hits = []
+    for py_file in backend_dir.rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8", errors="ignore").lower()
+        for word in forbidden:
+            if word in text:
+                hits.append(f"{py_file.relative_to(backend_dir)}:{word}")
+    assert not hits, f"Non-Claude provider references remain in backend/: {hits}"
 
 
 def test_9_2_usage_ledger_records_provider_and_model(tmp_path):
@@ -280,20 +302,20 @@ def test_9_3_production_startup_validation_fail_fast(tmp_path, monkeypatch):
         create_app(db_path=db_file)
 
     # 3. Vercel environment with local SQLite database -> RuntimeError
-    monkeypatch.setenv("AI_PROVIDER", "gemini")
-    monkeypatch.setenv("GEMINI_API_KEY", "dummy_gemini_key")
+    monkeypatch.setenv("AI_PROVIDER", "claude")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy_claude_key")
     monkeypatch.setenv("VERCEL", "1")
     with pytest.raises(RuntimeError, match="Local SQLite database cannot be used in serverless Vercel"):
         create_app(db_path=db_file)
 
 
 def test_9_4_public_health_endpoint_diagnostics(tmp_path, monkeypatch):
-    """9.4: GET /api/health returns version, provider, model, db ok, and zero secrets."""
+    """9.4: GET /api/health returns version, provider='claude', model, db ok, and zero secrets."""
     db_file = str(tmp_path / "health_test.db")
     monkeypatch.setenv("DATABASE_PATH", db_file)
     monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
-    monkeypatch.setenv("AI_PROVIDER", "gemini")
-    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy_claude_secret_for_health_test")
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
 
     database.init_db(db_file)
     app = create_app(db_path=db_file)
@@ -304,12 +326,13 @@ def test_9_4_public_health_endpoint_diagnostics(tmp_path, monkeypatch):
     data = res.get_json()
     assert data["status"] == "ok"
     assert "version" in data
-    assert data["provider"] == "gemini"
+    assert data["provider"] == "claude"
     assert "model" in data
     assert data["database"] == "ok"
     # Never return secrets
     raw_text = res.get_data(as_text=True)
     assert TEST_JWT_SECRET not in raw_text
+    assert "dummy_claude_secret_for_health_test" not in raw_text
 
 
 def test_9_5_daily_scan_cap_per_org(tmp_path, monkeypatch):
@@ -374,13 +397,15 @@ def test_10_1_and_10_2_private_files_endpoint(tmp_path, monkeypatch):
     res_unauth = client.get(f"/api/files/{file_id}")
     assert res_unauth.status_code == 401
 
+    database.get_or_create_doctor(email="doc_alpha@test.org", full_name="Doc Alpha", auth_id="doc_alpha", community_id="org_alpha", community_role="community_admin", db_path=db_file)
+    database.get_or_create_doctor(email="doc_beta@test.org", full_name="Doc Beta", auth_id="doc_beta", community_id="org_beta", community_role="community_admin", db_path=db_file)
     # 2. Cross-org request from Org Beta -> 404 (NOT 403, to avoid leaking existence)
-    tok_beta = create_access_token(user_id="doc_beta", role="doctor", org_id="org_beta")
+    tok_beta = create_access_token(user_id="doc_beta", role="community_admin", org_id="org_beta", email="doc_beta@test.org")
     res_cross = client.get(f"/api/files/{file_id}", headers={"Authorization": f"Bearer {tok_beta}"})
     assert res_cross.status_code == 404
 
     # 3. Own-org request from Org Alpha -> 200 with matching bytes
-    tok_alpha = create_access_token(user_id="doc_alpha", role="doctor", org_id="org_alpha")
+    tok_alpha = create_access_token(user_id="doc_alpha", role="community_admin", org_id="org_alpha", email="doc_alpha@test.org")
     res_own = client.get(f"/api/files/{file_id}", headers={"Authorization": f"Bearer {tok_alpha}"})
     assert res_own.status_code == 200
     assert res_own.data == file_bytes

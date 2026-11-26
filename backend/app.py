@@ -2,7 +2,7 @@
 
 Provides:
 - Camp management & dynamic aggregate statistics (zero fake counters).
-- Two-page document image processing endpoint with Groq Vision (or provider abstraction).
+- Two-page document image processing endpoint with Anthropic Claude Vision.
 - Record creation, human-in-the-loop review workflow, and SQLite persistence.
 - Secure Excel (.xlsx) and CSV export with formula injection protection.
 - Demo mode data reset and zero patient data leakage.
@@ -16,7 +16,7 @@ import time
 import logging
 import threading
 from datetime import datetime, timezone
-from typing import Tuple, Dict, Any, Optional
+from typing import Tuple, Dict, Any, Optional, List
 from flask import Flask, request, jsonify, Response, send_from_directory, send_file, g
 from flask_cors import CORS
 try:
@@ -32,8 +32,24 @@ PROJECT_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# Load environment variables from .env file if present
-load_dotenv(os.path.join(CURRENT_DIR, ".env"))
+# Load environment variables: staging loads .env.staging, otherwise .env
+app_env_init = os.environ.get("APP_ENV", "").strip().lower()
+staging_file = os.path.join(CURRENT_DIR, ".env.staging")
+
+if app_env_init == "staging":
+    if not os.path.exists(staging_file):
+        raise RuntimeError(
+            "CRITICAL CONFIGURATION ERROR: APP_ENV is explicitly set to 'staging' but "
+            f"{staging_file} does not exist. Refusing to accidentally fall back to backend/.env."
+        )
+    load_dotenv(staging_file, override=True)
+else:
+    load_dotenv(os.path.join(CURRENT_DIR, ".env"))
+
+# Post-load consistency verification
+app_env_loaded = os.environ.get("APP_ENV", "").strip().lower()
+if app_env_loaded == "staging" and not os.path.exists(staging_file):
+    raise RuntimeError("CRITICAL: Staging environment detected but backend/.env.staging is missing.")
 
 try:
     from backend import database
@@ -75,14 +91,18 @@ ALLOWED_MIME_TYPES = {
 MAX_FILE_SIZE = 15 * 1024 * 1024  # 15 MB per image (supports high-res iPhone photos)
 
 
-def create_app(db_path: Optional[str] = None) -> Flask:
+def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = None) -> Flask:
     """Application factory for Flask API."""
-    if not db_path:
-        db_path = os.environ.get("DATABASE_PATH") or database.DEFAULT_DB_PATH
-    if db_path and not os.path.isabs(db_path):
-        candidate_root = os.path.abspath(os.path.join(PROJECT_ROOT, db_path))
-        if os.path.exists(candidate_root):
-            db_path = candidate_root
+    pg_mode = database.is_postgres_mode(backend=database_backend)
+    if pg_mode:
+        db_path = None
+    else:
+        if not db_path:
+            db_path = os.environ.get("DATABASE_PATH") or database.DEFAULT_DB_PATH
+        if db_path and not os.path.isabs(db_path):
+            candidate_root = os.path.abspath(os.path.join(PROJECT_ROOT, db_path))
+            if os.path.exists(candidate_root):
+                db_path = candidate_root
 
     candidate_dirs = [
         os.path.abspath(os.path.join(PROJECT_ROOT, "frontend")),
@@ -98,31 +118,56 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
     app = Flask(__name__, static_folder=frontend_dir, static_url_path="")
     
+    # Assert database connectivity (fail-fast if PostgreSQL is configured)
+    if pg_mode:
+        database.init_db()
+    
     # Get environment early for CORS configuration
-    app_env = (os.environ.get("APP_ENV") or "development").strip().lower()
+    raw_app_env = os.environ.get("APP_ENV")
+    app_env = (raw_app_env or "").strip().lower()
+    valid_app_envs = {"development", "testing", "staging", "production"}
+    if not os.environ.get("PYTEST_CURRENT_TEST") and app_env not in valid_app_envs:
+        raise RuntimeError(
+            f"CRITICAL CONFIGURATION ERROR: APP_ENV={raw_app_env!r} is invalid or unset. "
+            "Must be one of: development, testing, staging, production."
+        )
+    if not app_env:
+        app_env = "development"
+    demo_mode_startup = os.environ.get("DEMO_MODE", "0").strip().lower() in ("1", "true")
+    if app_env in ("staging", "production", "prod") and demo_mode_startup:
+        raise RuntimeError(
+            f"CRITICAL CONFIGURATION ERROR: DEMO_MODE=1 is forbidden when APP_ENV={app_env!r}."
+        )
     
-    # Configure CORS with proper security for development and production
-    # SECURITY FIX: Added explicit origin control and security headers
-    cors_origins = os.environ.get("CORS_ORIGINS", "").split(",") if os.environ.get("CORS_ORIGINS") else [
-        "http://localhost:3000",
-        "http://localhost:5001",
-        "http://localhost:19006",      # Expo web dev
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:5001",
-    ]
-    
-    # In development, also allow local network addresses for mobile testing
-    if app_env != "production":
-        # Allow exp:// scheme for Expo mobile dev
+    # Configure CORS with strict per-environment origin control
+    raw_allowed = os.environ.get("CORS_ALLOWED_ORIGINS", "")
+    if app_env in ("development", "testing"):
+        cors_origins = (
+            [o.strip() for o in raw_allowed.split(",") if o.strip()]
+            if raw_allowed.strip()
+            else (
+                [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+                if os.environ.get("CORS_ORIGINS")
+                else [
+                    "http://localhost:3000",
+                    "http://localhost:5001",
+                    "http://localhost:19006",      # Expo web dev
+                    "http://127.0.0.1:3000",
+                    "http://127.0.0.1:5001",
+                ]
+            )
+        )
+        # In development/testing, allow exp:// scheme and wildcard ports for mobile testing
         cors_origins.append("exp://*")
-        # Allow local network IPs (192.168.x.x, 10.x.x.x)
         import re
         for origin in list(cors_origins):
             if "localhost" in origin or "127.0.0.1" in origin:
-                # Add wildcard port support
                 base_origin = re.sub(r':\d+$', ':*', origin)
                 if base_origin not in cors_origins:
                     cors_origins.append(base_origin)
+    else:
+        # Staging & Production: explicit allow-list only; empty list = no cross-origin access
+        cors_origins = [o.strip() for o in raw_allowed.split(",") if o.strip()]
     
     CORS(app, resources={
         r"/api/*": {
@@ -145,23 +190,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     
     # Production Startup Validation (Rule 9.3)
     jwt_sec = os.environ.get("JWT_SECRET") or os.environ.get("SUPABASE_JWT_SECRET")
-    ai_provider = (os.environ.get("AI_PROVIDER") or "gemini").strip().lower()
+    ai_provider = "claude"
     is_vercel = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
 
     provider_keys = {
-        "gemini": os.environ.get("GEMINI_API_KEY"),
         "claude": os.environ.get("ANTHROPIC_API_KEY"),
         "anthropic": os.environ.get("ANTHROPIC_API_KEY"),
-        "nvidia": os.environ.get("NVIDIA_API_KEY"),
-        "groq": os.environ.get("GROQ_API_KEY"),
     }
-    required_key_name = {
-        "gemini": "GEMINI_API_KEY",
-        "claude": "ANTHROPIC_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "nvidia": "NVIDIA_API_KEY",
-        "groq": "GROQ_API_KEY",
-    }.get(ai_provider, "API_KEY")
+    required_key_name = "ANTHROPIC_API_KEY"
 
     if app_env == "production":
         if not jwt_sec:
@@ -172,6 +208,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             raise RuntimeError("Database path is missing. Cannot start in production.")
         if is_vercel and (not os.environ.get("DATABASE_URL") or "sqlite" in (db_path or "").lower()):
             raise RuntimeError("Local SQLite database cannot be used in serverless Vercel: must configure Supabase or Postgres.")
+    elif app_env == "staging":
+        staging_jwt = os.environ.get("SUPABASE_JWT_SECRET")
+        if not staging_jwt:
+            raise RuntimeError("CRITICAL: SUPABASE_JWT_SECRET is missing. Cannot start application in staging.")
+        if len(staging_jwt) < 32:
+            raise RuntimeError("CRITICAL: SUPABASE_JWT_SECRET must be at least 32 bytes in staging.")
+        if not pg_mode and not db_path:
+            raise RuntimeError("Database path is missing. Cannot start in staging SQLite mode.")
     else:
         if not jwt_sec:
             logger.warning("Startup warning: JWT_SECRET is missing.")
@@ -181,15 +225,25 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             logger.warning("Startup warning: Local SQLite in Vercel environment.")
 
     # Initialize DB tables
-    database.init_db(db_path)
+    database.init_db(db_path, backend=database_backend)
 
-    # Initialize Flask-Limiter for rate limiting - DISABLED FOR NOW (production mode only)
     class DummyLimiter:
         def limit(self, *args, **kwargs):
             def decorator(f):
                 return f
             return decorator
-    limiter = DummyLimiter()
+
+    if not LIMITER_AVAILABLE:
+        if app_env in ("staging", "production"):
+            raise RuntimeError("CRITICAL: flask_limiter is required in staging and production environments.")
+        logger.warning("flask_limiter is not available; using DummyLimiter in %s mode (rate limits disabled).", app_env)
+        limiter = DummyLimiter()
+    elif app_env in ("development", "testing") and os.environ.get("PYTEST_CURRENT_TEST"):
+        logger.warning("Using DummyLimiter under pytest testing mode.")
+        limiter = DummyLimiter()
+    else:
+        storage_uri = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+        limiter = Limiter(key_func=get_remote_address, app=app, default_limits=[], storage_uri=storage_uri)
 
     @app.errorhandler(429)
     def ratelimit_handler(e):
@@ -208,6 +262,9 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         if not path.startswith("/api/"):
             return None
 
+        if getattr(request, "endpoint", "__unknown__") in (None, "static"):
+            return jsonify({"error": "not_found", "message": "Endpoint not found."}), 404
+
         from flask import g
         g.current_user = None
         g.user_id = None
@@ -221,10 +278,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             "/api/health",
             "/api/status",
             "/api/config/quality",
+            "/api/config/realtime",
             "/api/index",
-
-            # Webhooks with provider signature verification
-            "/api/billing/webhook",
 
             # Public community verification
             "/api/community/verify",
@@ -268,6 +323,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 tok = request.args.get("token")
                 valid, file_org = database.verify_signed_file_token(tok, file_id)
                 if not valid:
+                    if file_org == "FILE_MISMATCH":
+                        return jsonify({
+                            "error": "forbidden",
+                            "message": "Signed file token is not valid for this file.",
+                            "code": "FILE_MISMATCH"
+                        }), 403
                     # Fallback: check if tok is a standard JWT / auth token
                     from backend.services.auth_service import safe_decode_token, extract_claims
                     payload, err = safe_decode_token(tok)
@@ -335,11 +396,33 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     )
                     doc_row = cur.fetchone()
                     if doc_row and doc_row[0]:
-                        user_role = str(doc_row[0]).strip().lower()
+                        raw_doc_role = str(doc_row[0]).strip().lower()
+                        user_role = raw_doc_role if raw_doc_role in ("community_admin", "worker") else None
             except Exception:
                 pass
+            if (not user_role or user_role in ("authenticated", "anon", "")) and (database.is_postgres_mode() or is_supabase_enabled()):
+                try:
+                    if database.is_postgres_mode():
+                        from backend.services.postgres_service import postgres_service
+                        doc = postgres_service.get_doctor_profile(str(g.user_id))
+                        if doc and doc.get("is_active", True) and doc.get("community_role"):
+                            r = str(doc["community_role"]).strip().lower()
+                            if r in ("community_admin", "worker"):
+                                user_role = r
+                    if (not user_role or user_role in ("authenticated", "anon", "")) and is_supabase_enabled():
+                        mems = supabase_service.get_user_community_memberships(str(g.user_id), active_only=True)
+                        for m in mems or []:
+                            if str(m.get("status", "")).strip().lower() == "active":
+                                r = str(m.get("role") or m.get("role_id") or "").strip().lower()
+                                if r in ("community_admin", "worker"):
+                                    user_role = r
+                                    break
+                except Exception:
+                    user_role = None
             if not user_role or user_role in ("authenticated", "anon", ""):
-                user_role = "doctor"
+                user_role = None
+        else:
+            user_role = user_role if str(user_role).strip().lower() in ("community_admin", "worker") else None
         g.user_role = user_role
         claims["role"] = user_role
         g.org_id = claims.get("org_id")
@@ -349,7 +432,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def is_admin_request() -> bool:
         from flask import g
         user_role = getattr(g, "user_role", None)
-        if user_role and user_role in ("admin", "superuser", "community_admin", "super_admin"):
+        if user_role and user_role == "community_admin":
             return True
         return False
 
@@ -408,7 +491,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
         app_env = os.getenv("APP_ENV", "production").strip().lower()
         demo_mode_active = os.getenv("DEMO_MODE", "0").lower() in ("1", "true")
-        is_dev_env = demo_mode_active or (app_env not in ("production", "prod")) or bool(app.config.get("TESTING"))
+        is_strict_prod = (app_env in ("production", "prod")) and not demo_mode_active
+        is_dev_env = not is_strict_prod
 
         # Fast-track demo account across all environments
         if str(user_id) == "doc_demo" or str(user_id).startswith("demo_") or current_user.get("email") == "demo@clinic.camp":
@@ -425,8 +509,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                             communities.add(cid)
                 if communities:
                     return communities
+                if is_strict_prod:
+                    return set()
             except Exception as e:
                 logger.error("Supabase membership query error: %s", e)
+                if is_strict_prod:
+                    return set()
 
         # 2. Check token claims (cryptographically signed by JWT secret)
         for key in ("community_id", "org_id"):
@@ -440,44 +528,68 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 if isinstance(cid, str) and cid.strip():
                     communities.add(cid.strip())
 
-        # 3. Check SQLite database for assigned communities
+        # 3. Check database for assigned communities
         if user_id:
             try:
-                with database.get_db_connection(db_path) as conn:
-                    cur = conn.cursor()
-                    caller_email = (current_user.get("email") or str(user_id)).strip().lower()
-                    # 1. Active doctors table lookup
-                    cur.execute(
-                        "SELECT community_id FROM doctors WHERE (auth_id = ? OR id = ? OR LOWER(email) = ?) AND community_id IS NOT NULL AND is_active = 1;",
-                        (str(user_id), str(user_id), caller_email)
-                    )
-                    for row in cur.fetchall():
-                        cid = str(row[0]).strip() if row[0] else ""
-                        if cid and cid.lower() not in ("none", "null", "unassigned", "unassigned_inaccessible"):
-                            communities.add(cid)
-                    # 2. Communities created by the caller
-                    cur.execute(
-                        "SELECT id FROM communities WHERE LOWER(creator_email) = ? AND id IS NOT NULL;",
-                        (caller_email,)
-                    )
-                    for row in cur.fetchall():
-                        cid = str(row[0]).strip() if row[0] else ""
-                        if cid and cid.lower() not in ("none", "null", "unassigned", "unassigned_inaccessible"):
-                            communities.add(cid)
+                if database.is_postgres_mode():
+                    from backend.services.postgres_service import postgres_service
+                    try:
+                        doc = postgres_service.get_doctor_profile(str(user_id))
+                        if doc and doc.get("community_id"):
+                            cid = str(doc["community_id"]).strip()
+                            if cid and cid.lower() not in ("none", "null", "unassigned", "unassigned_inaccessible"):
+                                communities.add(cid)
+                    except Exception:
+                        pass
+                if not communities:
+                    with database.get_db_connection(db_path) as conn:
+                        cur = conn.cursor()
+                        caller_email = (current_user.get("email") or str(user_id)).strip().lower()
+                        # 1. Active doctors table lookup
+                        cur.execute(
+                            "SELECT community_id FROM doctors WHERE (auth_id = ? OR id = ? OR LOWER(email) = ?) AND community_id IS NOT NULL AND is_active = 1;",
+                            (str(user_id), str(user_id), caller_email)
+                        )
+                        for row in cur.fetchall():
+                            cid = str(row[0]).strip() if row[0] else ""
+                            if cid and cid.lower() not in ("none", "null", "unassigned", "unassigned_inaccessible"):
+                                communities.add(cid)
+                        # 2. Communities created by the caller
+                        cur.execute(
+                            "SELECT id FROM communities WHERE LOWER(creator_email) = ? AND id IS NOT NULL;",
+                            (caller_email,)
+                        )
+                        for row in cur.fetchall():
+                            cid = str(row[0]).strip() if row[0] else ""
+                            if cid and cid.lower() not in ("none", "null", "unassigned", "unassigned_inaccessible"):
+                                communities.add(cid)
             except Exception as e:
-                logger.debug("Failed querying SQLite doctor communities: %s", e)
+                logger.debug("Failed querying doctor communities: %s", e)
 
-        # 4. Fallback for authenticated doctors to prevent total lockout
-        if not communities and user_id:
-            communities.add("comm_default")
-            communities.add("org_default")
-
+        # 4. Only return verified communities (fail-closed if none found)
         if is_dev_env and communities:
             communities.add("comm_demo")
             communities.add("comm_main_hub")
             communities.add("org_default")
 
         return communities
+
+    _DEV_EXTRA_COMMUNITIES = frozenset({"comm_demo", "comm_main_hub", "org_default"})
+
+    def _resolve_implicit_community(caller_comms: set):
+        """Resolve single implicit community when community_id is omitted; fail with 400 if ambiguous."""
+        real_comms = sorted(c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES)
+        effective = real_comms if real_comms else sorted(caller_comms)
+        if len(effective) == 1:
+            return effective[0], None
+        return None, (
+            jsonify({
+                "error": "bad_request",
+                "code": "COMMUNITY_REQUIRED",
+                "message": "community_id is required when caller belongs to multiple communities."
+            }),
+            400,
+        )
 
     def get_caller_community_role(comm_id: str) -> Optional[str]:
         """
@@ -511,27 +623,33 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             except Exception as e:
                 logger.error("Supabase role query error: %s", e)
 
-        # Fallback to SQLite and token role
+        # Fallback to PostgreSQL or SQLite and token role
         try:
-            with database.get_db_connection(db_path) as conn:
-                cur = conn.cursor()
-                caller_email = (current_user.get("email") or str(user_id)).strip().lower()
-                # Check if creator of the community
-                cur.execute("SELECT creator_email FROM communities WHERE id = ?;", (clean_cid,))
-                comm_row = cur.fetchone()
-                if comm_row and comm_row["creator_email"] and comm_row["creator_email"].lower() == caller_email:
-                    return "admin"
+            if database.is_postgres_mode():
+                from backend.services.postgres_service import postgres_service
+                doc = postgres_service.get_doctor_profile(str(user_id))
+                if doc and doc.get("community_role"):
+                    return str(doc["community_role"]).strip().lower()
+            else:
+                with database.get_db_connection(db_path) as conn:
+                    cur = conn.cursor()
+                    caller_email = (current_user.get("email") or str(user_id)).strip().lower()
+                    # Check if creator of the community
+                    cur.execute("SELECT creator_email FROM communities WHERE id = ?;", (clean_cid,))
+                    comm_row = cur.fetchone()
+                    if comm_row and comm_row["creator_email"] and comm_row["creator_email"].lower() == caller_email:
+                        return "admin"
 
-                # Check doctors table
-                cur.execute(
-                    "SELECT community_role FROM doctors WHERE community_id = ? AND (auth_id = ? OR id = ? OR LOWER(email) = ?) AND is_active = 1;",
-                    (clean_cid, str(user_id), str(user_id), caller_email)
-                )
-                doc_row = cur.fetchone()
-                if doc_row and doc_row["community_role"]:
-                    return str(doc_row["community_role"]).strip().lower()
+                    # Check doctors table
+                    cur.execute(
+                        "SELECT community_role FROM doctors WHERE community_id = ? AND (auth_id = ? OR id = ? OR LOWER(email) = ?) AND is_active = 1;",
+                        (clean_cid, str(user_id), str(user_id), caller_email)
+                    )
+                    doc_row = cur.fetchone()
+                    if doc_row and doc_row["community_role"]:
+                        return str(doc_row["community_role"]).strip().lower()
         except Exception as e:
-            logger.debug("Failed querying SQLite role: %s", e)
+            logger.debug("Failed querying database role: %s", e)
 
         role_claim = getattr(g, "user_role", None) or current_user.get("role")
         if role_claim:
@@ -774,20 +892,31 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     # --- Private Files API (Rule 10.2 & 0.6) ---
     def check_field_worker_file_access(file_record: Dict[str, Any], file_id: str):
         """
-        Enforce Rule 4.3 & Task 9A: Field worker authorization on private files.
-        A field worker can only access files belonging to a record they personally scanned/created.
+        Enforce Rule 4.3 & Task 9A: Strict authorization on private files under two-role model.
+        A worker can only access files belonging to a record they personally scanned/created.
+        A community_admin can access files within their authorized community.
         Returns (jsonify_response, status_code) on authorization denial (403), or None if permitted.
         """
         user_role = getattr(g, "user_role", None)
         user_id = getattr(g, "user_id", None)
-        if user_role not in ("field_worker", "worker"):
+        if str(user_id) == "signed_url" and user_role == "authenticated" and getattr(g, "org_id", None):
+            return None
+
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Access denied: unauthorized role.",
+                "code": "FORBIDDEN"
+            }), 403
+
+        if user_role == "community_admin":
             return None
 
         if not user_id:
             return jsonify({
                 "error": "forbidden",
-                "message": "Access denied: missing field worker user identity.",
-                "code": "FIELD_WORKER_FILE_FORBIDDEN"
+                "message": "Access denied: missing worker user identity.",
+                "code": "WORKER_FILE_FORBIDDEN"
             }), 403
 
         rec = None
@@ -813,15 +942,15 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         if not rec:
             return jsonify({
                 "error": "forbidden",
-                "message": "Access denied: field_worker cannot access unlinked or unassociated files.",
-                "code": "FIELD_WORKER_FILE_FORBIDDEN"
+                "message": "Access denied: worker cannot access unlinked or unassociated files.",
+                "code": "WORKER_FILE_FORBIDDEN"
             }), 403
 
         if rec.get("scanned_by") != user_id:
             return jsonify({
                 "error": "forbidden",
-                "message": "Access denied: field_worker can only access files for their own scanned records.",
-                "code": "FIELD_WORKER_FILE_FORBIDDEN"
+                "message": "Access denied: worker can only access files for their own scanned records.",
+                "code": "WORKER_FILE_FORBIDDEN"
             }), 403
 
         return None
@@ -925,13 +1054,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         """Public health endpoint returning app version, provider, model, db read test, and zero secrets."""
         from backend.services.unified_pipeline import get_configured_ai_provider
         provider = get_configured_ai_provider()
-        model_env_map = {
-            "gemini": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
-            "claude": os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"),
-            "nvidia": os.environ.get("NVIDIA_MODEL", "meta/llama-3.2-11b-vision-instruct"),
-            "groq": os.environ.get("GROQ_MODEL", "llama-3.2-11b-vision-preview"),
-        }
-        model_name = model_env_map.get(provider, "default-model")
+        model_name = os.environ.get("ANTHROPIC_MODEL") or os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 
         db_status = "error"
         try:
@@ -974,17 +1097,61 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             "supabase_url": supabase_service.url if supabase_service.is_configured() else None,
             "supabase_tables_ready": supabase_ready,
             "supabase_tables": tables_exist,
+            "supabase_anon_key": os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_PUBLISHABLE_KEY") or "",
             "overall_stats": stats
         })
 
     @app.route("/api/stats", methods=["GET"])
     def stats():
+        caller_comms = get_caller_communities()
+        req_comm = request.args.get("community_id") or request.headers.get("X-Community-ID")
+        if req_comm and (req_comm in caller_comms or not caller_comms):
+            comm_id = req_comm
+        else:
+            real_comms = [c for c in caller_comms if c not in ("comm_demo", "comm_main_hub", "org_default", "comm_default")]
+            if real_comms:
+                comm_id = sorted(real_comms)[0]
+            elif caller_comms:
+                comm_id = next(iter(caller_comms))
+            else:
+                comm_id = None
+        if database.is_postgres_mode():
+            from backend.services.postgres_service import postgres_service
+            return jsonify(postgres_service.get_overall_stats(community_id=comm_id))
         return jsonify(database.get_overall_stats(db_path))
 
     @app.route("/api/config/quality", methods=["GET"])
     def get_quality_config_route():
         from backend.services.quality_service import get_quality_config
         return jsonify(get_quality_config())
+
+    @app.route("/api/config/realtime", methods=["GET"])
+    def get_realtime_config():
+        """Public configuration for Supabase Realtime client."""
+        enabled = database.is_postgres_mode() or is_supabase_enabled()
+        url = os.getenv("SUPABASE_URL", "")
+        anon_key = os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_PUBLISHABLE_KEY") or ""
+        return jsonify({
+            "enabled": bool(enabled and url and anon_key),
+            "supabase_url": url,
+            "supabase_anon_key": anon_key
+        }), 200
+
+    @app.route("/api/camps/<camp_id>/live-events", methods=["GET"])
+    def get_camp_live_events_route(camp_id):
+        """Retrieve recent zero-PHI live notification events for the camp."""
+        camp = database.get_camp_by_id(camp_id, db_path=db_path)
+        if not camp:
+            return jsonify({"error": "Camp not found"}), 404
+        camp_comm = get_resource_community(camp)
+        if not check_community_access(camp_comm):
+            return jsonify({"error": "Forbidden"}), 403
+        since_id = request.args.get("since_id", 0, type=int)
+        if database.is_postgres_mode():
+            from backend.services.postgres_service import postgres_service
+            events = postgres_service.get_camp_live_events(camp_id, camp_comm, since_event_id=since_id)
+            return jsonify({"success": True, "camp_id": camp_id, "events": events}), 200
+        return jsonify({"success": True, "camp_id": camp_id, "events": []}), 200
 
     @app.route("/api/quality-check", methods=["POST"])
     def quality_check_route():
@@ -1039,6 +1206,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "code": "MISSING_TENANT_IDENTITY"
             }), 403
 
+        user_role = getattr(g, "role", None) or getattr(g, "user_role", None) or getattr(g, "current_user", {}).get("role")
+        if user_role != "community_admin":
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can create screening camps.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+
         data = request.get_json(silent=True) or {}
         name = data.get("name", "").strip()
         if not name:
@@ -1078,6 +1253,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
         import uuid
         camp_uuid = str(uuid.uuid4())
+        camp_code = data.get("camp_code") or database.generate_unique_camp_code(db_path)
 
         # 1. Local-First: Create immediately in local SQLite (< 1 ms)
         camp = database.create_camp(
@@ -1087,12 +1263,13 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             camp_id=camp_uuid,
             target_group=target_group,
             community_id=community_id,
+            camp_code=camp_code,
             db_path=db_path
         )
 
         # 2. Asynchronous Sync: Sync camp to Supabase in a background thread
         if is_supabase_enabled() and is_valid_uuid(community_id):
-            def _bg_create_camp(c_uuid):
+            def _bg_create_camp(c_uuid, c_code):
                 try:
                     supabase_service.create_camp(
                         name=name,
@@ -1102,12 +1279,13 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                         target_group=target_group,
                         community_id=community_id,
                         created_by=created_by_uuid,
-                        camp_id=c_uuid
+                        camp_id=c_uuid,
+                        camp_code=c_code
                     )
                 except Exception as s_err:
                     logger.warning("Background Supabase camp creation notice: %s", s_err)
 
-            threading.Thread(target=_bg_create_camp, args=(camp_uuid,), daemon=True).start()
+            threading.Thread(target=_bg_create_camp, args=(camp_uuid, camp_code), daemon=True).start()
 
         return jsonify(camp), 201
 
@@ -1127,6 +1305,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
     @app.route("/api/camps/<camp_id>", methods=["PUT"])
     def update_camp(camp_id):
+        user_role = getattr(g, "role", None) or getattr(g, "user_role", None) or getattr(g, "current_user", {}).get("role")
+        if user_role != "community_admin":
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can modify screening camps.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+
         existing = resolve_camp(camp_id)
         if not existing:
             return jsonify({"error": "Camp not found"}), 404
@@ -1153,6 +1339,36 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         camp = database.update_camp(camp_id, name, expected, date_str, location, db_path)
         return jsonify(updated_camp or camp or existing)
 
+    @app.route("/api/camps/<camp_id>/archive", methods=["POST"])
+    def archive_camp_route(camp_id):
+        existing = resolve_camp(camp_id)
+        if not existing:
+            return jsonify({"error": "Camp not found"}), 404
+        camp_comm = get_resource_community(existing)
+        if not check_community_access(camp_comm):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Cross-organization modification forbidden: camp does not belong to caller organization."
+            }), 403
+        user_role = getattr(g, "role", None) or getattr(g, "current_user", {}).get("role")
+        if user_role != "community_admin":
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can archive camps.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+
+        data = request.get_json(silent=True) or {}
+        is_archived = data.get("is_archived", True)
+        database.archive_camp(camp_id, is_archived=is_archived, db_path=db_path)
+        if is_supabase_enabled():
+            try:
+                from backend.services.postgres_service import postgres_service
+                postgres_service.archive_camp(camp_id, is_archived=is_archived)
+            except Exception as e:
+                logger.warning("Supabase camp archive sync notice: %s", e)
+        return jsonify({"status": "archived" if is_archived else "unarchived", "camp_id": camp_id, "is_archived": is_archived})
+
     @app.route("/api/camps/<camp_id>", methods=["DELETE"])
     def delete_camp(camp_id):
         existing = resolve_camp(camp_id)
@@ -1165,14 +1381,197 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "message": "Cross-organization deletion forbidden: camp does not belong to caller organization."
             }), 403
 
-        sup_deleted = False
-        if is_supabase_enabled():
-            try:
-                sup_deleted = supabase_service.delete_camp(camp_id)
-            except Exception as e:
-                logger.error("Supabase delete_camp error: %s", e)
-        success = database.delete_camp(camp_id, db_path)
-        return jsonify({"status": "deleted", "success": bool(sup_deleted or success)})
+        user_role = getattr(g, "role", None) or getattr(g, "current_user", {}).get("role")
+        if user_role != "community_admin":
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can delete camps.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+
+        try:
+            sup_deleted = False
+            if is_supabase_enabled():
+                try:
+                    sup_deleted = supabase_service.delete_camp(camp_id)
+                except ValueError as ve:
+                    return jsonify({
+                        "error": "CAMP_DELETE_FORBIDDEN",
+                        "message": str(ve),
+                        "code": "CAMP_DELETE_FORBIDDEN"
+                    }), 409
+            success = database.delete_camp(camp_id, db_path)
+            return jsonify({"status": "deleted", "success": bool(sup_deleted or success)})
+        except ValueError as ve:
+            return jsonify({
+                "error": "CAMP_DELETE_FORBIDDEN",
+                "message": str(ve),
+                "code": "CAMP_DELETE_FORBIDDEN"
+            }), 409
+
+    @app.route("/api/camps/join", methods=["POST"])
+    def join_camp_route():
+        """Verified worker joins camp via 11-char camp code (e.g. CAMP-XXXXXX)."""
+        data = request.get_json(silent=True) or {}
+        code = (data.get("camp_code") or data.get("code") or "").strip().upper()
+        if not code:
+            return jsonify({"error": "Camp code is required", "code": "MISSING_CAMP_CODE"}), 400
+
+        user_role = getattr(g, "role", None) or getattr(g, "current_user", {}).get("role")
+        if user_role != "worker":
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only workers can join camps via camp code. Administrators inherit community-wide camp access.",
+                "code": "ROLE_INELIGIBLE"
+            }), 403
+
+        user_id = getattr(g, "user_id", None)
+        claims_dict = getattr(g, "current_user", {}) if isinstance(getattr(g, "current_user", None), dict) else {}
+        raw_claims = claims_dict.get("raw", {}) if isinstance(claims_dict.get("raw"), dict) else {}
+        app_meta = raw_claims.get("app_metadata", {}) if isinstance(raw_claims.get("app_metadata"), dict) else {}
+        is_verified = bool(raw_claims.get("email_confirmed_at")) or bool(app_meta.get("email_verified")) or bool(claims_dict.get("email_verified"))
+        if not is_verified and str(user_id or "").startswith("demo_"):
+            is_verified = True
+        if not is_verified:
+            return jsonify({"error": "EMAIL_NOT_VERIFIED: Verified email required to join a camp", "code": "EMAIL_NOT_VERIFIED"}), 403
+
+        caller_comms = get_caller_communities()
+        camp = database.get_camp_by_code(code, db_path=db_path)
+        if camp and camp.get("community_id") in caller_comms:
+            worker_comm = camp.get("community_id")
+        else:
+            worker_comm = sorted(list(caller_comms))[0] if caller_comms else (getattr(g, "community_id", None) or getattr(g, "org_id", None))
+
+        try:
+            result = database.join_camp_by_code(
+                code=code,
+                doctor_id=str(user_id or "usr_worker"),
+                user_role="worker",
+                user_community_id=worker_comm,
+                is_verified=is_verified,
+                db_path=db_path
+            )
+            return jsonify(result), 200
+        except LookupError as le:
+            return jsonify({"error": str(le), "code": "CAMP_NOT_FOUND"}), 404
+        except PermissionError as pe:
+            err_str = str(pe)
+            code_str = "FORBIDDEN"
+            if "EMAIL_NOT_VERIFIED" in err_str:
+                code_str = "EMAIL_NOT_VERIFIED"
+            elif "CAMP_ARCHIVED" in err_str:
+                code_str = "CAMP_ARCHIVED"
+            elif "COMMUNITY_MISMATCH" in err_str:
+                code_str = "COMMUNITY_MISMATCH"
+            elif "ROLE_INELIGIBLE" in err_str:
+                code_str = "ROLE_INELIGIBLE"
+            return jsonify({"error": err_str, "code": code_str}), 403
+        except Exception as e:
+            return jsonify({"error": str(e), "code": "JOIN_FAILED"}), 500
+
+    # --- Students API ---
+    @app.route("/api/students", methods=["GET"])
+    def list_students():
+        """List students. Admins see whole community; workers see students in assigned camps."""
+        caller_comms = get_caller_communities()
+        comm_id = request.args.get("community_id") or getattr(g, "community_id", None) or getattr(g, "org_id", None)
+        if comm_id not in caller_comms and caller_comms:
+            comm_id = sorted(list(caller_comms))[0]
+        q = request.args.get("q") or request.args.get("search")
+        students = database.list_students_by_community(comm_id, search_query=q, db_path=db_path)
+        return jsonify(students)
+
+    @app.route("/api/students", methods=["POST"])
+    def register_student():
+        """Register a student in the student directory."""
+        data = request.get_json(silent=True) or {}
+        name = (data.get("full_name") or data.get("name") or "").strip()
+        school = (data.get("school_name") or "").strip()
+        if not name:
+            return jsonify({"error": "Student name is required", "code": "NAME_REQUIRED"}), 400
+        if not school:
+            return jsonify({"error": "School name is required", "code": "SCHOOL_REQUIRED"}), 400
+
+        caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Tenant identity required: caller has no authorized community memberships.",
+                "code": "MISSING_TENANT_IDENTITY"
+            }), 403
+
+        supplied_comm = data.get("community_id")
+        if supplied_comm is not None and str(supplied_comm).strip() != "":
+            clean_comm = str(supplied_comm).strip()
+            if not check_community_access(clean_comm):
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization access forbidden: caller is not authorized for requested community."
+                }), 403
+            comm_id = clean_comm
+        else:
+            comm_id, comm_err = _resolve_implicit_community(caller_comms)
+            if comm_err is not None:
+                return comm_err
+        data["community_id"] = comm_id
+
+        student = database.create_student(data, db_path=db_path)
+        return jsonify(student), 201
+
+    @app.route("/api/students/<student_id>", methods=["GET"])
+    def get_student(student_id):
+        """Fetch student profile and multi-camp screening history."""
+        student = database.get_student_by_id(student_id, db_path=db_path)
+        if not student:
+            return jsonify({"error": "Student not found", "code": "STUDENT_NOT_FOUND"}), 404
+        if not check_community_access(student.get("community_id")):
+            return jsonify({"error": "Cross-community student access forbidden", "code": "FORBIDDEN"}), 403
+
+        history = database.get_student_screening_history(student_id, db_path=db_path)
+        res = dict(student)
+        res["screening_history"] = history
+        return jsonify(res)
+
+    @app.route("/api/students/<student_id>", methods=["PUT"])
+    def update_student_route(student_id):
+        """Update permitted student profile fields."""
+        student = database.get_student_by_id(student_id, db_path=db_path)
+        if not student:
+            return jsonify({"error": "Student not found", "code": "STUDENT_NOT_FOUND"}), 404
+        if not check_community_access(student.get("community_id")):
+            return jsonify({"error": "Cross-community student update forbidden", "code": "FORBIDDEN"}), 403
+
+        data = request.get_json(silent=True) or {}
+        updated = database.update_student(student_id, data, db_path=db_path)
+        return jsonify(updated)
+
+    @app.route("/api/screening-events", methods=["POST"])
+    def create_screening_event_route():
+        """Link a student to a camp screening session with atomic duplicate prevention."""
+        data = request.get_json(silent=True) or {}
+        cid = data.get("camp_id")
+        sid = data.get("student_id")
+        if not cid or not sid:
+            return jsonify({"error": "Both camp_id and student_id are required", "code": "MISSING_FIELDS"}), 400
+
+        camp = resolve_camp(cid)
+        if not camp:
+            return jsonify({"error": "Camp not found", "code": "CAMP_NOT_FOUND"}), 404
+        if not check_community_access(get_resource_community(camp)):
+            return jsonify({"error": "Camp does not belong to authorized community", "code": "FORBIDDEN"}), 403
+
+        student = database.get_student_by_id(sid, db_path=db_path)
+        if not student:
+            return jsonify({"error": "Student not found", "code": "STUDENT_NOT_FOUND"}), 404
+        if not check_community_access(student.get("community_id")):
+            return jsonify({"error": "Student does not belong to authorized community", "code": "FORBIDDEN"}), 403
+
+        data["community_id"] = get_resource_community(camp)
+        try:
+            ev = database.create_screening_event(data, db_path=db_path)
+            return jsonify(ev), 201
+        except database.DuplicateScreeningError as de:
+            return jsonify({"error": str(de), "code": "DUPLICATE_SCREENING_EVENT"}), 409
 
     # --- Records API ---
     @app.route("/api/records", methods=["GET"])
@@ -1249,10 +1648,20 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         page = int(page_param) if page_param and page_param.isdigit() else None
         limit = min(int(request.args.get("limit", 20 if page else 100)), 500)
 
-        # Rule 4.3: field_worker sees only records they created
+        # Worker sees only records they created; Community admin sees records across community
         user_role = getattr(g, "user_role", None)
-        if user_role == "field_worker":
-            scanned_by = getattr(g, "user_id", None)
+        user_id = getattr(g, "user_id", None)
+        if str(user_id) == "signed_url" and user_role == "authenticated" and getattr(g, "org_id", None):
+            return None
+
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({
+                "error": "forbidden",
+                "message": f"Listing records requires authorized role; current role '{user_role}' is forbidden."
+            }), 403
+
+        if user_role == "worker":
+            scanned_by = user_id
 
         local_recs = []
         if filter_comm:
@@ -1324,14 +1733,23 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "message": "Cross-organization access forbidden: record does not belong to caller organization."
             }), 403
 
-        # Rule 4.3: Intra-Org Role Restrictions: field_worker can read only their own scans -> 403
+        # Role Restrictions: Worker can read only their own scans; Community admin reads across community
         user_role = getattr(g, 'user_role', None)
         user_id = getattr(g, 'user_id', None)
-        if user_role == "field_worker" and rec.get("scanned_by") != user_id:
+        if user_role not in ("community_admin", "worker"):
             return jsonify({
                 "error": "forbidden",
-                "message": "Access denied: field_worker can only view own records."
+                "message": f"Viewing records requires authorized role; current role '{user_role}' is forbidden."
             }), 403
+
+        if user_role == "worker" and rec.get("scanned_by") != user_id:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Access denied: workers can only view their own records."
+            }), 403
+
+        if isinstance(rec.get("structured_record"), dict) and isinstance(rec["structured_record"].get("paediatric_screening"), dict):
+            rec["paediatric_screening"] = rec["structured_record"]["paediatric_screening"]
 
         return jsonify(rec)
 
@@ -1390,6 +1808,9 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "error": "forbidden",
                 "message": "Cross-organization access forbidden: record does not belong to caller organization."
             }), 403
+        if isinstance(rec.get("structured_record"), dict) and isinstance(rec["structured_record"].get("paediatric_screening"), dict):
+            rec["paediatric_screening"] = rec["structured_record"]["paediatric_screening"]
+
         return jsonify(rec)
 
     @app.route("/api/adult-records/<record_id>", methods=["GET"])
@@ -1407,6 +1828,9 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "error": "forbidden",
                 "message": "Cross-organization access forbidden: record does not belong to caller organization."
             }), 403
+        if isinstance(rec.get("structured_record"), dict) and isinstance(rec["structured_record"].get("paediatric_screening"), dict):
+            rec["paediatric_screening"] = rec["structured_record"]["paediatric_screening"]
+
         return jsonify(rec)
 
     @app.route("/api/paediatric/screen", methods=["POST"])
@@ -1434,9 +1858,83 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "code": "MISSING_TENANT_IDENTITY"
             }), 403
 
+        user_role = getattr(g, "user_role", None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({
+                "error": "forbidden",
+                "message": f"Creating records requires authorized role; current role '{user_role}' is forbidden."
+            }), 403
+
         payload = request.get_json(silent=True) or {}
-        # Ensure a single, consistent record ID across both Supabase and SQLite
-        if not payload.get("id"):
+        # Ensure scanned_by is immutable upon edit
+        payload.pop("scanned_by", None)
+
+        supplied_comm = payload.get("community_id") or payload.get("org_id")
+        if supplied_comm is not None and str(supplied_comm).strip() != "":
+            clean_supplied_comm = str(supplied_comm).strip()
+            if not check_community_access(clean_supplied_comm):
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization access forbidden: caller is not authorized for requested community."
+                }), 403
+            payload["community_id"] = clean_supplied_comm
+        else:
+            camp_hint = str(payload.get("camp_id") or "").strip()
+            resolved_from_camp = None
+            if camp_hint and camp_hint != "camp_default":
+                if database.is_postgres_mode():
+                    from backend.services.postgres_service import postgres_service
+                    hint_camp = postgres_service.get_camp_by_id(camp_hint)
+                else:
+                    hint_camp = database.get_camp_by_id(camp_hint, db_path)
+                if hint_camp:
+                    hint_comm = get_resource_community(hint_camp)
+                    if hint_comm and check_community_access(hint_comm):
+                        resolved_from_camp = hint_comm
+            if resolved_from_camp:
+                payload["community_id"] = resolved_from_camp
+            else:
+                implicit_comm, comm_err = _resolve_implicit_community(caller_comms)
+                if comm_err is not None:
+                    return comm_err
+                payload["community_id"] = implicit_comm
+
+        # C1: Idempotent record creation when client supplies a UUID v4 id
+        import uuid as _uuid
+        supplied_id = payload.get("id")
+        if supplied_id is not None and str(supplied_id).strip() != "":
+            clean_id = str(supplied_id).strip()
+            try:
+                parsed_uuid = _uuid.UUID(clean_id)
+                if parsed_uuid.version != 4 or str(parsed_uuid) != clean_id.lower():
+                    raise ValueError("not uuid4")
+            except Exception:
+                return jsonify({
+                    "error": "bad_request",
+                    "code": "INVALID_RECORD_ID",
+                    "message": "Record id must be a valid UUID v4."
+                }), 400
+            clean_id = str(parsed_uuid)
+            existing_by_id = resolve_record(clean_id)
+            if existing_by_id:
+                existing_comm = get_resource_community(existing_by_id)
+                if check_community_access(existing_comm):
+                    if user_role == "worker" and existing_by_id.get("scanned_by") != getattr(g, "user_id", None):
+                        return jsonify({
+                            "error": "conflict",
+                            "code": "RECORD_ID_CONFLICT",
+                            "message": "Unable to create record with the provided identifier."
+                        }), 409
+                    replay_rec = dict(existing_by_id)
+                    replay_rec["idempotent_replay"] = True
+                    return jsonify(replay_rec), 200
+                return jsonify({
+                    "error": "conflict",
+                    "code": "RECORD_ID_CONFLICT",
+                    "message": "Unable to create record with the provided identifier."
+                }), 409
+            payload["id"] = clean_id
+        else:
             payload["id"] = f"rec_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
 
         camp_id = payload.get("camp_id")
@@ -1444,10 +1942,30 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             camp_id = "camp_default"
             payload["camp_id"] = camp_id
 
-        # Ensure camp exists in local database to satisfy foreign key / record_service validation
-        existing_camp = database.get_camp_by_id(camp_id, db_path)
-        if not existing_camp:
-            primary_comm = getattr(g, 'org_id', None) or (next(iter(caller_comms)) if caller_comms else "comm_default")
+        # Ensure camp exists to satisfy foreign key / record_service validation
+        if database.is_postgres_mode():
+            from backend.services.postgres_service import postgres_service
+            existing_camp = postgres_service.get_camp_by_id(camp_id)
+        else:
+            existing_camp = database.get_camp_by_id(camp_id, db_path)
+
+        if existing_camp:
+            camp_comm = get_resource_community(existing_camp)
+            if camp_comm and not check_community_access(camp_comm):
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization access forbidden: camp does not belong to caller organization."
+                }), 403
+
+        if not existing_camp and camp_id != "camp_default":
+            return jsonify({
+                "error": "Camp not found",
+                "code": "CAMP_NOT_FOUND",
+                "message": f"Camp '{camp_id}' does not exist."
+            }), 404
+
+        if not existing_camp and not database.is_postgres_mode():
+            primary_comm = payload.get("community_id") or getattr(g, 'org_id', None) or (next(iter(caller_comms)) if caller_comms else "comm_default")
             try:
                 database.create_camp(
                     name="General Health Screening Camp",
@@ -1461,19 +1979,19 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             except Exception as camp_init_err:
                 logger.warning("Auto-creation of camp %s failed: %s", camp_id, camp_init_err)
 
-        if existing_camp:
-            camp_comm = get_resource_community(existing_camp)
-            if caller_comms and not check_community_access(camp_comm):
-                primary_comm = getattr(g, 'org_id', None) or next(iter(caller_comms))
-                payload["community_id"] = primary_comm
-            else:
+        if not payload.get("community_id"):
+            if existing_camp:
+                camp_comm = get_resource_community(existing_camp)
                 payload["community_id"] = camp_comm
-        else:
-            primary_comm = getattr(g, 'org_id', None) or (next(iter(caller_comms)) if caller_comms else "comm_default")
-            payload["community_id"] = primary_comm
+            else:
+                payload["community_id"] = getattr(g, 'org_id', None) or (next(iter(caller_comms)) if caller_comms else "comm_default")
 
-        if not payload.get("scanned_by"):
-            payload["scanned_by"] = getattr(g, 'user_id', 'demo_user')
+        # Never trust client-supplied scanned_by for authenticated requests
+        auth_user_id = getattr(g, 'user_id', None)
+        if auth_user_id:
+            payload["scanned_by"] = auth_user_id
+        else:
+            payload["scanned_by"] = payload.get("scanned_by") or 'demo_user'
         req_id = getattr(g, 'request_id', None) or request.headers.get("X-Request-ID") or f"req_{int(time.time()*1000)}_{os.urandom(3).hex()}"
         try:
             # 1. Local-First: Persist to SQLite immediately (< 2 ms)
@@ -1528,24 +2046,32 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "message": "Cross-organization modification forbidden: record does not belong to caller organization."
             }), 403
 
-        # Rule 4.3: Field worker can only modify their own scans -> 404
         user_role = getattr(g, 'user_role', None)
         user_id = getattr(g, 'user_id', None)
-        if user_role == "field_worker" and existing.get("scanned_by") != user_id:
+        if user_role not in ("community_admin", "worker"):
             return jsonify({
-                "error": "not_found",
-                "message": "Record not found"
-            }), 404
+                "error": "forbidden",
+                "message": f"Record modification requires authorized role; current role '{user_role}' is forbidden."
+            }), 403
+
+        # Worker isolation: worker can modify only their own scans
+        if user_role == "worker" and existing.get("scanned_by") != user_id:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Workers can only edit their own records."
+            }), 403
 
         payload = request.get_json(silent=True) or {}
+        # Ensure scanned_by is immutable upon edit
+        payload.pop("scanned_by", None)
 
-        # Rule 4.2: Field worker clinical check (fail-closed, reject whole payload)
-        if user_role == "field_worker":
+        # Worker clinical check (fail-closed, reject whole payload)
+        if user_role == "worker":
             allowed, offending = validate_field_worker_edits(payload)
             if not allowed:
                 return jsonify({
                     "error": "forbidden",
-                    "message": f"Field workers cannot modify clinical fields: {', '.join(offending)}",
+                    "message": f"Workers cannot modify clinical fields: {', '.join(offending)}",
                     "code": "CLINICAL_FIELDS_FORBIDDEN"
                 }), 403
 
@@ -1556,10 +2082,60 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             payload["approved_by"] = None
             payload["approved_at"] = None
 
+        # B1 (DEFECT-GAP-50): Recompute paediatric screening when screening-relevant fields change
+        is_paed_rec = bool(
+            existing.get("is_paediatric")
+            or str(existing.get("target_group") or "").strip().lower() == "paediatric"
+            or payload.get("is_paediatric")
+            or str(payload.get("target_group") or "").strip().lower() == "paediatric"
+        )
+        screening_keys = {
+            "age", "age_years", "dob", "date_of_birth", "patient_dob",
+            "exam_date", "examination_date", "date_of_examination", "date",
+            "height", "height_cm", "weight", "weight_kg",
+            "blood_pressure", "bp", "blood_pressure_mmhg",
+            "atr", "atr_degrees", "trunk_rotation", "spinal_caliper_atr", "spinal_caliper",
+            "gender", "sex", "structured_record",
+        }
+        if is_paed_rec and any(k in payload for k in screening_keys):
+            from backend.services.paediatric_screening import classify_paediatric
+            base_sr = existing.get("structured_record") if isinstance(existing.get("structured_record"), dict) else {}
+            new_sr = payload.get("structured_record") if isinstance(payload.get("structured_record"), dict) else {}
+            merged_sr = dict(base_sr)
+            merged_sr.update(new_sr)
+
+            def _pick_field(k):
+                if k in payload:
+                    return payload[k]
+                if k in existing:
+                    return existing[k]
+                if k in merged_sr:
+                    return merged_sr[k]
+                for sub in ("personal_information", "health_assessment", "student_form"):
+                    sub_d = merged_sr.get(sub)
+                    if isinstance(sub_d, dict) and k in sub_d:
+                        return sub_d[k]
+                return None
+
+            screen_fields = {}
+            for k in screening_keys - {"structured_record"}:
+                val = _pick_field(k)
+                if val is not None:
+                    screen_fields[k] = val if isinstance(val, (list, dict)) else [val, 1.0]
+            if "age" in payload and payload["age"] is None:
+                screen_fields.pop("age", None)
+                screen_fields.pop("age_years", None)
+            paed_res = classify_paediatric(screen_fields)
+            merged_sr["paediatric_screening"] = paed_res
+            payload["structured_record"] = merged_sr
+            payload["paediatric_alerts"] = list(paed_res.get("paediatric_alerts") or [])
+
         # 1. Local-First: Update record in SQLite immediately (< 1 ms)
         updated = database.update_record(record_id, payload, db_path)
         if not updated:
             return jsonify({"error": "Record not found"}), 404
+        if isinstance(updated.get("structured_record"), dict) and isinstance(updated["structured_record"].get("paediatric_screening"), dict):
+            updated["paediatric_screening"] = updated["structured_record"]["paediatric_screening"]
 
         # 2. Rule 4.5: Write audit row for every edited field locally
         for field, new_val in payload.items():
@@ -1605,24 +2181,20 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "message": "Cross-organization deletion forbidden: record does not belong to caller organization."
             }), 403
 
-        # Intra-Org Role Restrictions (A7):
+        # Role Permissions: Worker can delete only their own records; Community admin can delete within own community
         user_role = getattr(g, 'user_role', None)
         user_id = getattr(g, 'user_id', None)
-        # field_worker cannot delete
-        if user_role == "field_worker":
+        if user_role not in ("community_admin", "worker"):
             return jsonify({
                 "error": "forbidden",
-                "message": "Field workers are not permitted to delete records."
+                "message": f"Deletion requires authorized role; current role '{user_role}' is forbidden."
             }), 403
-        # doctor can delete only their own drafts
-        if user_role == "doctor":
-            is_draft = existing.get("status") in ("needs_review", "draft")
-            is_own = existing.get("scanned_by") == user_id
-            if not (is_draft and is_own):
-                return jsonify({
-                    "error": "forbidden",
-                    "message": "Doctors may only delete their own draft records."
-                }), 403
+
+        if user_role == "worker" and existing.get("scanned_by") != user_id:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Workers may only delete their own records."
+            }), 403
 
         if is_supabase_enabled():
             try:
@@ -1638,6 +2210,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         existing = resolve_record(record_id)
         if not existing:
             payload = request.get_json(silent=True) or {}
+            # Ensure scanned_by is immutable upon edit
+            payload.pop("scanned_by", None)
             if payload.get("person_name"):
                 rec_payload = dict(payload)
                 rec_payload["id"] = record_id
@@ -1665,21 +2239,24 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "message": "Cross-organization modification forbidden: record does not belong to caller organization."
             }), 403
 
-        # Role Permissions: doctor, admin, superuser, or field_worker for own records
+        # Role Permissions: community_admin across community, or worker for own records
         user_role = getattr(g, 'user_role', None)
         user_id = getattr(g, 'user_id', None)
-        if user_role == "field_worker" and existing.get("scanned_by") != user_id:
-            return jsonify({
-                "error": "forbidden",
-                "message": "Field workers can only review their own records."
-            }), 403
-        elif user_role not in ("field_worker", "doctor", "admin", "superuser"):
+        if user_role not in ("community_admin", "worker"):
             return jsonify({
                 "error": "forbidden",
                 "message": f"Review requires authorized role; current role '{user_role}' is forbidden."
             }), 403
 
+        if user_role == "worker" and existing.get("scanned_by") != user_id:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Workers can only review their own records."
+            }), 403
+
         payload = request.get_json(silent=True) or {}
+        # Ensure scanned_by is immutable upon edit
+        payload.pop("scanned_by", None)
         current_user = getattr(g, 'current_user', {})
         reviewer = current_user.get("name") or payload.get("reviewed_by") or user_id
 
@@ -1707,7 +2284,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         user_role = getattr(g, 'user_role', None)
         user_id = getattr(g, 'user_id', None)
         
-        if user_role not in ("field_worker", "doctor", "admin", "superuser"):
+        if user_role not in ("community_admin", "worker"):
             return jsonify({
                 "error": "forbidden",
                 "message": f"Approval requires authorized role; current role '{user_role}' is forbidden."
@@ -1715,6 +2292,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
         existing = resolve_record(record_id)
         payload = request.get_json(silent=True) or {}
+        # Ensure scanned_by is immutable upon edit
+        payload.pop("scanned_by", None)
         if not existing:
             rec_cand = payload.get("updates") if isinstance(payload.get("updates"), dict) else payload
             if rec_cand and (rec_cand.get("person_name") or rec_cand.get("patient_name")):
@@ -1745,14 +2324,16 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "message": "Cross-organization modification forbidden: record does not belong to caller organization."
             }), 403
 
-        # Intra-Org Worker Isolation: field_worker can approve only their own scans
-        if user_role == "field_worker" and existing.get("scanned_by") != user_id:
+        # Intra-Org Worker Isolation: worker can approve only their own scans
+        if user_role == "worker" and existing.get("scanned_by") != user_id:
             return jsonify({
                 "error": "forbidden",
-                "message": "Field workers can only approve their own records."
+                "message": "Workers can only approve their own records."
             }), 403
 
         payload = request.get_json(silent=True) or {}
+        # Ensure scanned_by is immutable upon edit
+        payload.pop("scanned_by", None)
         current_user = getattr(g, 'current_user', {})
         doctor = current_user.get("name") or user_id
         org_id = rec_comm or 'demo_org'
@@ -1777,8 +2358,15 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             except Exception:
                 pass
 
+        was_already_approved = existing.get("status") == "approved"
         success, updated, err = database.approve_record(record_id, approved_by=doctor, org_id=org_id, db_path=db_path)
         if not success:
+            if err == "reconciliation_hold":
+                return jsonify({
+                    "error": "reconciliation_hold",
+                    "code": "RECONCILIATION_HOLD",
+                    "message": "Approval refused: reservation has an unresolved reconciliation hold."
+                }), 409
             if err == "flags_unresolved":
                 return jsonify({
                     "error": "flags_unresolved",
@@ -1791,17 +2379,18 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 }), 403
             return jsonify({"error": err or "Failed to approve record"}), 404
 
-        database.log_record_audit(
-            record_id=record_id,
-            org_id=rec_comm,
-            user_id=user_id or 'demo_user',
-            user_role=user_role or 'demo',
-            action="approve",
-            field_name="status",
-            old_value=existing.get("status"),
-            new_value="approved",
-            db_path=db_path
-        )
+        if not was_already_approved:
+            database.log_record_audit(
+                record_id=record_id,
+                org_id=rec_comm,
+                user_id=user_id or 'demo_user',
+                user_role=user_role or 'demo',
+                action="approve",
+                field_name="status",
+                old_value=existing.get("status"),
+                new_value="approved",
+                db_path=db_path
+            )
 
         return jsonify({
             "success": True,
@@ -1825,17 +2414,49 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             return jsonify({"error": "forbidden", "message": "Cross-organization access forbidden"}), 403
 
         user_role = getattr(g, 'user_role', None)
-        if user_role not in ("doctor", "admin", "superuser"):
-            return jsonify({"error": "forbidden", "message": "Only doctors and admins can view audit history."}), 403
+        user_id = getattr(g, 'user_id', None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({"error": "forbidden", "message": f"Audit history requires authorized role; current role '{user_role}' is forbidden."}), 403
+
+        if user_role == "worker" and existing.get("scanned_by") != user_id:
+            return jsonify({"error": "forbidden", "message": "Workers can only view audit history for their own records."}), 403
 
         entries = database.get_record_audit_log(record_id, db_path=db_path)
         return jsonify({"audit_log": entries}), 200
 
     @app.route("/api/records/<record_id>/release", methods=["POST"])
     def release_record(record_id):
-        org_id = request.headers.get("X-Org-ID") or request.args.get("org_id") or "org_default"
+        from flask import g
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+        if str(user_id) == "signed_url" and user_role == "authenticated" and getattr(g, "org_id", None):
+            return None
+
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({
+                "error": "forbidden",
+                "message": f"Releasing paper quota requires authorized role; current role '{user_role}' is forbidden."
+            }), 403
+
         rec = database.get_record_by_id(record_id, db_path)
-        if rec and rec.get("status") in ("reviewed", "approved"):
+        if not rec:
+            return jsonify({"error": "Record not found"}), 404
+
+        rec_comm = get_resource_community(rec)
+        if not check_community_access(rec_comm):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Cross-organization modification forbidden: record does not belong to caller organization."
+            }), 403
+
+        if user_role == "worker" and rec.get("scanned_by") != user_id:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Workers can only release their own records."
+            }), 403
+
+        org_id = request.headers.get("X-Org-ID") or request.args.get("org_id") or "org_default"
+        if rec.get("status") in ("reviewed", "approved"):
             return jsonify({
                 "error": "already_billed",
                 "message": "Cannot release paper quota for an already approved record."
@@ -1843,8 +2464,40 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         papers_left = database.release_paper(org_id=org_id, record_id=record_id, reason="manual_release", db_path=db_path)
         return jsonify({"success": True, "papers_left": papers_left})
 
+    def _authorize_record_lock_action(record_id: str, action_verb: str):
+        """Enforce role, community isolation, and worker ownership for record lock/unlock."""
+        from flask import g
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({
+                "error": "forbidden",
+                "message": f"{action_verb} record requires authorized role; current role '{user_role}' is forbidden."
+            }), 403
+
+        rec = database.get_record_by_id(record_id, db_path)
+        if not rec:
+            return jsonify({"error": "Record not found"}), 404
+
+        rec_comm = get_resource_community(rec)
+        if not check_community_access(rec_comm):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Cross-organization modification forbidden: record does not belong to caller organization."
+            }), 403
+
+        if user_role == "worker" and rec.get("scanned_by") != user_id:
+            return jsonify({
+                "error": "forbidden",
+                "message": f"Workers can only {action_verb.lower()} their own records."
+            }), 403
+        return None
+
     @app.route("/api/records/<record_id>/lock", methods=["POST"])
     def lock_record(record_id):
+        auth_err = _authorize_record_lock_action(record_id, "Locking")
+        if auth_err is not None:
+            return auth_err
         data = request.get_json(silent=True) or {}
         doctor_name = data.get("doctor_name") or request.headers.get("X-Doctor-ID") or "Dr. Priya"
         # Local-first: lock instantly in SQLite
@@ -1860,6 +2513,9 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
     @app.route("/api/records/<record_id>/unlock", methods=["POST"])
     def unlock_record(record_id):
+        auth_err = _authorize_record_lock_action(record_id, "Unlocking")
+        if auth_err is not None:
+            return auth_err
         data = request.get_json(silent=True) or {}
         doctor_name = data.get("doctor_name") or request.headers.get("X-Doctor-ID") or "Dr. Priya"
         # Local-first: unlock instantly in SQLite
@@ -1876,6 +2532,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     @app.route("/api/records/validate", methods=["POST"])
     def validate_record():
         payload = request.get_json(silent=True) or {}
+        # Ensure scanned_by is immutable upon edit
+        payload.pop("scanned_by", None)
         res = record_service.validate_record_fields(payload)
         return jsonify(res)
 
@@ -1895,10 +2553,10 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def erase_record(record_id):
         # DPDP Right to Erasure - Admin within own org only
         from flask import g
-        if g.user_role not in ("admin", "superuser"):
+        if getattr(g, "user_role", None) != "community_admin":
             return jsonify({
                 "error": "forbidden",
-                "message": "DPDP Right to Erasure can only be exercised by organization administrators."
+                "message": "DPDP Right to Erasure can only be exercised by community administrators."
             }), 403
 
         existing = database.get_record_by_id(record_id, db_path)
@@ -1965,21 +2623,102 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         billing_info = database.get_admin_billing(db_path)
         billing_info["used_scans"] = billing_info.get("quota_used", 0)
         billing_info["monthly_limit"] = billing_info.get("quota_total", 5000)
-        billing_info["cost_estimate_inr"] = billing_info.get("est_groq_cost_inr", 0.0)
-        billing_info["invoices"] = [
-            {"id": "INV-2026-10", "date": "01 Oct 2026", "plan": "Outreach 2,500 Scans", "amount": "₹0.00 (Grant)", "status": "Paid"},
-            {"id": "INV-2026-09", "date": "01 Sep 2026", "plan": "Outreach 2,500 Scans", "amount": "₹0.00 (Grant)", "status": "Paid"}
-        ]
+        billing_info["cost_estimate_inr"] = billing_info.get("est_claude_cost_inr", 0.0)
         return jsonify(billing_info)
 
-    @app.route("/api/admin/purchase-credits", methods=["POST"])
-    def purchase_credits():
+    @app.route("/api/admin/held-reservations", methods=["GET"])
+    def admin_list_held_reservations():
+        """3.2: Admin-only endpoint listing held/uncertain reservations scoped to caller's org (no PHI)."""
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "code": "COMMUNITY_ADMIN_REQUIRED",
+                "message": "Only Community Administrators can view held reservations."
+            }), 403
+        caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({"error": "forbidden", "code": "MISSING_TENANT_IDENTITY", "message": "No authorized community."}), 403
+        req_comm = (request.args.get("community_id") or "").strip()
+        if req_comm:
+            if not check_community_access(req_comm):
+                return jsonify({"error": "forbidden", "code": "COMMUNITY_ACCESS_DENIED", "message": "Access denied for target community."}), 403
+            target_comms = [req_comm]
+        else:
+            implicit_comm, _ = _resolve_implicit_community(caller_comms)
+            target_comms = [implicit_comm] if implicit_comm else sorted(caller_comms)
+
+        items = []
+        if database.is_postgres_mode(db_path):
+            from backend.services.postgres_service import postgres_service
+            seen_orgs = set()
+            for cid in target_comms:
+                oid = postgres_service.resolve_billing_org(cid)
+                if oid and oid not in seen_orgs:
+                    seen_orgs.add(oid)
+                    items.extend(postgres_service.list_held_reservations(oid))
+        else:
+            for cid in target_comms:
+                items.extend(database.list_held_reservations(cid, db_path=db_path))
+        return jsonify({"held_reservations": items}), 200
+
+    @app.route("/api/admin/reconcile-reservation", methods=["POST"])
+    def admin_reconcile_reservation():
+        """D5: Admin-only endpoint to reconcile a held reservation (settle or release)."""
+        from flask import g
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "code": "COMMUNITY_ADMIN_REQUIRED",
+                "message": "Only Community Administrators can reconcile held reservations."
+            }), 403
         data = request.get_json(silent=True) or {}
-        credits = int(data.get("credits", 1000))
-        res = database.purchase_credits(credits, db_path=db_path)
-        res["credits_added"] = res.get("added_credits", credits)
-        res["new_limit"] = res.get("new_quota", 5000)
-        return jsonify(res)
+        reservation_id = (data.get("reservation_id") or "").strip()
+        community_id = (data.get("community_id") or "").strip()
+        raw_decision = (data.get("decision") or "").strip().lower()
+        reason = (data.get("reason") or "admin_reconciliation").strip()
+        evidence_ref = (data.get("evidence_ref") or "").strip()
+
+        if not reservation_id or not community_id:
+            return jsonify({"error": "bad_request", "code": "MISSING_FIELDS", "message": "reservation_id and community_id are required."}), 400
+        if not check_community_access(community_id):
+            return jsonify({"error": "forbidden", "code": "COMMUNITY_ACCESS_DENIED", "message": "Access denied for target community."}), 403
+
+        decision_map = {
+            "confirmed-processed": "settle",
+            "settle": "settle",
+            "confirmed-not-processed": "release",
+            "release": "release",
+        }
+        decision = decision_map.get(raw_decision)
+        if not decision:
+            return jsonify({"error": "bad_request", "code": "INVALID_DECISION", "message": "decision must be confirmed-processed/settle or confirmed-not-processed/release."}), 400
+
+        admin_user_id = str(getattr(g, "user_id", None) or "admin")
+        if database.is_postgres_mode(db_path):
+            from backend.services.postgres_service import postgres_service
+            org_id = postgres_service.resolve_billing_org(community_id)
+            if not org_id:
+                return jsonify({"error": "forbidden", "code": "BILLING_ORG_UNMAPPED", "message": "Community has no billing organization mapping."}), 403
+            status_out = postgres_service.reconcile_held_reservation(
+                reservation_id=reservation_id,
+                org_id=org_id,
+                admin_user_id=admin_user_id,
+                decision=decision,
+                reason=reason,
+                evidence_ref=evidence_ref,
+            )
+            return jsonify({"success": True, "decision": decision, "reconciled_by": admin_user_id, "status": status_out}), 200
+
+        status_out = database.reconcile_sqlite_held_reservation(
+            reservation_id=reservation_id,
+            org_id=community_id,
+            admin_user_id=admin_user_id,
+            decision=decision,
+            reason=reason,
+            evidence_ref=evidence_ref,
+            db_path=db_path,
+        )
+        return jsonify({"success": True, "decision": decision, "reconciled_by": admin_user_id, "status": status_out}), 200
 
     # --- Tokenized Single-Use Invites API ---
     @app.route("/api/community/invites", methods=["GET"])
@@ -2002,13 +2741,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             return jsonify({"error": "forbidden", "code": "COMMUNITY_ACCESS_DENIED", "message": "Access denied: caller does not have active membership in the requested community."}), 403
 
         comm_role = get_caller_community_role(comm_id)
-        if comm_role not in ("admin", "community_admin", "lead_doctor", "owner", "doctor", "physician"):
-            return jsonify({"error": "forbidden", "code": "INSUFFICIENT_ROLE", "message": "Users cannot view invitations unless explicitly authorized."}), 403
+        user_role = getattr(g, "user_role", None)
+        is_admin = (comm_role == "community_admin") or (user_role == "community_admin")
+        if not is_admin:
+            return jsonify({"error": "forbidden", "code": "INSUFFICIENT_ROLE", "message": "Only Community Administrators may view invitations."}), 403
 
-        # Community Admins may view all invitations in that community
-        # Doctor members may view only invitations they created
-        is_admin = comm_role in ("admin", "community_admin", "lead_doctor", "owner")
-        filter_creator = None if is_admin else str(user_id)
+        filter_creator = None
 
         if is_supabase_enabled():
             invs = supabase_service.list_invitations(community_id=comm_id, created_by=filter_creator)
@@ -2055,24 +2793,25 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         if not check_community_access(comm_id):
             return jsonify({"error": "forbidden", "code": "COMMUNITY_ACCESS_DENIED", "message": "Access denied: caller does not have active membership in the target community."}), 403
 
-        # Only Community Admins and authorized Doctor members may create invitation codes
-        # Global account type alone does not grant community permissions!
+        # Only Community Admins may create invitation codes
         comm_role = get_caller_community_role(comm_id)
-        if comm_role not in ("admin", "community_admin", "lead_doctor", "owner", "doctor", "physician"):
-            return jsonify({"error": "forbidden", "code": "INSUFFICIENT_ROLE", "message": "Only Community Admins and Doctors may create invitations."}), 403
+        user_role = getattr(g, "user_role", None)
+        is_admin = (comm_role == "community_admin") or (user_role == "community_admin")
+        if not is_admin:
+            return jsonify({"error": "forbidden", "code": "INSUFFICIENT_ROLE", "message": "Only Community Administrators may create invitations."}), 403
 
-        # Determine approval requirement derived strictly from community role (not from request JSON)
-        is_admin = comm_role in ("admin", "community_admin", "lead_doctor", "owner")
-        requires_admin_approval = not is_admin  # Admin -> False, Doctor -> True
+        requires_admin_approval = False
 
-        # Target role for the invited user
-        target_role = (data.get("role") or "doctor").strip().lower()
-        if target_role in ("user", "worker"):
-            target_role = "field_worker"
+        # Target role for the invited user - strictly approved two-role model
+        target_role = (data.get("role") or "worker").strip().lower()
         if target_role in ("community_admin", "super_admin", "admin"):
-            return jsonify({"error": "bad_request", "code": "PRIVILEGED_ROLE_PROHIBITED", "message": "Administrative roles cannot be granted through invitations."}), 400
-        if target_role not in ("doctor", "field_worker"):
-            return jsonify({"error": "bad_request", "code": "INVALID_INVITATION_ROLE", "message": "Invalid invitation role. Allowed roles: doctor, field_worker."}), 400
+            return jsonify({
+                "error": "forbidden",
+                "code": "PRIVILEGED_ROLE_PROHIBITED",
+                "message": "Invitations cannot grant privileged administrator roles."
+            }), 403
+        if target_role != "worker":
+            return jsonify({"error": "bad_request", "code": "INVALID_INVITATION_ROLE", "message": "Invalid invitation role. Allowed roles: 'worker'."}), 400
 
         # Target email (optional restriction)
         raw_email = data.get("email")
@@ -2115,7 +2854,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             expires_at_iso = (datetime.now(timezone.utc) + timedelta(hours=expires_hours)).isoformat()
 
         # Generate secure, unpredictable invitation code (at least 128-bit cryptographic randomness)
-        prefix = "DOC" if target_role == "doctor" else "USR"
+        prefix = "ADM" if target_role == "community_admin" else "WRK"
         created_by = str(user_id)
 
         if is_supabase_enabled():
@@ -2197,27 +2936,13 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         if not check_community_access(inv_comm_id):
             return jsonify({"error": "forbidden", "code": "COMMUNITY_ACCESS_DENIED", "message": "Access denied: cannot manage invitations of another community."}), 403
 
-        # Authorization: Community Admin can revoke any invitation; Doctor can revoke only their own
-        caller_role = get_caller_community_role(inv_comm_id)
-        is_admin = caller_role in ("admin", "community_admin", "lead_doctor", "owner")
-        is_doctor = caller_role in ("doctor", "physician")
-
-        if is_admin:
-            pass  # Admin authorized to revoke any invitation in this community
-        elif is_doctor:
-            inv_creator = str(inv.get("created_by") or "").strip().lower()
-            caller_id = str(user_id).strip().lower()
-            if inv_creator != caller_id:
-                return jsonify({
-                    "error": "forbidden",
-                    "code": "FORBIDDEN",
-                    "message": "Doctors may only revoke invitations they created. Community Admin authorization required to revoke other invitations."
-                }), 403
-        else:
+        # Authorization: Only Community Admin may revoke invitations
+        caller_role = get_caller_community_role(inv_comm_id) or getattr(g, "user_role", None)
+        if caller_role != "community_admin":
             return jsonify({
                 "error": "forbidden",
-                "code": "INSUFFICIENT_ROLE",
-                "message": "Community Admin or creator authorization required to revoke invitations."
+                "code": "COMMUNITY_ADMIN_REQUIRED",
+                "message": "Only Community Administrators may revoke invitations."
             }), 403
 
         # Revoke invitation without hard-deleting
@@ -2689,19 +3414,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         raw_claims = claims.get("raw") if isinstance(claims.get("raw"), dict) else claims
         app_meta = raw_claims.get("app_metadata") if isinstance(raw_claims.get("app_metadata"), dict) else (claims.get("app_metadata") or {})
         account_type = str(app_meta.get("account_type") or claims.get("account_type") or "").strip().lower()
-        if not account_type:
-            user_role = str(getattr(g, "user_role", None) or claims.get("role") or "").strip().lower()
-            if user_role == "doctor":
-                account_type = "doctor"
-            elif user_role in ("worker", "field_worker", "user"):
-                account_type = "user"
+        user_role = str(getattr(g, "user_role", None) or claims.get("role") or "").strip().lower()
 
-        if account_type != "doctor":
-            logger.warning("Community creation forbidden for non-doctor account: user_id=%s, account_type=%s", user_id, account_type)
+        if user_role == "worker" or account_type == "user":
+            logger.warning("Community creation forbidden for worker/user account: user_id=%s, role=%s, account_type=%s", user_id, user_role, account_type)
             return jsonify({
                 "error": "forbidden",
-                "code": "DOCTOR_REQUIRED",
-                "message": "Only verified Doctor accounts may create communities."
+                "code": "COMMUNITY_ADMIN_REQUIRED",
+                "message": "Only Community Administrators may create communities."
             }), 403
 
         # 2. Derive email verification status strictly from trusted sources
@@ -2803,7 +3523,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     auth_id=str(user_id),
                     community_id=comm["id"],
                     community_code=comm["code"],
-                    community_role="admin",
+                    community_role="community_admin",
                     db_path=db_path
                 )
             except Exception as cache_err:
@@ -2826,7 +3546,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 auth_id=str(user_id),
                 community_id=comm["id"],
                 community_code=comm["code"],
-                community_role="admin",
+                community_role="community_admin",
                 db_path=db_path
             )
             return jsonify({
@@ -3041,6 +3761,13 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         if not admin_user_id:
             return jsonify({"error": "unauthorized", "code": "MISSING_TOKEN", "message": "Authentication required."}), 401
 
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "code": "COMMUNITY_ADMIN_REQUIRED",
+                "message": "Only Community Administrators can review membership applications."
+            }), 403
+
         clean_decision = str(decision or "").strip().lower()
         if clean_decision in ("approve", "approved"):
             clean_decision = "approved"
@@ -3112,6 +3839,26 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             return _map_invitation_rpc_error(res)
 
         # Offline / local SQLite fallback
+        with database.get_db_connection(db_path) as conn:
+            row = conn.cursor().execute(
+                "SELECT id, auth_id, community_id FROM doctors WHERE id = ? OR auth_id = ?;",
+                (str(membership_id), str(membership_id)),
+            ).fetchone()
+        if not row:
+            return jsonify({"error": "not_found", "code": "MEMBERSHIP_NOT_FOUND", "message": "Membership record does not exist."}), 404
+        if str(row["auth_id"]) == str(admin_user_id) or str(row["id"]) == str(admin_user_id):
+            return jsonify({
+                "error": "forbidden",
+                "code": "SELF_REVIEW_PROHIBITED",
+                "message": "Administrators cannot review their own membership application."
+            }), 403
+        target_comm_id = str(row["community_id"] or "")
+        if not check_community_access(target_comm_id):
+            return jsonify({
+                "error": "forbidden",
+                "code": "COMMUNITY_ACCESS_DENIED",
+                "message": "Access denied: cannot review memberships belonging to another community."
+            }), 403
         return jsonify({
             "success": True,
             "membership_id": str(membership_id),
@@ -3146,6 +3893,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
     @app.route("/api/community/members", methods=["GET"])
     def community_members():
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can view community members.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
         caller_comms = get_caller_communities()
         comm_id = request.args.get("community_id")
         if not comm_id:
@@ -3286,7 +4039,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             role="doctor",
             org_id="comm_demo",
             email="demo@clinic.camp",
-            name="Dr. Priya (Demo)"
+            name="Dr. Priya (Demo)",
+            email_verified=True
         )
         return jsonify({
             "success": True,
@@ -3338,7 +4092,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 role="doctor",
                 org_id=demo_comm.get("id", "comm_demo"),
                 email="demo@clinic.camp",
-                name="Dr. Priya (Demo)"
+                name="Dr. Priya (Demo)",
+                email_verified=True
             )
             return jsonify({
                 "success": True,
@@ -3409,7 +4164,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 logger.warning("Failed to fetch community memberships for %s: %s", user_id, mem_err)
 
         comm = None
-        active_role = account_type
+        active_role = None
         if community_code:
             comm = database.get_community_by_code(community_code, db_path=db_path)
             if not comm:
@@ -3421,15 +4176,34 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 # Requirement 2: Only active memberships grant access; support both role_id and role
                 matched = next((m for m in memberships if m.get("community_id") == comm.get("id") and m.get("status") == "active"), None)
                 if matched:
-                    active_role = matched.get("role_id") or matched.get("role") or active_role
+                    cand = matched.get("role_id") or matched.get("role")
+                    if cand in ("community_admin", "worker"):
+                        active_role = cand
         elif memberships:
             # Filter strictly for approved/active memberships
             active_mems = [m for m in memberships if m.get("status") == "active"]
             if active_mems:
                 primary_mem = active_mems[0]
-                active_role = primary_mem.get("role_id") or primary_mem.get("role") or active_role
+                cand = primary_mem.get("role_id") or primary_mem.get("role")
+                if cand in ("community_admin", "worker"):
+                    active_role = cand
                 if primary_mem.get("community_id"):
                     comm = database.get_community_by_id(primary_mem["community_id"], db_path=db_path)
+
+        # Check local database for explicit community_role if not resolved from memberships
+        with database.get_db_connection(db_path) as conn:
+            cur = conn.cursor()
+            existing_row = cur.execute("SELECT id, community_role, community_id, community_code FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
+            if not active_role and existing_row and existing_row["community_role"] in ("community_admin", "worker"):
+                active_role = existing_row["community_role"]
+                if not comm and existing_row["community_id"]:
+                    comm = database.get_community_by_id(existing_row["community_id"], db_path=db_path)
+
+        # Check user metadata for explicit valid role
+        if not active_role:
+            meta_role = (user_data.get("user_metadata") or {}).get("role")
+            if meta_role in ("community_admin", "worker"):
+                active_role = meta_role
 
         if not comm:
             comm = database.get_community_by_code("CAMP-2026", db_path=db_path) or {
@@ -3446,14 +4220,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             existing_row = cur.execute("SELECT id FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
             if existing_row:
                 cur.execute(
-                    "UPDATE doctors SET auth_id = ?, community_role = ?, updated_at = ? WHERE id = ?;",
+                    "UPDATE doctors SET auth_id = ?, community_role = COALESCE(?, community_role), updated_at = ? WHERE id = ?;",
                     (user_id, active_role, now, existing_row["id"])
                 )
             else:
                 cur.execute(
                     """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-                    (user_id, user_id, email, doc_name, "General Physician", comm.get("id"), comm.get("code"), active_role, now, now)
+                    (user_id, user_id, email, doc_name, "General Physician", comm.get("id"), comm.get("code"), active_role or "worker", now, now)
                 )
             conn.commit()
 
@@ -3471,15 +4245,17 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     "error": "Failed to retrieve authenticated session from Supabase.",
                     "code": "AUTH_TOKEN_ERROR"
                 }), 500
+            email_is_verified = bool(user_data.get("email_confirmed_at") or user_data.get("confirmed_at"))
             access_token = create_access_token(
                 user_id=user_id,
-                role=active_role,
+                role=active_role or "unsupported",
                 org_id=comm.get("id", "comm_default"),
                 email=email,
-                name=doc_name
+                name=doc_name,
+                email_verified=email_is_verified
             )
 
-        exposed_account_type = "user" if active_role == "field_worker" else ("doctor" if active_role in ("doctor", "community_admin", "super_admin") else account_type)
+        exposed_account_type = "user" if active_role == "worker" else ("doctor" if active_role == "community_admin" else account_type)
 
         return jsonify({
             "success": True,
@@ -3506,8 +4282,20 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         email = (data.get("email") or "").strip().lower()
         password = data.get("password") or ""
         full_name = (data.get("full_name") or "").strip()
-        account_type = (data.get("account_type") or data.get("role") or "doctor").strip().lower()
-        specialization = (data.get("specialization") or ("General Physician" if account_type == "doctor" else "Community Health Worker")).strip()
+        raw_role = (data.get("role") or "").strip().lower()
+        if raw_role:
+            if raw_role not in ("community_admin", "worker"):
+                return jsonify({
+                    "error": "Invalid role. Allowed application roles: 'community_admin' or 'worker'.",
+                    "code": "INVALID_ROLE"
+                }), 400
+            app_role = raw_role
+        else:
+            # Default to worker - remove implicit doctor or user defaults
+            app_role = "worker"
+
+        account_type = str(data.get("account_type") or ("doctor" if app_role == "community_admin" else "user")).strip().lower()
+        specialization = (data.get("specialization") or ("Community Administrator" if app_role == "community_admin" else "Community Health Worker")).strip()
         community_code = (data.get("community_code") or "").strip().upper()
 
         if not email or not password:
@@ -3518,13 +4306,6 @@ def create_app(db_path: Optional[str] = None) -> Flask:
 
         if len(password) < 6:
             return jsonify({"error": "Password must be at least 6 characters.", "code": "WEAK_PASSWORD"}), 400
-
-        # Requirement 11: Use 'doctor' and 'user' as application account types
-        if account_type not in ("doctor", "user"):
-            return jsonify({
-                "error": "Invalid account_type. Allowed account types: 'doctor' or 'user'.",
-                "code": "INVALID_ACCOUNT_TYPE"
-            }), 400
 
         comm = None
         if community_code:
@@ -3619,7 +4400,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     cur.execute(
                         """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-                        (user_id, user_id, email, full_name, specialization, None, comm["code"] if comm else None, account_type, now, now)
+                        (user_id, user_id, email, full_name, specialization, None, comm["code"] if comm else None, app_role, now, now)
                     )
                     conn.commit()
 
@@ -3630,6 +4411,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                     "id": user_id,
                     "email": email,
                     "full_name": full_name,
+                    "role": app_role,
                     "account_type": account_type,
                     "email_confirmed": False
                 },
@@ -3639,7 +4421,16 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 resp_payload["verification_link"] = auth_res["action_link"]
             return jsonify(resp_payload), 201
 
-        # Fallback for unconfigured dev environment
+        # Fallback for unconfigured development/testing environment only
+        app_env_signup = (os.getenv("APP_ENV") or "production").strip().lower()
+        if app_env_signup not in ("development", "dev", "testing", "test"):
+            return jsonify({
+                "error": "service_unavailable",
+                "message": "Authentication service is not configured for this environment.",
+                "code": "AUTH_SERVICE_UNAVAILABLE"
+            }), 503
+
+        import hashlib
         now = datetime.now(timezone.utc).isoformat()
         dev_user_id = f"usr_{hashlib.sha256(email.encode()).hexdigest()[:16]}"
         with database.get_db_connection(db_path) as conn:
@@ -3649,7 +4440,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 cur.execute(
                     """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-                    (dev_user_id, dev_user_id, email, full_name, specialization, None, comm["code"] if comm else None, account_type, now, now)
+                    (dev_user_id, dev_user_id, email, full_name, specialization, None, comm["code"] if comm else None, app_role, now, now)
                 )
                 conn.commit()
 
@@ -3660,6 +4451,7 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "id": dev_user_id,
                 "email": email,
                 "full_name": full_name,
+                "role": app_role,
                 "account_type": account_type,
                 "email_confirmed": False
             },
@@ -3848,6 +4640,12 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     @app.route("/api/sync/supabase", methods=["POST"])
     def sync_to_supabase():
         """Push all existing local SQLite camps and records to Supabase."""
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "code": "COMMUNITY_ADMIN_REQUIRED",
+                "message": "Only Community Administrators can trigger Supabase sync."
+            }), 403
         if not supabase_service.is_configured():
             return jsonify({"error": "Supabase credentials not configured in backend/.env"}), 400
         try:
@@ -4028,19 +4826,49 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             req_id, reception_duration_ms
         )
 
-        result = ai_extract(
-            student_form_bytes=sf_bytes,
-            health_assessment_bytes=ha_bytes,
-            camp_id=camp_id,
-            record_id=record_id,
-            org_id=target_org,
-            db_path=db_path,
-            api_key=dynamic_key,
-            provider=dynamic_provider,
-            model=dynamic_model,
-            template_ids=template_ids_list,
-            request_id=req_id
-        )
+        try:
+            result = ai_extract(
+                student_form_bytes=sf_bytes,
+                health_assessment_bytes=ha_bytes,
+                camp_id=camp_id,
+                record_id=record_id,
+                org_id=target_org,
+                db_path=db_path,
+                api_key=dynamic_key,
+                provider=dynamic_provider,
+                model=dynamic_model,
+                template_ids=template_ids_list,
+                request_id=req_id
+            )
+        except Exception as ext_exc:
+            logger.error("AI extraction failed for req_id=%s: %s", req_id, type(ext_exc).__name__)
+            return jsonify({
+                "success": False,
+                "error": "extraction_failed",
+                "message": "AI extraction failed. Please try again.",
+                "code": "EXTRACTION_FAILED",
+                "request_id": req_id,
+            }), 502
+
+        if not isinstance(result, dict):
+            logger.error("AI extraction returned malformed payload for req_id=%s", req_id)
+            return jsonify({
+                "success": False,
+                "error": "extraction_failed",
+                "message": "AI extraction returned an invalid response.",
+                "code": "EXTRACTION_MALFORMED",
+                "request_id": req_id,
+            }), 502
+
+        if not result.get("success"):
+            http_code = result.get("http_status", 422)
+            return jsonify({
+                "success": False,
+                "error": result.get("error") or "extraction_failed",
+                "message": result.get("message") or "AI extraction did not complete.",
+                "code": result.get("code") or "EXTRACTION_INCOMPLETE",
+                "request_id": req_id,
+            }), http_code
 
         timings = result.get("timings") or {}
         stage_timings = {
@@ -4264,126 +5092,89 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             "message": f"Successfully released {released} unapproved paper reservation(s)."
         })
 
-    # --- Phase 4: Razorpay Orders, Webhook & Invoices API ---
-    @app.route("/api/billing/order", methods=["POST"])
-    def billing_create_order():
-        """Create a Razorpay order for purchasing scan credits."""
-        data = request.get_json(silent=True) or {}
-        org_id = request.headers.get("X-Org-ID") or data.get("org_id") or "org_default"
-        papers = int(data.get("papers", 1000))
+    # --- Export Validation & Audit Helpers ---
+    def validate_export_record_ids(record_ids: Optional[List[str]], expected_community_id: str, expected_camp_id: Optional[str] = None) -> bool:
+        if not record_ids:
+            return True
+        for rid in record_ids:
+            rec = resolve_record(rid)
+            if not rec:
+                return False
+            rec_comm = get_resource_community(rec)
+            if rec_comm != expected_community_id:
+                return False
+            if expected_camp_id and rec.get("camp_id") != expected_camp_id:
+                return False
+        return True
 
-        # Standard pack pricing:
-        if papers == 1000:
-            base_rs = 5000.0
-        elif papers == 2500:
-            base_rs = 11250.0
-        elif papers == 5000:
-            base_rs = 20000.0
-        else:
-            base_rs = round(papers * 5.0, 2)
-
-        gst_rs = round(base_rs * 0.18, 2)
-        total_rs = base_rs + gst_rs
-        amount_paise = int(round(total_rs * 100))
-
-        order_id = f"order_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
-        key_id = os.getenv("RAZORPAY_KEY_ID", "rzp_test_ink2insights")
-
-        return jsonify({
-            "order_id": order_id,
-            "papers": papers,
-            "amount_rs": base_rs,
-            "gst_rs": gst_rs,
-            "total_rs": total_rs,
-            "amount_paise": amount_paise,
-            "currency": "INR",
-            "key_id": key_id,
-            "org_id": org_id
-        })
-
-    @app.route("/api/billing/webhook", methods=["POST"])
-    def billing_webhook():
-        """Signature-checked Razorpay webhook with idempotent credit and sequential GST invoice PDF."""
-        signature = request.headers.get("X-Razorpay-Signature", "")
-        raw_body = request.get_data()
-
-        app_env = (os.getenv("APP_ENV") or "development").strip().lower()
-        webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET")
-        if not webhook_secret:
-            if app_env == "production":
-                return jsonify({"error": "configuration_error", "message": "RAZORPAY_WEBHOOK_SECRET must be configured in production."}), 500
-            webhook_secret = "mock_webhook_secret"
-
-        if not database.verify_razorpay_webhook_signature(raw_body, signature, webhook_secret=webhook_secret):
-            return jsonify({"error": "invalid_signature", "message": "HMAC signature mismatch"}), 400
-
-        payload = request.get_json(silent=True) or {}
-        payment_entity = payload.get("payload", {}).get("payment", {}).get("entity", {}) if "payload" in payload else payload
-        payment_id = payment_entity.get("id") or payload.get("razorpay_payment_id") or f"pay_{os.urandom(4).hex()}"
-        notes = payment_entity.get("notes", {})
-        org_id = notes.get("org_id") or payload.get("org_id") or "org_default"
-        papers = int(notes.get("papers") or payload.get("papers", 1000))
-
-        if papers == 1000:
-            base_rs = 5000.0
-        elif papers == 2500:
-            base_rs = 11250.0
-        elif papers == 5000:
-            base_rs = 20000.0
-        else:
-            base_rs = round(papers * 5.0, 2)
-        gst_rs = round(base_rs * 0.18, 2)
-
-        success, result = database.process_successful_payment(
-            org_id=org_id,
-            payment_id=payment_id,
-            papers=papers,
-            amount_rs=base_rs,
-            gst_rs=gst_rs,
+    def count_export_records(
+        community_id: str,
+        camp_id: Optional[str] = None,
+        only_reviewed: bool = False,
+        record_ids: Optional[List[str]] = None,
+        form_type: Optional[str] = None
+    ) -> int:
+        status_filter = "reviewed" if only_reviewed else None
+        records = database.list_records(
+            camp_id=camp_id,
+            status=status_filter,
+            community_id=community_id,
+            limit=10000,
             db_path=db_path
-        )
+        ) or []
+        if record_ids:
+            rec_id_set = {str(x).strip() for x in record_ids if str(x).strip()}
+            records = [r for r in records if str(r.get("id")) in rec_id_set or str(r.get("record_id")) in rec_id_set]
 
-        return jsonify({
-            "status": "ok",
-            "success": success,
-            "result": result
-        })
+        def _is_paed_rec(rec: Dict[str, Any]) -> bool:
+            if not rec:
+                return False
+            tg = str(rec.get("target_group") or "").lower()
+            if tg in ("paediatric", "pediatric", "school"):
+                return True
+            if bool(rec.get("is_paediatric")) or rec.get("is_paediatric") in (1, True, "1"):
+                return True
+            tpl = str(rec.get("template_id") or rec.get("form_type") or "").lower()
+            if any(k in tpl for k in ("paediatric", "pediatric", "school")):
+                return True
+            return False
 
-    @app.route("/api/billing/invoices", methods=["GET"])
-    def billing_invoices():
-        """List all GST invoices for the organization."""
-        org_id = getattr(g, "org_id", None) or "org_default"
-        invoices = database.get_invoices_for_org(org_id=org_id, db_path=db_path)
-        return jsonify({"invoices": invoices, "total": len(invoices)})
+        norm_type = (form_type or "").strip().lower()
+        if norm_type in ("paediatric", "pediatric", "school", "paediatric_screening_v1"):
+            records = [r for r in records if _is_paed_rec(r)]
+        elif norm_type in ("adult", "university", "general", "adult_screening_v1"):
+            records = [r for r in records if not _is_paed_rec(r)]
+        return len(records)
 
-    @app.route("/api/billing/invoices/<invoice_id>/download", methods=["GET"])
-    def billing_download_invoice(invoice_id):
-        """Download invoice PDF by invoice ID or invoice number."""
-        inv = database.get_invoice_by_id_or_number(invoice_id, db_path=db_path)
-        if not inv or not inv.get("pdf_path") or not os.path.exists(inv["pdf_path"]):
-            return jsonify({"error": "Invoice PDF not found"}), 404
-
-        inv_comm = inv.get("community_id") or inv.get("org_id")
-        if not check_community_access(inv_comm):
-            return jsonify({"error": "forbidden", "message": "Access denied across organizations"}), 403
-
-        pdf_path = inv["pdf_path"]
-        inv_number = inv.get("number", "invoice")
-        with open(pdf_path, "rb") as f:
-            pdf_bytes = f.read()
-
-        return Response(
-            pdf_bytes,
-            mimetype="application/pdf",
-            headers={"Content-Disposition": f"attachment; filename={inv_number}.pdf"}
+    def perform_export_audit(community_id: str, export_type: str, export_scope: dict, row_count: int, camp_id: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+        from flask import g
+        actor_id = str(getattr(g, "user_id", None) or "unknown")
+        ip_addr = request.headers.get("X-Forwarded-For") or request.remote_addr
+        return database.log_export_audit(
+            community_id=community_id,
+            user_id=actor_id,
+            export_type=export_type,
+            export_scope=export_scope,
+            row_count=row_count,
+            camp_id=camp_id,
+            ip_address=ip_addr,
+            db_path=db_path
         )
 
     # --- Comprehensive Excel Export (and CSV fallback) ---
     @app.route("/api/export", methods=["GET"])
     def export_all():
         from flask import g
-        if getattr(g, "user_role", None) == "field_worker":
-            return jsonify({"error": "forbidden", "message": "Field workers are not permitted to export records."}), 403
+        caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Tenant identity required: caller has no authorized community memberships.",
+                "code": "MISSING_TENANT_IDENTITY"
+            }), 403
+
+        if getattr(g, "user_role", None) != "community_admin":
+            return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
 
         camp_id = request.args.get("camp_id")
         if camp_id:
@@ -4412,7 +5203,24 @@ def create_app(db_path: Optional[str] = None) -> Flask:
         form_type = request.args.get("type") or request.args.get("form_type") or request.args.get("template")
         record_ids_param = request.args.get("record_ids") or request.args.get("ids")
         record_ids = [rid.strip() for rid in record_ids_param.split(",") if rid.strip()] if record_ids_param else None
+
+        if record_ids and not validate_export_record_ids(record_ids, community_id, camp_id):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Cross-organization export forbidden: one or more record IDs do not belong to caller community or requested camp."
+            }), 403
+
+        row_count = count_export_records(community_id=community_id, camp_id=camp_id, only_reviewed=only_reviewed, record_ids=record_ids, form_type=form_type)
         fmt = request.args.get("format", "xlsx").lower()
+        export_type = "comprehensive_csv" if fmt == "csv" else "comprehensive_excel"
+        export_scope = {
+            "camp_id": camp_id,
+            "only_reviewed": only_reviewed,
+            "form_type": form_type,
+            "format": fmt,
+            "record_ids_count": len(record_ids) if record_ids else None
+        }
+
         if fmt == "csv":
             csv_data = record_service.generate_csv_export(
                 camp_id=camp_id,
@@ -4420,6 +5228,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 community_id=community_id,
                 org_id=community_id
             )
+            audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)
+            if not audit_ok:
+                return jsonify({
+                    "error": "audit_log_failed",
+                    "message": f"Export delivery aborted: export audit logging failed ({audit_err}). Pending Migration 002 Part 4 dependency.",
+                    "code": "EXPORT_AUDIT_LOG_FAILED"
+                }), 500
+
             filename = f"clinic_records_{camp_id or 'all'}.csv"
             return Response(
                 csv_data,
@@ -4435,6 +5251,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             org_id=community_id,
             record_ids=record_ids
         )
+        audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)
+        if not audit_ok:
+            return jsonify({
+                "error": "audit_log_failed",
+                "message": f"Export delivery aborted: export audit logging failed ({audit_err}). Pending Migration 002 Part 4 dependency.",
+                "code": "EXPORT_AUDIT_LOG_FAILED"
+            }), 500
+
         prefix = f"{form_type}_" if form_type else ""
         filename = f"{prefix}clinic_records_{camp_id or 'all'}.xlsx"
         return Response(
@@ -4447,13 +5271,50 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def export_adult_excel_endpoint():
         """Dedicated endpoint to download formatted Adult Health Screening Excel workbook."""
         from flask import g
-        if getattr(g, "user_role", None) == "field_worker":
-            return jsonify({"error": "forbidden", "message": "Field workers are not permitted to export records."}), 403
+        if getattr(g, "user_role", None) != "community_admin":
+            return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
+
         camp_id = request.args.get("camp_id")
+        if camp_id:
+            camp = resolve_camp(camp_id)
+            if not camp:
+                return jsonify({"error": "Camp not found"}), 404
+            camp_comm = get_resource_community(camp)
+            if not check_community_access(camp_comm):
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization export forbidden: camp does not belong to caller organization."
+                }), 403
+            community_id = camp_comm
+        else:
+            caller_comms = get_caller_communities()
+            if not caller_comms:
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Tenant identity required: caller has no authorized community memberships.",
+                    "code": "MISSING_TENANT_IDENTITY"
+                }), 403
+            primary = getattr(g, "org_id", None) or getattr(g, "community_id", None)
+            community_id = primary if primary in caller_comms else next(iter(caller_comms))
+
         only_reviewed = request.args.get("only_reviewed", "false").lower() == "true"
         record_ids_param = request.args.get("record_ids") or request.args.get("ids")
         record_ids = [rid.strip() for rid in record_ids_param.split(",") if rid.strip()] if record_ids_param else None
-        community_id = getattr(g, "org_id", None) or getattr(g, "community_id", None)
+
+        if record_ids and not validate_export_record_ids(record_ids, community_id, camp_id):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Cross-organization export forbidden: one or more record IDs do not belong to caller community or requested camp."
+            }), 403
+
+        row_count = count_export_records(community_id=community_id, camp_id=camp_id, only_reviewed=only_reviewed, record_ids=record_ids, form_type="adult")
+        export_scope = {
+            "camp_id": camp_id,
+            "only_reviewed": only_reviewed,
+            "form_type": "adult_screening_v1",
+            "record_ids_count": len(record_ids) if record_ids else None
+        }
+
         excel_data = record_service.generate_adult_excel_export(
             camp_id=camp_id,
             only_reviewed=only_reviewed,
@@ -4461,6 +5322,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             org_id=community_id,
             record_ids=record_ids
         )
+        audit_ok, audit_err = perform_export_audit(community_id, "adult_excel", export_scope, row_count, camp_id)
+        if not audit_ok:
+            return jsonify({
+                "error": "audit_log_failed",
+                "message": f"Export delivery aborted: export audit logging failed ({audit_err}). Pending Migration 002 Part 4 dependency.",
+                "code": "EXPORT_AUDIT_LOG_FAILED"
+            }), 500
+
         filename = f"Adult_Health_Records_{camp_id or 'all'}.xlsx"
         return Response(
             excel_data,
@@ -4472,13 +5341,50 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     def export_paediatric_excel_endpoint():
         """Dedicated endpoint to download formatted Paediatric School Health Screening Excel workbook."""
         from flask import g
-        if getattr(g, "user_role", None) == "field_worker":
-            return jsonify({"error": "forbidden", "message": "Field workers are not permitted to export records."}), 403
+        if getattr(g, "user_role", None) != "community_admin":
+            return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
+
         camp_id = request.args.get("camp_id")
+        if camp_id:
+            camp = resolve_camp(camp_id)
+            if not camp:
+                return jsonify({"error": "Camp not found"}), 404
+            camp_comm = get_resource_community(camp)
+            if not check_community_access(camp_comm):
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization export forbidden: camp does not belong to caller organization."
+                }), 403
+            community_id = camp_comm
+        else:
+            caller_comms = get_caller_communities()
+            if not caller_comms:
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Tenant identity required: caller has no authorized community memberships.",
+                    "code": "MISSING_TENANT_IDENTITY"
+                }), 403
+            primary = getattr(g, "org_id", None) or getattr(g, "community_id", None)
+            community_id = primary if primary in caller_comms else next(iter(caller_comms))
+
         only_reviewed = request.args.get("only_reviewed", "false").lower() == "true"
         record_ids_param = request.args.get("record_ids") or request.args.get("ids")
         record_ids = [rid.strip() for rid in record_ids_param.split(",") if rid.strip()] if record_ids_param else None
-        community_id = getattr(g, "org_id", None) or getattr(g, "community_id", None)
+
+        if record_ids and not validate_export_record_ids(record_ids, community_id, camp_id):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Cross-organization export forbidden: one or more record IDs do not belong to caller community or requested camp."
+            }), 403
+
+        row_count = count_export_records(community_id=community_id, camp_id=camp_id, only_reviewed=only_reviewed, record_ids=record_ids, form_type="paediatric")
+        export_scope = {
+            "camp_id": camp_id,
+            "only_reviewed": only_reviewed,
+            "form_type": "paediatric_screening_v1",
+            "record_ids_count": len(record_ids) if record_ids else None
+        }
+
         excel_data = record_service.generate_paediatric_excel_export(
             camp_id=camp_id,
             only_reviewed=only_reviewed,
@@ -4486,6 +5392,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             org_id=community_id,
             record_ids=record_ids
         )
+        audit_ok, audit_err = perform_export_audit(community_id, "paediatric_excel", export_scope, row_count, camp_id)
+        if not audit_ok:
+            return jsonify({
+                "error": "audit_log_failed",
+                "message": f"Export delivery aborted: export audit logging failed ({audit_err}). Pending Migration 002 Part 4 dependency.",
+                "code": "EXPORT_AUDIT_LOG_FAILED"
+            }), 500
+
         filename = f"Paediatric_Health_Records_{camp_id or 'all'}.xlsx"
         return Response(
             excel_data,
@@ -4497,8 +5411,8 @@ def create_app(db_path: Optional[str] = None) -> Flask:
     @app.route("/api/camps/<camp_id>/export/excel", methods=["GET"])
     def export_camp(camp_id):
         from flask import g
-        if getattr(g, "user_role", None) == "field_worker":
-            return jsonify({"error": "forbidden", "message": "Field workers are not permitted to export records."}), 403
+        if getattr(g, "user_role", None) != "community_admin":
+            return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
         camp = resolve_camp(camp_id)
         if not camp:
             return jsonify({"error": "Camp not found"}), 404
@@ -4508,14 +5422,39 @@ def create_app(db_path: Optional[str] = None) -> Flask:
                 "error": "forbidden",
                 "message": "Cross-organization export forbidden: camp does not belong to caller organization."
             }), 403
+        community_id = camp_comm
         raw_name = camp.get("name", "Organization") if camp else "Organization"
         safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', raw_name).strip('_') or f"Org_{camp_id}"
         form_type = request.args.get("type") or request.args.get("form_type") or request.args.get("template")
         record_ids_param = request.args.get("record_ids") or request.args.get("ids")
         record_ids = [rid.strip() for rid in record_ids_param.split(",") if rid.strip()] if record_ids_param else None
+
+        if record_ids and not validate_export_record_ids(record_ids, community_id, camp_id):
+            return jsonify({
+                "error": "forbidden",
+                "message": "Cross-organization export forbidden: one or more record IDs do not belong to caller community or requested camp."
+            }), 403
+
+        row_count = count_export_records(community_id=community_id, camp_id=camp_id, only_reviewed=False, record_ids=record_ids, form_type=form_type)
         fmt = request.args.get("format", "xlsx").lower()
+        export_type = "camp_csv" if fmt == "csv" else "camp_excel"
+        export_scope = {
+            "camp_id": camp_id,
+            "form_type": form_type,
+            "format": fmt,
+            "record_ids_count": len(record_ids) if record_ids else None
+        }
+
         if fmt == "csv":
             csv_data = record_service.generate_csv_export(camp_id=camp_id, only_reviewed=False)
+            audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)
+            if not audit_ok:
+                return jsonify({
+                    "error": "audit_log_failed",
+                    "message": f"Export delivery aborted: export audit logging failed ({audit_err}). Pending Migration 002 Part 4 dependency.",
+                    "code": "EXPORT_AUDIT_LOG_FAILED"
+                }), 500
+
             filename = f"{safe_name}_Health_Records.csv"
             return Response(
                 csv_data,
@@ -4529,6 +5468,14 @@ def create_app(db_path: Optional[str] = None) -> Flask:
             form_type=form_type,
             record_ids=record_ids
         )
+        audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)
+        if not audit_ok:
+            return jsonify({
+                "error": "audit_log_failed",
+                "message": f"Export delivery aborted: export audit logging failed ({audit_err}). Pending Migration 002 Part 4 dependency.",
+                "code": "EXPORT_AUDIT_LOG_FAILED"
+            }), 500
+
         filename = f"{safe_name}_Health_Records.xlsx"
         return Response(
             excel_data,

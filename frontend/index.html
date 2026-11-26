@@ -619,6 +619,11 @@
               <svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#047857;fill:none;stroke-width:2.5;"><path d="M4 8V5a1 1 0 011-1h3M16 4h3a1 1 0 011 1v3M20 16v3a1 1 0 01-1 1h-3M8 20H5a1 1 0 01-1-1v-3M4 12h16"/></svg>
               <span>Scan Patient Document</span>
             </button>
+            <div style="margin-top:12px;">
+              <button id="worker-join-camp-btn" type="button" onclick="window.app.openWorkerJoinCampModal()" style="width:100%;background:rgba(255,255,255,0.2);color:#fff;border:1px solid rgba(255,255,255,0.4);border-radius:12px;padding:10px 14px;font-size:14px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;">
+                <span>➕ Join Camp via Code</span>
+              </button>
+            </div>
             <div style="display:flex;justify-content:space-around;margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.25);">
               <div>
                 <div style="font-size:26px;font-weight:800;" id="worker-my-scans-count">0</div>
@@ -1039,6 +1044,9 @@
       </div>
 
       <div class="body">
+        <div id="rev-age-unknown-banner" style="display:none;background:#FEF3C7;border:1px solid #F59E0B;color:#92400E;padding:10px 14px;border-radius:8px;margin:10px 0;font-size:12.5px;font-weight:600;">
+          Age unknown - paediatric BMI and BP centile screening was NOT performed. Enter Age or Exam Date.
+        </div>
         <!-- Patient Summary Bar -->
         <div class="clinical-card" style="padding:12px;margin:12px 0 10px;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -2007,7 +2015,7 @@
         <div class="clinical-card" style="padding:14px;margin-bottom:10px;">
           <small style="color:var(--mute);text-transform:uppercase;font-size:10.5px;font-weight:700;">Vision AI Engine</small>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-            <b id="settings-ai-provider" style="color:var(--ink);">Groq Vision (qwen/qwen3.8-27b)</b>
+            <b id="settings-ai-provider" style="color:var(--ink);">Anthropic Claude</b>
             <span class="tag" id="settings-ai-status">Active API</span>
           </div>
         </div>
@@ -2084,22 +2092,6 @@
             <span id="billing-rollover-info">Rollover: 0</span>
             <span id="billing-daily-cap-info">Daily Cap: 2,000 / day</span>
           </div>
-
-          <button class="btn" style="margin-top:14px;padding:10px 14px;font-size:13.5px;" onclick="window.app.openBuyAddonModal()">
-            <svg viewBox="0 0 24 24" style="width:16px;height:16px;"><path d="M12 5v14M5 12h14"/></svg>
-            Buy Add-on Papers (Razorpay)
-          </button>
-        </div>
-
-        <div class="sec" style="margin-top:16px;">
-          <h3 style="color:var(--ink);">GST Invoices & Receipts</h3>
-        </div>
-
-        <!-- Invoices List Card -->
-        <div class="clinical-card" style="padding:14px;margin-bottom:12px;">
-          <div id="billing-invoices-list" style="display:flex;flex-direction:column;gap:8px;">
-            <p style="color:var(--mute);font-size:12.5px;text-align:center;padding:12px 0;">Loading GST invoices...</p>
-          </div>
         </div>
 
         <!-- AI Token & Cost Breakdown Ledger Card -->
@@ -2114,6 +2106,18 @@
           <div id="billing-ledger-list" style="display:flex;flex-direction:column;gap:8px;max-height:280px;overflow-y:auto;">
             <p style="color:var(--mute);font-size:12px;text-align:center;padding:12px 0;">Loading token telemetry...</p>
           </div>
+        </div>
+
+        <!-- Held Extractions Pending Reconciliation (Admin Only) -->
+        <div id="admin-held-reservations-card" class="clinical-card" style="padding:14px;margin-bottom:12px;display:none;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+            <b style="color:var(--ink);font-size:13.5px;">Held Extractions (Pending Reconciliation)</b>
+            <span class="tag warn" style="font-size:10.5px;">Admin Action</span>
+          </div>
+          <p style="font-size:12px;color:var(--mute);margin-bottom:10px;">
+            Scans with uncertain provider outcomes are held safely until an administrator confirms whether they were processed.
+          </p>
+          <div id="held-reservations-list" style="display:flex;flex-direction:column;gap:8px;"></div>
         </div>
 
         <div class="sec" style="margin-top:16px;">
@@ -2210,52 +2214,6 @@
           <button type="button" class="btn ghost" id="unsupported-retake-btn" style="padding:8px 16px;font-size:13px;" onclick="window.app.dismissUnsupportedModal(true)">Retake Scan</button>
           <button type="button" class="btn" id="unsupported-confirm-btn" style="padding:8px 16px;font-size:13px;background:var(--teal,#0E7C6B);color:#fff;" onclick="window.app.dismissUnsupportedModal(false)">Use Selected Template</button>
         </div>
-      </div>
-    </div>
-
-    <!-- BUY ADD-ON MODAL OVERLAY -->
-    <div class="ov" id="buy-addon-modal">
-      <div style="max-width:380px;">
-        <div class="modal-handle-bar"></div>
-        <div class="modal-header-row">
-          <h3>Buy Add-on Papers</h3>
-          <button type="button" class="modal-close-icon-btn" onclick="window.app.closeBuyAddonModal()">
-            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
-          </button>
-        </div>
-        <p style="color:var(--mute);font-size:12.5px;margin-bottom:12px;">
-          Select paper pack. Add-ons never expire and roll over with your account.
-        </p>
-
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
-          <label style="border:1.5px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;align-items:center;gap:10px;cursor:pointer;">
-            <input type="radio" name="addon-pack" value="1000" checked>
-            <div style="flex:1;">
-              <b style="display:block;font-size:14px;color:var(--ink);">1,000 Papers Pack</b>
-              <span style="font-size:12px;color:var(--mute);">₹3,000 + 18% GST (₹3,540 total)</span>
-            </div>
-          </label>
-          <label style="border:1.5px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;align-items:center;gap:10px;cursor:pointer;">
-            <input type="radio" name="addon-pack" value="2500">
-            <div style="flex:1;">
-              <b style="display:block;font-size:14px;color:var(--ink);">2,500 Papers Pack</b>
-              <span style="font-size:12px;color:var(--mute);">₹6,250 + 18% GST (₹7,375 total)</span>
-            </div>
-          </label>
-          <label style="border:1.5px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;align-items:center;gap:10px;cursor:pointer;">
-            <input type="radio" name="addon-pack" value="5000">
-            <div style="flex:1;">
-              <b style="display:block;font-size:14px;color:var(--ink);">5,000 Papers Pack</b>
-              <span style="font-size:12px;color:var(--mute);">₹10,000 + 18% GST (₹11,800 total)</span>
-            </div>
-          </label>
-        </div>
-
-        <button class="btn" id="pay-razorpay-btn" onclick="window.app.buyAddonPack()">
-          <svg viewBox="0 0 24 24" style="width:16px;height:16px;"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/></svg>
-          Pay with Razorpay Standard Checkout
-        </button>
-        <button class="btn ghost" style="margin-top:8px;" onclick="window.app.closeBuyAddonModal()">Cancel</button>
       </div>
     </div>
 
@@ -2701,6 +2659,21 @@
           <button class="btn ghost" style="width:auto;padding:6px 16px;font-size:12.5px;border:1px solid #CBD5E1;" onclick="window.app.closeTeamManagementModal()">
             Done
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- WORKER JOIN CAMP MODAL -->
+    <div class="ov" id="worker-join-camp-modal" style="display:none;z-index:9999;">
+      <div class="sheet" style="max-width:380px;padding:24px;border-radius:20px;text-align:center;">
+        <div style="font-size:36px;margin-bottom:8px;">🏕️</div>
+        <h3 style="margin:0 0 6px 0;font-size:18px;color:var(--ink);">Join Screening Camp</h3>
+        <p style="font-size:12px;color:var(--mute);margin:0 0 16px 0;">Enter the 6-character camp code provided by your Community Admin (e.g. CAMP-XXXXXX).</p>
+        <input type="text" id="worker-camp-code-input" placeholder="CAMP-XXXXXX" maxlength="11" style="width:100%;text-transform:uppercase;font-weight:800;letter-spacing:3px;font-size:18px;padding:12px;border:2px solid var(--line);border-radius:12px;text-align:center;box-sizing:border-box;margin-bottom:8px;color:var(--ink);" />
+        <p id="worker-camp-code-error" class="err" style="font-size:12px;margin:0 0 14px 0;color:#DC2626;min-height:16px;"></p>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn ghost" style="flex:1;padding:10px;" onclick="window.app.closeWorkerJoinCampModal()">Cancel</button>
+          <button type="button" class="btn primary" style="flex:2;padding:10px;background:#047857;" onclick="window.app.submitWorkerJoinCamp()">Join Camp</button>
         </div>
       </div>
     </div>

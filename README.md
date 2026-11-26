@@ -1,6 +1,6 @@
 # Doc Scanner — Mobile-First Hybrid Clinic Platform
 
-A document-scanning mobile-first hybrid application designed for clinic health-camp workflows. It pairs two-page paper health intake forms (Page 1: Patient Details & Vitals; Page 2: Clinical Examination & Referral), extracts structured medical data across 8 clinical sections via Groq Vision AI, highlights missing or uncertain fields, and enables physician verification before persisting to a local SQLite database, viewing in the in-app spreadsheet viewer, and exporting to Microsoft Excel (.xlsx) or CSV.
+A document-scanning mobile-first hybrid application designed for clinic health-camp workflows. It pairs two-page paper health intake forms (Page 1: Patient Details & Vitals; Page 2: Clinical Examination & Referral), extracts structured medical data across 8 clinical sections via Anthropic Claude Vision AI, highlights missing or uncertain fields, and enables physician verification before persisting to a local SQLite database, viewing in the in-app spreadsheet viewer, and exporting to Microsoft Excel (.xlsx) or CSV.
 
 ---
 
@@ -20,7 +20,7 @@ A document-scanning mobile-first hybrid application designed for clinic health-c
 
 3. **8-Group Clinical Extraction with Vision AI**
    - Transcribes all 8 comprehensive sections: Personal Info, Medical History, Allergies, Family History, General Health Assessment, Systemic Examination, Vision & Dental, and Referral & Sign.
-   - Server-side schema validation and sanitization using Groq Vision (`llama-3.2-11b-vision-preview` or `qwen/qwen3.8-27b`).
+   - Server-side schema validation and sanitization using Anthropic Claude Vision.
    - Flags ambiguous handwriting in `uncertain_fields` and blank inputs in `missing_fields`.
    - Graceful manual fallback: if unconfigured, enables full manual entry without blocking clinic staff.
 
@@ -50,7 +50,7 @@ i2i-main/
 │   ├── requirements.txt     # Python backend dependencies
 │   ├── .env.example         # Template configuration
 │   ├── .env                 # Local environment secrets
-│   └── services/            # AI extraction, Groq, Gemini & Record services
+│   └── services/            # AI extraction, Claude & Record services
 ├── docs/                    # Reference medical sheets & abbreviation dictionaries
 ├── fixtures/                # Sample clinic intake forms for testing & calibration
 ├── frontend/                # Web application UI

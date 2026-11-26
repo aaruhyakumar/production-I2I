@@ -179,7 +179,7 @@ FALLBACK_PRICE_OUT_USD_PER_MILLION = 12.00
 
 # Currency
 USD_TO_INR = 97  # Exchange rate
-GST_RATE = 0.18  # 18% GST
+# Quota Constants (pricing/payment constants removed)
 
 
 # ============================================================================

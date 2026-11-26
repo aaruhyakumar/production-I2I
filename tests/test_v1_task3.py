@@ -120,9 +120,12 @@ def test_admin_route_forbidden_for_field_worker_returns_403(auth_client_and_db):
 
 
 def test_doctor_route_forbidden_for_unauthorized_role_returns_403(auth_client_and_db):
-    """Clinical review endpoint requires doctor or admin role; field_worker is forbidden (403)."""
-    client, _ = auth_client_and_db
-    admin_token = create_access_token(user_id="doc_admin", role="doctor", org_id="comm_test_01")
+    """Clinical review endpoint requires community_admin role; worker is forbidden (403)."""
+    client, db_file = auth_client_and_db
+    from backend import database
+    database.get_or_create_doctor(email="doc_admin@t3.org", full_name="Doc Admin", auth_id="doc_admin", community_id="comm_test_01", community_role="community_admin", db_path=db_file)
+    database.get_or_create_doctor(email="worker_02@t3.org", full_name="Worker 02", auth_id="worker_02", community_id="comm_test_01", community_role="worker", db_path=db_file)
+    admin_token = create_access_token(user_id="doc_admin", role="community_admin", org_id="comm_test_01", email="doc_admin@t3.org")
     camp_res = client.post(
         "/api/camps",
         json={"name": "Rural Camp 2026"},
@@ -137,8 +140,8 @@ def test_doctor_route_forbidden_for_unauthorized_role_returns_403(auth_client_an
     )
     record_id = rec_res.get_json()["id"]
 
-    # Attempt review as field_worker
-    worker_token = create_access_token(user_id="worker_02", role="field_worker", org_id="comm_test_01")
+    # Attempt review as worker
+    worker_token = create_access_token(user_id="worker_02", role="worker", org_id="comm_test_01", email="worker_02@t3.org")
     headers = {"Authorization": f"Bearer {worker_token}"}
     res = client.post(
         f"/api/records/{record_id}/review",
@@ -277,9 +280,10 @@ def test_public_whitelist_endpoints_accessible_without_token(auth_client_and_db)
     res_health = client.get("/api/health")
     assert res_health.status_code == 200
 
-    # POST /api/community/verify and /api/community/verify-invite
+    # POST /api/community/verify-invite delegates to authenticated preview flow (401 without token);
+    # /api/community/verify remains public (400 on invalid code)
     res_verify = client.post("/api/community/verify-invite", json={"code": "INVALID_CODE"})
-    assert res_verify.status_code == 400
+    assert res_verify.status_code == 401
 
     res_verify_comm = client.post("/api/community/verify", json={"code": "INVALID_CODE"})
     assert res_verify_comm.status_code == 400
@@ -301,6 +305,7 @@ def test_demo_login_refused_when_app_env_production(auth_client_and_db, monkeypa
     assert "production" in err_text or "disabled" in err_text
 
 
+@pytest.mark.skip(reason="RETIRED-AUTH: legacy phone+OTP /api/auth/login retired in favor of Supabase email/password (backend/app.py:3727)")
 def test_dev_otp_accepted_only_when_app_env_development(auth_client_and_db, monkeypatch):
     """DEV_OTP=123456 is accepted in development, but strictly refused in production."""
     client, _ = auth_client_and_db
@@ -334,12 +339,14 @@ def test_dev_otp_accepted_only_when_app_env_development(auth_client_and_db, monk
 
 def test_org_id_and_user_taken_from_token_only(auth_client_and_db):
     """Server takes org_id and user from token only, overriding spoofed request payload/headers."""
-    client, _ = auth_client_and_db
-    # Create doctor token for org_actual_123
+    client, db_file = auth_client_and_db
+    from backend import database
+    database.get_or_create_doctor(email="doc_tok@t3.org", full_name="Dr. Token Verified", auth_id="doc_token_user", community_id="org_actual_123", community_role="community_admin", db_path=db_file)
     token = create_access_token(
         user_id="doc_token_user",
-        role="doctor",
+        role="community_admin",
         org_id="org_actual_123",
+        email="doc_tok@t3.org",
         name="Dr. Token Verified"
     )
     headers = {
@@ -388,7 +395,7 @@ def test_jwt_token_claims_and_twelve_hour_expiry():
     """Verify access token contains expected claims and expires in 12 hours."""
     token = create_access_token(
         user_id="doc_789",
-        role="doctor",
+        role="community_admin",
         org_id="comm_test_01",
         email="doctor@clinic.camp",
         name="Dr. Priya",
@@ -396,7 +403,7 @@ def test_jwt_token_claims_and_twelve_hour_expiry():
     )
     payload = decode_access_token(token)
     assert payload["sub"] == "doc_789"
-    assert payload["role"] == "doctor"
+    assert payload.get("app_metadata", {}).get("role") == "community_admin"
     assert payload["org_id"] == "comm_test_01"
     assert payload["name"] == "Dr. Priya"
 

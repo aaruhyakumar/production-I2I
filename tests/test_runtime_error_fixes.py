@@ -47,6 +47,7 @@ def test_sqlite_community_fallback_in_development(test_setup):
         full_name="Dr. Developer",
         auth_id="doc_auth_123",
         community_id="comm_clinic_01",
+        community_role="community_admin",
         db_path=db_file
     )
 
@@ -61,7 +62,7 @@ def test_sqlite_community_fallback_in_development(test_setup):
 
     # Supabase returns 0 memberships
     monkeypatch.setattr(SupabaseService, "is_available", lambda self: True)
-    monkeypatch.setattr(SupabaseService, "get_user_community_memberships", lambda self, uid: [])
+    monkeypatch.setattr(SupabaseService, "get_user_community_memberships", lambda self, uid, active_only=True: [])
 
     app = create_app()
     app.config["TESTING"] = True
@@ -70,7 +71,7 @@ def test_sqlite_community_fallback_in_development(test_setup):
     client = app.test_client()
     token = create_access_token(
         user_id="doc_auth_123",
-        role="doctor",
+        role="community_admin",
         org_id="comm_clinic_01",
         email="doctor_dev@example.com"
     )
@@ -104,7 +105,7 @@ def test_strict_production_fails_closed_without_fallback(test_setup):
 
     # Supabase returns 0 memberships
     monkeypatch.setattr(SupabaseService, "is_available", lambda self: True)
-    monkeypatch.setattr(SupabaseService, "get_user_community_memberships", lambda self, uid: [])
+    monkeypatch.setattr(SupabaseService, "get_user_community_memberships", lambda self, uid, active_only=True: [])
 
     app = create_app()
     app.config["TESTING"] = True
@@ -140,7 +141,7 @@ def test_supabase_memberships_preferred_when_available(test_setup):
     monkeypatch.setattr(
         SupabaseService,
         "get_user_community_memberships",
-        lambda self, uid: [{"community_id": "comm_supabase_123", "status": "active", "role": "doctor"}]
+        lambda self, uid, active_only=True: [{"community_id": "comm_supabase_123", "status": "active", "role": "doctor"}]
     )
     monkeypatch.setattr(
         SupabaseService,
@@ -183,6 +184,7 @@ def test_scanned_file_ownership_derivation_in_extract(test_setup):
         full_name="Dr. Extract",
         auth_id="doc_extract_123",
         community_id="comm_real_tenant",
+        community_role="community_admin",
         db_path=db_file
     )
 
@@ -216,7 +218,7 @@ def test_scanned_file_ownership_derivation_in_extract(test_setup):
     client = app.test_client()
     token = create_access_token(
         user_id="doc_extract_123",
-        role="doctor",
+        role="community_admin",
         org_id="comm_real_tenant",
         email="doctor_extract@example.com"
     )
@@ -275,13 +277,13 @@ def test_billing_usage_endpoints_role_gate(test_setup):
 
     doc_token = create_access_token(
         user_id="doc_user_1",
-        role="doctor",
+        role="worker",
         email="doctor@hospital.org"
     )
 
     admin_token = create_access_token(
         user_id="admin_user_1",
-        role="admin",
+        role="community_admin",
         email="admin@hospital.org"
     )
 
@@ -330,6 +332,7 @@ def test_supabase_authenticated_role_resolution_for_review_and_approval(test_set
         full_name="Dr. Supabase Doctor",
         auth_id=doc_auth_id,
         community_id="comm_clinic_01",
+        community_role="community_admin",
         db_path=db_file
     )
 
@@ -389,6 +392,7 @@ def test_export_download_authorization_with_query_token_and_bearer(test_setup):
         full_name="Dr. Export Doctor",
         auth_id=doc_auth_id,
         community_id="comm_demo",
+        community_role="community_admin",
         db_path=db_file
     )
 
@@ -433,12 +437,53 @@ def test_export_download_authorization_with_query_token_and_bearer(test_setup):
     assert "spreadsheetml" in header_auth_resp.content_type
 
 
+def test_strict_production_fails_closed_when_membership_lookup_raises(test_setup):
+    """1D: In production/strict mode, if Supabase membership lookup raises ANY exception,
+    access MUST fail closed (403) and no SQLite fallback may grant access.
+    """
+    monkeypatch = test_setup["monkeypatch"]
+    db_file = test_setup["db_file"]
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DEMO_MODE", "0")
+
+    database.get_or_create_doctor(
+        email="doctor_err@example.com",
+        full_name="Dr. Error",
+        auth_id="doc_err_auth",
+        community_id="comm_clinic_prod",
+        db_path=db_file,
+    )
+
+    def _boom(self, uid, active_only=True):
+        raise RuntimeError("simulated supabase outage")
+
+    monkeypatch.setattr(SupabaseService, "is_available", lambda self: True)
+    monkeypatch.setattr(SupabaseService, "get_user_community_memberships", _boom)
+
+    app = create_app(db_path=db_file)
+    app.config["TESTING"] = True
+    app.config["SUPABASE_ENABLED"] = True
+    client = app.test_client()
+    token = create_access_token(
+        user_id="doc_err_auth",
+        role="community_admin",
+        org_id="comm_clinic_prod",
+        email="doctor_err@example.com",
+    )
+
+    resp_camps = client.get("/api/camps", headers={"Authorization": f"Bearer {token}"})
+    assert resp_camps.status_code == 403
+    resp_records = client.get("/api/records", headers={"Authorization": f"Bearer {token}"})
+    assert resp_records.status_code == 403
+
+
 def test_paediatric_screening_evaluation_and_atr_binding():
-    """Verify paediatric screening engine evaluates spinal_caliper_atr, DOB, and returns alerts."""
-    from backend.services.paediatric_screening import evaluate_paediatric_record, classify_paediatric
+    """Verify paediatric screening engine evaluates spinal_caliper_atr, age/DOB, and returns alerts."""
+    from backend.services.paediatric_screening import evaluate_paediatric_record
 
     sample_fields = {
         "person_name": ["B. SADHANA", 0.99],
+        "age": ["13", 0.99],
         "dob": ["08/07/2013", 0.99],
         "gender": ["F", 0.99],
         "height": ["154.4", 0.98],

@@ -31,9 +31,18 @@ def test_app(tmp_path):
 
 @pytest.fixture
 def client(test_app):
+    from backend import database
     from backend.services.auth_service import create_access_token
-    app, _ = test_app
-    token = create_access_token(user_id="doc_forms", role="admin", org_id="org_default")
+    app, db_file = test_app
+    database.get_or_create_doctor(
+        email="doc_forms@example.com",
+        full_name="Dr Forms",
+        auth_id="doc_forms",
+        community_id="org_default",
+        community_role="community_admin",
+        db_path=db_file,
+    )
+    token = create_access_token(user_id="doc_forms", role="community_admin", org_id="org_default", email="doc_forms@example.com")
     c = app.test_client()
     c.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {token}"
     return c

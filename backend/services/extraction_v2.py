@@ -44,9 +44,9 @@ class ExtractionV2Pipeline:
         ai_provider: Optional[str] = None
     ):
         self.template_engine = template_engine or default_template_engine
-        self.ai_provider = ai_provider or os.getenv("AI_PROVIDER", "gemini").lower()
-        self.primary_model = primary_model or os.getenv("PRIMARY_VISION_MODEL") or os.getenv("GROQ_MODEL", "llama-3.2-11b-vision-preview")
-        self.fallback_model = fallback_model or os.getenv("FALLBACK_VISION_MODEL") or os.getenv("GROQ_FALLBACK_MODEL", "llama-3.2-90b-vision-preview")
+        self.ai_provider = "claude"
+        self.primary_model = primary_model or os.getenv("PRIMARY_VISION_MODEL") or os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+        self.fallback_model = fallback_model or os.getenv("FALLBACK_VISION_MODEL") or os.getenv("ANTHROPIC_FALLBACK_MODEL", "claude-sonnet-5-5")
         self.glossary = default_glossary_service
 
     @staticmethod

@@ -520,7 +520,7 @@ def test_18_no_duplicate_quota_refund(temp_db):
     p1_bytes = _synthetic_doc("ASF-D&A-PCS-9.3/07/25")
     p2_bytes = _synthetic_doc("ASF-D&A-PCS-9.7/07/26")
 
-    with patch("backend.services.claude_service.ClaudeService.extract_from_images", side_effect=RuntimeError("API failure")):
+    with patch("backend.services.claude_service.ClaudeService.extract_from_images", return_value={"success": False, "code": "IMAGE_UNREADABLE", "http_status": 422, "error": "Unreadable image"}):
         res = ai_extract(
             student_form_bytes=p1_bytes,
             health_assessment_bytes=p2_bytes,

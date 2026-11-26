@@ -367,7 +367,7 @@ def test_task9a_authorization_still_enforces_rules_with_linked_files(linkage_env
         full_name="Alice Worker",
         auth_id="worker_alice",
         community_id=env["comm_alpha"],
-        community_role="field_worker",
+        community_role="worker",
         db_path=db_file
     )
     database.get_or_create_doctor(
@@ -375,12 +375,12 @@ def test_task9a_authorization_still_enforces_rules_with_linked_files(linkage_env
         full_name="Bob Worker",
         auth_id="worker_bob",
         community_id=env["comm_alpha"],
-        community_role="field_worker",
+        community_role="worker",
         db_path=db_file
     )
 
-    tok_alice = create_access_token(user_id="worker_alice", role="field_worker", org_id=env["comm_alpha"], email="alice@clinic.org")
-    tok_bob = create_access_token(user_id="worker_bob", role="field_worker", org_id=env["comm_alpha"], email="bob@clinic.org")
+    tok_alice = create_access_token(user_id="worker_alice", role="worker", org_id=env["comm_alpha"], email="alice@clinic.org")
+    tok_bob = create_access_token(user_id="worker_bob", role="worker", org_id=env["comm_alpha"], email="bob@clinic.org")
 
     app = create_app(db_path=db_file)
     app.config["TESTING"] = True

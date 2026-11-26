@@ -10,6 +10,7 @@ import {
   TextInput,
   Platform,
   Alert,
+  BackHandler,
   PermissionsAndroid,
   Linking
 } from 'react-native';
@@ -28,6 +29,30 @@ export default function App() {
   const webViewRef = useRef(null);
   const pendingAuthUrlRef = useRef(null);
   const isWebViewReadyRef = useRef(false);
+  const canGoBackRef = useRef(false);
+  const backTimeoutRef = useRef(null);
+  const backRequestIdRef = useRef(0);
+  const activeBackIdRef = useRef(null);
+
+  const showExitConfirmation = () => {
+    Alert.alert(
+      'Exit Ink2Insights',
+      'Are you sure you want to exit the app?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Exit', style: 'destructive', onPress: () => BackHandler.exitApp() },
+      ],
+      { cancelable: true }
+    );
+  };
+
+  const fallbackNavigateOrExit = () => {
+    if (canGoBackRef.current && webViewRef.current) {
+      webViewRef.current.goBack();
+    } else {
+      showExitConfirmation();
+    }
+  };
 
   const forwardAuthDeepLink = (url) => {
     if (!url || typeof url !== 'string') return;
@@ -68,13 +93,44 @@ export default function App() {
       }
     });
 
+    // 3. Android hardware back button handling
+    let backSub = null;
+    if (Platform.OS === 'android') {
+      backSub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (showConfig) {
+          setShowConfig(false);
+          return true;
+        }
+        if (isWebViewReadyRef.current && webViewRef.current) {
+          if (backTimeoutRef.current) clearTimeout(backTimeoutRef.current);
+          const reqId = ++backRequestIdRef.current;
+          activeBackIdRef.current = reqId;
+          backTimeoutRef.current = setTimeout(() => {
+            backTimeoutRef.current = null;
+            if (activeBackIdRef.current === reqId) {
+              activeBackIdRef.current = null;
+              fallbackNavigateOrExit();
+            }
+          }, 600);
+          sendToWebView({ type: 'HARDWARE_BACK', requestId: reqId });
+          return true;
+        }
+        fallbackNavigateOrExit();
+        return true;
+      });
+    }
+
     return () => {
       clearTimeout(timer);
+      if (backTimeoutRef.current) clearTimeout(backTimeoutRef.current);
       if (subscription && typeof subscription.remove === 'function') {
         subscription.remove();
       }
+      if (backSub && typeof backSub.remove === 'function') {
+        backSub.remove();
+      }
     };
-  }, []);
+  }, [showConfig]);
 
   const sendToWebView = (payload) => {
     if (webViewRef.current) {
@@ -172,6 +228,19 @@ export default function App() {
         setStatusBarHidden(false);
       } else if (data.type === 'START_NATIVE_SCAN') {
         handleNativeScan(data);
+      } else if (data.type === 'HARDWARE_BACK_RESULT') {
+        const matchesActive = activeBackIdRef.current !== null && (data.requestId === undefined || data.requestId === activeBackIdRef.current);
+        if (!matchesActive) {
+          return;
+        }
+        activeBackIdRef.current = null;
+        if (backTimeoutRef.current) {
+          clearTimeout(backTimeoutRef.current);
+          backTimeoutRef.current = null;
+        }
+        if (!data.handled) {
+          fallbackNavigateOrExit();
+        }
       } else if (data.type === 'WEBVIEW_READY') {
         isWebViewReadyRef.current = true;
         if (pendingAuthUrlRef.current) {
@@ -281,6 +350,9 @@ export default function App() {
           allowsInlineMediaPlayback={true}
           mediaPlaybackRequiresUserAction={false}
           onMessage={handleMessage}
+          onNavigationStateChange={(navState) => {
+            canGoBackRef.current = Boolean(navState && navState.canGoBack);
+          }}
           allowsBackForwardNavigationGestures={true}
           allowFileAccess={true}
           allowFileAccessFromFileURLs={false}

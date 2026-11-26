@@ -45,7 +45,7 @@ def auth_fixture(tmp_path, monkeypatch):
         full_name="Worker Alice",
         auth_id="worker_alice",
         community_id=comm_alpha,
-        community_role="field_worker",
+        community_role="worker",
         db_path=db_file
     )
     # 2. Field Worker Bob in comm_alpha
@@ -54,7 +54,7 @@ def auth_fixture(tmp_path, monkeypatch):
         full_name="Worker Bob",
         auth_id="worker_bob",
         community_id=comm_alpha,
-        community_role="field_worker",
+        community_role="worker",
         db_path=db_file
     )
     # 3. Doctor Carol in comm_alpha
@@ -63,7 +63,7 @@ def auth_fixture(tmp_path, monkeypatch):
         full_name="Dr Carol",
         auth_id="doc_carol",
         community_id=comm_alpha,
-        community_role="doctor",
+        community_role="community_admin",
         db_path=db_file
     )
     # 4. Admin Dave in comm_alpha
@@ -72,7 +72,7 @@ def auth_fixture(tmp_path, monkeypatch):
         full_name="Admin Dave",
         auth_id="admin_dave",
         community_id=comm_alpha,
-        community_role="admin",
+        community_role="community_admin",
         db_path=db_file
     )
     # 5. Doctor Foreign in comm_beta (cross-tenant)
@@ -81,7 +81,7 @@ def auth_fixture(tmp_path, monkeypatch):
         full_name="Dr Foreign",
         auth_id="doc_foreign",
         community_id=comm_beta,
-        community_role="doctor",
+        community_role="community_admin",
         db_path=db_file
     )
 
@@ -96,11 +96,11 @@ def auth_fixture(tmp_path, monkeypatch):
     )
 
     # Tokens
-    tok_alice = create_access_token(user_id="worker_alice", role="field_worker", org_id=comm_alpha, email="alice@clinic.org")
-    tok_bob = create_access_token(user_id="worker_bob", role="field_worker", org_id=comm_alpha, email="bob@clinic.org")
-    tok_doc = create_access_token(user_id="doc_carol", role="doctor", org_id=comm_alpha, email="carol@clinic.org")
-    tok_admin = create_access_token(user_id="admin_dave", role="admin", org_id=comm_alpha, email="dave@clinic.org")
-    tok_foreign = create_access_token(user_id="doc_foreign", role="doctor", org_id=comm_beta, email="foreign@clinic.org")
+    tok_alice = create_access_token(user_id="worker_alice", role="worker", org_id=comm_alpha, email="alice@clinic.org")
+    tok_bob = create_access_token(user_id="worker_bob", role="worker", org_id=comm_alpha, email="bob@clinic.org")
+    tok_doc = create_access_token(user_id="doc_carol", role="community_admin", org_id=comm_alpha, email="carol@clinic.org")
+    tok_admin = create_access_token(user_id="admin_dave", role="community_admin", org_id=comm_alpha, email="dave@clinic.org")
+    tok_foreign = create_access_token(user_id="doc_foreign", role="community_admin", org_id=comm_beta, email="foreign@clinic.org")
 
     app = create_app(db_path=db_file)
     app.config["TESTING"] = True
@@ -228,7 +228,7 @@ def test_field_worker_accessing_other_users_file_denied_403(auth_fixture):
     assert res.status_code == 403
     json_data = res.get_json()
     assert json_data["error"] == "forbidden"
-    assert "field_worker can only access files for their own scanned records" in json_data["message"]
+    assert "worker can only access files for their own scanned records" in json_data["message"]
 
 
 def test_field_worker_accessing_null_record_file_denied_403(auth_fixture):
@@ -255,7 +255,7 @@ def test_field_worker_accessing_null_record_file_denied_403(auth_fixture):
     assert res.status_code == 403
     json_data = res.get_json()
     assert json_data["error"] == "forbidden"
-    assert "field_worker cannot access unlinked or unassociated files" in json_data["message"]
+    assert "worker cannot access unlinked or unassociated files" in json_data["message"]
 
 
 def test_unauthenticated_access_denied_401(auth_fixture):

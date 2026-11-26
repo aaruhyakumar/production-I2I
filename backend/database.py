@@ -7,6 +7,7 @@ SECURITY FIX: Added proper exception logging and handling throughout the module.
 """
 
 import os
+import re
 import json
 import sqlite3
 import hmac
@@ -25,6 +26,221 @@ if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
 else:
     DEFAULT_DB_PATH = os.environ.get("DATABASE_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "clinic_records.db")
 
+VALID_DATABASE_BACKENDS = {"sqlite", "postgresql", "postgres"}
+
+def resolve_database_backend(backend: Optional[str] = None) -> str:
+    """Resolve the configured database backend ('sqlite' or 'postgresql') deterministically.
+
+    Precedence:
+    1. Explicit `backend` argument when provided.
+    2. `DATABASE_BACKEND` environment variable (defaults to 'sqlite' when unset or empty).
+
+    Raises ValueError for unsupported backend values. Filename extensions (.db/.sqlite)
+    never override explicit backend selection.
+    """
+    raw = backend if backend is not None else os.environ.get("DATABASE_BACKEND", "sqlite")
+    mode = str(raw).strip().lower() or "sqlite"
+    if mode not in VALID_DATABASE_BACKENDS:
+        raise ValueError(
+            f"Invalid DATABASE_BACKEND={mode!r}. Expected 'sqlite', 'postgresql', or 'postgres'."
+        )
+    return "postgresql" if mode in ("postgresql", "postgres") else "sqlite"
+
+def is_postgres_mode(db_path: Optional[str] = None, backend: Optional[str] = None) -> bool:
+    """Return True if PostgreSQL backend is explicitly selected."""
+    return resolve_database_backend(backend=backend) == "postgresql"
+
+CAMP_CODE_CHARS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+
+class DuplicateScreeningError(Exception):
+    """Raised when a student has already been screened in the specified camp session."""
+    pass
+
+def generate_unique_camp_code(db_path: str = DEFAULT_DB_PATH) -> str:
+    """Generate a unique 11-char code: 'CAMP-' + 6 chars from 31-char alphabet."""
+    import secrets
+    for _ in range(100):
+        code = "CAMP-" + "".join(secrets.choice(CAMP_CODE_CHARS) for _ in range(6))
+        if is_postgres_mode(db_path):
+            from backend.services.postgres_service import postgres_service
+            try:
+                c = postgres_service.get_camp_by_code(code)
+                if not c:
+                    return code
+            except Exception:
+                return code
+        else:
+            init_db(db_path)
+            with get_db_connection(db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT 1 FROM camps WHERE camp_code = ? LIMIT 1;", (code,))
+                if not cursor.fetchone():
+                    return code
+    raise RuntimeError("Failed to generate a unique camp code after 100 attempts.")
+
+def get_student_by_id(student_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
+    """Fetch single student by ID."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_student_by_id(student_id)
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM students WHERE id = ? LIMIT 1;", (student_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+def list_students_by_community(
+    community_id: str,
+    search_query: Optional[str] = None,
+    limit: int = 100,
+    db_path: str = DEFAULT_DB_PATH
+) -> List[Dict[str, Any]]:
+    """List and search students within a community."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.list_students(community_id=community_id, query=search_query, limit=limit)
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        if search_query and search_query.strip():
+            term = f"%{search_query.strip().lower()}%"
+            cursor.execute("""
+                SELECT * FROM students
+                WHERE community_id = ? AND (
+                    LOWER(full_name) LIKE ? OR LOWER(admission_id) LIKE ? OR LOWER(school_name) LIKE ?
+                )
+                ORDER BY created_at DESC LIMIT ?;
+            """, (community_id, term, term, term, limit))
+        else:
+            cursor.execute("SELECT * FROM students WHERE community_id = ? ORDER BY created_at DESC LIMIT ?;", (community_id, limit))
+        return [dict(r) for r in cursor.fetchall()]
+
+def create_student(student_data: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+    """Register a student in the student registry."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.create_student(student_data)
+    init_db(db_path)
+    import secrets
+    sid = student_data.get("id") or f"stu_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(3)}"
+    comm_id = student_data.get("community_id") or "comm_default"
+    school = (student_data.get("school_name") or "").strip()
+    c_school = re.sub(r'[^a-z0-9]', '', school.lower())
+    admn = (student_data.get("admission_id") or "").strip()
+    c_admn = re.sub(r'[^a-z0-9]', '', admn.lower())
+    name = (student_data.get("full_name") or student_data.get("name") or "").strip()
+    c_name = re.sub(r'[^a-z0-9]', '', name.lower())
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT OR REPLACE INTO students (
+                id, community_id, school_name, canonical_school_name, admission_id,
+                canonical_admission_id, full_name, canonical_name, dob, gender,
+                parent_guardian_name, emergency_contact_phone, address, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """, (
+            sid, comm_id, school, c_school, admn, c_admn, name, c_name,
+            student_data.get("dob"), student_data.get("gender"),
+            student_data.get("parent_guardian_name"), student_data.get("emergency_contact_phone"),
+            student_data.get("address"), now, now
+        ))
+        conn.commit()
+    return get_student_by_id(sid, db_path) or {
+        "id": sid, "community_id": comm_id, "school_name": school,
+        "canonical_school_name": c_school, "admission_id": admn,
+        "canonical_admission_id": c_admn, "full_name": name, "canonical_name": c_name,
+        "dob": student_data.get("dob"), "gender": student_data.get("gender"),
+        "created_at": now, "updated_at": now
+    }
+
+def update_student(student_id: str, update_data: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
+    """Update permitted student profile fields."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.update_student(student_id, update_data)
+    existing = get_student_by_id(student_id, db_path)
+    if not existing:
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    fields = []
+    vals = []
+    for k in ("school_name", "admission_id", "full_name", "dob", "gender", "parent_guardian_name", "emergency_contact_phone", "address"):
+        if k in update_data:
+            fields.append(f"{k} = ?")
+            vals.append(update_data[k])
+            if k == "school_name":
+                fields.append("canonical_school_name = ?")
+                vals.append(re.sub(r'[^a-z0-9]', '', str(update_data[k]).lower()))
+            elif k == "admission_id":
+                fields.append("canonical_admission_id = ?")
+                vals.append(re.sub(r'[^a-z0-9]', '', str(update_data[k]).lower()))
+            elif k == "full_name":
+                fields.append("canonical_name = ?")
+                vals.append(re.sub(r'[^a-z0-9]', '', str(update_data[k]).lower()))
+    if not fields:
+        return existing
+    fields.append("updated_at = ?")
+    vals.append(now)
+    vals.append(student_id)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"UPDATE students SET {', '.join(fields)} WHERE id = ?;", tuple(vals))
+        conn.commit()
+    return get_student_by_id(student_id, db_path)
+
+def create_screening_event(event_data: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+    """Register a screening event linking student to camp with duplicate prevention."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.create_screening_event(event_data)
+    init_db(db_path)
+    import secrets
+    eid = event_data.get("id") or f"se_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(3)}"
+    cid = event_data.get("camp_id")
+    sid = event_data.get("student_id")
+    comm_id = event_data.get("community_id") or "comm_default"
+    c_sec = event_data.get("class_and_section")
+    status = event_data.get("status", "completed")
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM screening_events WHERE camp_id = ? AND student_id = ? LIMIT 1;", (cid, sid))
+        if cursor.fetchone():
+            raise DuplicateScreeningError(f"Student '{sid}' has already been screened in camp '{cid}'.")
+        try:
+            cursor.execute("""
+                INSERT INTO screening_events (id, camp_id, student_id, community_id, class_and_section, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+            """, (eid, cid, sid, comm_id, c_sec, status, now))
+            conn.commit()
+        except sqlite3.IntegrityError:
+            raise DuplicateScreeningError(f"Student '{sid}' has already been screened in camp '{cid}'.")
+    return {
+        "id": eid, "camp_id": cid, "student_id": sid, "community_id": comm_id,
+        "class_and_section": c_sec, "status": status, "created_at": now
+    }
+
+def get_student_screening_history(student_id: str, db_path: str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
+    """Fetch screening events and associated camps for a student across all camps."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_student_screening_history(student_id)
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT se.*, c.name AS camp_name, c.date_str, c.location AS camp_location
+            FROM screening_events se
+            LEFT JOIN camps c ON se.camp_id = c.id
+            WHERE se.student_id = ?
+            ORDER BY se.created_at DESC;
+        """, (student_id,))
+        return [dict(r) for r in cursor.fetchall()]
+
 def get_db_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     """Return a configured SQLite connection with foreign keys and Row factory."""
     conn = sqlite3.connect(db_path, timeout=30.0)
@@ -32,8 +248,12 @@ def get_db_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
-def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
+def init_db(db_path: str = DEFAULT_DB_PATH, backend: Optional[str] = None) -> None:
     """Initialize database tables if they do not exist."""
+    if is_postgres_mode(db_path, backend=backend):
+        from backend.services.postgres_service import postgres_service
+        postgres_service.assert_healthy()
+        return
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         
@@ -78,6 +298,8 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
                 created_by TEXT,
                 community_id TEXT,
                 target_group TEXT NOT NULL DEFAULT 'adult',
+                camp_code TEXT UNIQUE,
+                is_archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT
             );
@@ -88,6 +310,56 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         camp_cols = [r["name"] for r in cursor.fetchall()]
         if "target_group" not in camp_cols:
             cursor.execute("ALTER TABLE camps ADD COLUMN target_group TEXT DEFAULT 'adult';")
+        if "camp_code" not in camp_cols:
+            cursor.execute("ALTER TABLE camps ADD COLUMN camp_code TEXT;")
+        if "is_archived" not in camp_cols:
+            cursor.execute("ALTER TABLE camps ADD COLUMN is_archived INTEGER DEFAULT 0;")
+
+        # Camp Members table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS camp_members (
+                id TEXT PRIMARY KEY,
+                camp_id TEXT NOT NULL,
+                doctor_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                CONSTRAINT uq_camp_members_camp_doctor UNIQUE (camp_id, doctor_id)
+            );
+        """)
+
+        # Students Directory table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS students (
+                id TEXT PRIMARY KEY,
+                community_id TEXT NOT NULL,
+                school_name TEXT NOT NULL,
+                canonical_school_name TEXT NOT NULL,
+                admission_id TEXT,
+                canonical_admission_id TEXT,
+                full_name TEXT NOT NULL,
+                canonical_name TEXT NOT NULL,
+                dob TEXT,
+                gender TEXT,
+                parent_guardian_name TEXT,
+                emergency_contact_phone TEXT,
+                address TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+        """)
+
+        # Screening Events table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS screening_events (
+                id TEXT PRIMARY KEY,
+                camp_id TEXT NOT NULL,
+                student_id TEXT NOT NULL,
+                community_id TEXT NOT NULL,
+                class_and_section TEXT,
+                status TEXT NOT NULL DEFAULT 'completed',
+                created_at TEXT NOT NULL,
+                CONSTRAINT uq_screening_event_student_camp UNIQUE (camp_id, student_id)
+            );
+        """)
 
         # Segregated Table 1: Adult Records
         cursor.execute("""
@@ -479,6 +751,25 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_record ON record_audit_log(record_id);")
 
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS export_audit_log (
+                id TEXT PRIMARY KEY,
+                org_id TEXT,
+                community_id TEXT,
+                camp_id TEXT,
+                user_id TEXT NOT NULL,
+                user_email TEXT,
+                export_type TEXT NOT NULL,
+                export_scope TEXT,
+                record_count INTEGER DEFAULT 0,
+                row_count INTEGER DEFAULT 0,
+                ip_address TEXT,
+                exported_at TEXT,
+                created_at TEXT
+            );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_export_audit_user ON export_audit_log(user_id);")
+
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS files (
                 id TEXT PRIMARY KEY,
                 org_id TEXT NOT NULL,
@@ -739,6 +1030,9 @@ def reset_demo_data(db_path: str = DEFAULT_DB_PATH, force_seed: bool = False) ->
 
 def list_camps_with_stats(db_path: str = DEFAULT_DB_PATH, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Return all camps with computed counts for scanned, to_check, and reviewed records, optionally filtered by community/org."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.list_camps_with_stats(community_id=community_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -795,12 +1089,15 @@ def list_camps_with_stats(db_path: str = DEFAULT_DB_PATH, community_id: Optional
 
 def get_camp_by_id(camp_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Fetch a single camp with computed stats."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_camp_by_id(camp_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT 
-                c.id, c.name, c.date_str, c.expected_records, c.location, c.created_by, c.community_id, c.target_group, c.created_at,
+                c.id, c.name, c.date_str, c.expected_records, c.location, c.created_by, c.community_id, c.target_group, c.camp_code, c.is_archived, c.created_at,
                 COUNT(r.id) AS total_scanned,
                 SUM(CASE WHEN r.status = 'needs_review' THEN 1 ELSE 0 END) AS to_check,
                 SUM(CASE WHEN r.status IN ('reviewed', 'approved') THEN 1 ELSE 0 END) AS reviewed
@@ -822,6 +1119,8 @@ def get_camp_by_id(camp_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dic
             "created_by": row["created_by"] if "created_by" in row.keys() else None,
             "community_id": row["community_id"] if "community_id" in row.keys() else None,
             "target_group": tg,
+            "camp_code": row["camp_code"] if "camp_code" in row.keys() else None,
+            "is_archived": bool(row["is_archived"]) if "is_archived" in row.keys() and row["is_archived"] else False,
             "total_scanned": row["total_scanned"] or 0,
             "to_check": row["to_check"] or 0,
             "reviewed": row["reviewed"] or 0,
@@ -837,10 +1136,28 @@ def create_camp(
     camp_id: Optional[str] = None,
     target_group: str = "adult",
     community_id: Optional[str] = None,
+    camp_code: Optional[str] = None,
     db_path: str = DEFAULT_DB_PATH,
     **kwargs
 ) -> Dict[str, Any]:
     """Create a new camp and persist it."""
+    clean_code = (camp_code or kwargs.get("camp_code") or "").strip().upper() or generate_unique_camp_code(db_path)
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        cid = camp_id or f"camp_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(3)}"
+        return postgres_service.create_camp({
+            "id": cid,
+            "name": name.strip(),
+            "expected_records": expected_records,
+            "date": date_str,
+            "location": location,
+            "community_id": community_id,
+            "target_group": target_group,
+            "created_by": created_by,
+            "camp_code": clean_code,
+            "is_archived": False,
+            **kwargs
+        })
     # Backwards compatibility: detect if 4th positional argument was passed as db_path
     if location and (location.endswith(".db") or "/" in location or "\\" in location or location.startswith("/tmp") or (os.path.dirname(location) and os.path.exists(os.path.dirname(location)))):
         db_path = location
@@ -863,9 +1180,9 @@ def create_camp(
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            INSERT OR REPLACE INTO camps (id, name, date_str, expected_records, location, created_by, community_id, target_group, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """, (camp_id, name.strip(), date_str, max(1, expected_records), location, created_by, community_id, target_group, now, now))
+            INSERT OR REPLACE INTO camps (id, name, date_str, expected_records, location, created_by, community_id, target_group, camp_code, is_archived, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """, (camp_id, name.strip(), date_str, max(1, expected_records), location, created_by, community_id, target_group, clean_code, 0, now, now))
         conn.commit()
     return get_camp_by_id(camp_id, db_path) # type: ignore
 
@@ -953,16 +1270,136 @@ def update_camp(camp_id: str, name: str, expected_records: int, date_str: str = 
     return get_camp_by_id(camp_id, db_path)
 
 def delete_camp(camp_id: str, db_path: str = DEFAULT_DB_PATH) -> bool:
-    """Delete a screening health camp and cascade delete all its records."""
+    """Delete a screening health camp ONLY if it contains no clinical records or screening history."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.delete_camp(camp_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM adult_records WHERE camp_id = ?;", (camp_id,))
-        cursor.execute("DELETE FROM paediatric_records WHERE camp_id = ?;", (camp_id,))
-        cursor.execute("DELETE FROM records WHERE camp_id = ?;", (camp_id,))
+        cursor.execute("SELECT 1 FROM records WHERE camp_id = ? LIMIT 1;", (camp_id,))
+        if cursor.fetchone():
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains clinical records. Archive the camp instead.")
+        cursor.execute("SELECT 1 FROM adult_records WHERE camp_id = ? LIMIT 1;", (camp_id,))
+        if cursor.fetchone():
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains adult records. Archive the camp instead.")
+        cursor.execute("SELECT 1 FROM paediatric_records WHERE camp_id = ? LIMIT 1;", (camp_id,))
+        if cursor.fetchone():
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains paediatric records. Archive the camp instead.")
+        cursor.execute("SELECT 1 FROM screening_events WHERE camp_id = ? LIMIT 1;", (camp_id,))
+        if cursor.fetchone():
+            raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains screening history. Archive the camp instead.")
+        cursor.execute("DELETE FROM camp_members WHERE camp_id = ?;", (camp_id,))
         cursor.execute("DELETE FROM camps WHERE id = ?;", (camp_id,))
         conn.commit()
         return cursor.rowcount > 0
+
+def archive_camp(camp_id: str, is_archived: bool = True, db_path: str = DEFAULT_DB_PATH) -> bool:
+    """Archive or unarchive a camp."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.archive_camp(camp_id, is_archived)
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE camps SET is_archived = ?, updated_at = ? WHERE id = ?;",
+                       (1 if is_archived else 0, datetime.now(timezone.utc).isoformat(), camp_id))
+        conn.commit()
+        return cursor.rowcount > 0
+
+def get_camp_by_code(code: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
+    """Resolve camp by 11-char camp code (e.g. CAMP-XXXXXX)."""
+    clean_code = (code or "").strip().upper()
+    if not clean_code:
+        return None
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_camp_by_code(clean_code)
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM camps WHERE camp_code = ? LIMIT 1;", (clean_code,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return get_camp_by_id(row["id"], db_path)
+
+def join_camp_by_code(
+    code: str,
+    doctor_id: str,
+    user_role: str = "worker",
+    user_community_id: Optional[str] = None,
+    is_verified: bool = True,
+    db_path: str = DEFAULT_DB_PATH
+) -> Dict[str, Any]:
+    """Atomic camp joining via camp code with worker validation."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.join_camp_by_code(
+            camp_code=code,
+            user_id=doctor_id,
+            user_role=user_role,
+            user_community_id=user_community_id,
+            is_verified=is_verified
+        )
+
+    if not is_verified:
+        raise PermissionError("EMAIL_NOT_VERIFIED: Verified email required to join a camp")
+    if user_role != "worker":
+        raise PermissionError("ROLE_INELIGIBLE: Only workers can join camps via camp code. Administrators inherit community-wide camp access.")
+
+    camp = get_camp_by_code(code, db_path)
+    if not camp:
+        raise LookupError("CAMP_NOT_FOUND: Invalid camp code")
+    if bool(camp.get("is_archived")):
+        raise PermissionError("CAMP_ARCHIVED: Cannot join an archived camp")
+    if user_community_id and camp.get("community_id") and user_community_id != camp.get("community_id"):
+        raise PermissionError("COMMUNITY_MISMATCH: Worker cannot join a camp outside their registered community")
+
+    camp_id = camp["id"]
+    now = datetime.now(timezone.utc).isoformat()
+    mid = f"cm_{secrets.token_hex(8)}"
+
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM camp_members WHERE camp_id = ? AND doctor_id = ? LIMIT 1;", (camp_id, doctor_id))
+        existing = cursor.fetchone()
+        if existing:
+            return {
+                "success": True,
+                "status": "ALREADY_MEMBER",
+                "camp_id": camp_id,
+                "camp_name": camp.get("name"),
+                "camp_code": camp.get("camp_code")
+            }
+        cursor.execute("INSERT INTO camp_members (id, camp_id, doctor_id, created_at) VALUES (?, ?, ?, ?);", (mid, camp_id, doctor_id, now))
+        conn.commit()
+    return {
+        "success": True,
+        "status": "JOINED",
+        "membership_id": mid,
+        "camp_id": camp_id,
+        "camp_name": camp.get("name"),
+        "camp_code": camp.get("camp_code")
+    }
+
+def list_worker_assigned_camps(doctor_id: str, community_id: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
+    """List only active camps that this specific worker is assigned to."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.list_worker_assigned_camps(doctor_id, community_id)
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT c.* FROM camps c
+            JOIN camp_members cm ON c.id = cm.camp_id
+            WHERE cm.doctor_id = ? AND (c.is_archived IS NULL OR c.is_archived = 0)
+            ORDER BY c.created_at DESC;
+        """, (doctor_id,))
+        rows = cursor.fetchall()
+        return [get_camp_by_id(r["id"], db_path) for r in rows if get_camp_by_id(r["id"], db_path)]
 
 # --- Record Queries ---
 
@@ -981,6 +1418,18 @@ def list_records(
     If page is specified (1-indexed), returns a paginated dict with total count.
     Otherwise returns a flat list for backward compatibility.
     """
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.list_records(
+            camp_id=camp_id,
+            status=status,
+            query=query,
+            scanned_by=scanned_by,
+            page=page,
+            limit=limit,
+            community_id=community_id,
+            org_id=org_id
+        )
     init_db(db_path)
     base_sql = """
         SELECT r.*, c.name AS camp_name 
@@ -1052,6 +1501,9 @@ def list_records(
 
 def get_record_by_id(record_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Fetch a single record by its stable ID, with multi-table and cloud fallback."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_record_by_id(record_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -1126,6 +1578,9 @@ def get_record_by_id(record_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional
 
 def get_adult_record_by_id(record_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Fetch a single adult record from the segregated adult_records table."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_adult_record_by_id(record_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -1142,6 +1597,9 @@ def get_adult_record_by_id(record_id: str, db_path: str = DEFAULT_DB_PATH) -> Op
 
 def get_paediatric_record_by_id(record_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Fetch a single paediatric record from the segregated paediatric_records table."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_paediatric_record_by_id(record_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -1564,6 +2022,9 @@ def link_record_files(
 
 def insert_record(record_data: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Insert a new record, routing to segregated adult_records or paediatric_records, and syncing records."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.insert_record(record_data)
     init_db(db_path)
     camp_id = ensure_camp_exists(record_data.get("camp_id"), record_data.get("community_id"), db_path)
     record_data["camp_id"] = camp_id
@@ -1683,6 +2144,9 @@ def insert_record(record_data: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -
 
 def update_record(record_id: str, update_data: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Generic record update for inline edits on any field."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.update_record(record_id, update_data)
     init_db(db_path)
     now = datetime.now(timezone.utc).isoformat()
     existing = get_record_by_id(record_id, db_path)
@@ -1694,13 +2158,46 @@ def update_record(record_id: str, update_data: Dict[str, Any], db_path: str = DE
     missing_json = json.dumps(missing)
     uncertain_json = json.dumps(uncertain)
     structured_json = json.dumps(update_data.get("structured_record")) if update_data.get("structured_record") is not None else None
+    paed_alerts_json = json.dumps(update_data["paediatric_alerts"]) if "paediatric_alerts" in update_data else None
+    clear_age = ("age" in update_data and update_data["age"] is None)
 
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
-        cursor.execute("""
+        age_clause = "age = NULL," if clear_age else "age = COALESCE(?, age),"
+        params = [
+            update_data.get("person_name"),
+        ]
+        if not clear_age:
+            params.append(update_data.get("age"))
+        params.extend([
+            update_data.get("gender"),
+            update_data.get("height"),
+            update_data.get("weight"),
+            update_data.get("blood_pressure"),
+            update_data.get("examination_details"),
+            update_data.get("referral_details"),
+            missing_json if "missing_fields" in update_data else None,
+            uncertain_json if "uncertain_fields" in update_data else None,
+            update_data.get("extraction_notes"),
+            structured_json,
+            paed_alerts_json,
+            update_data.get("status"),
+            update_data.get("reviewer_notes"),
+            update_data.get("reviewed_by"),
+            update_data.get("reviewed_at"),
+            update_data.get("scanned_by"),
+            update_data.get("page1_preview"),
+            update_data.get("page2_preview"),
+            update_data.get("template_id"),
+            update_data.get("template_version"),
+            update_data.get("form_family"),
+            now,
+            record_id,
+        ])
+        cursor.execute(f"""
             UPDATE records SET
                 person_name = COALESCE(?, person_name),
-                age = COALESCE(?, age),
+                {age_clause}
                 gender = COALESCE(?, gender),
                 height = COALESCE(?, height),
                 weight = COALESCE(?, weight),
@@ -1711,6 +2208,7 @@ def update_record(record_id: str, update_data: Dict[str, Any], db_path: str = DE
                 uncertain_fields = COALESCE(?, uncertain_fields),
                 extraction_notes = COALESCE(?, extraction_notes),
                 structured_record = COALESCE(?, structured_record),
+                paediatric_alerts = COALESCE(?, paediatric_alerts),
                 status = COALESCE(?, status),
                 reviewer_notes = COALESCE(?, reviewer_notes),
                 reviewed_by = COALESCE(?, reviewed_by),
@@ -1723,32 +2221,7 @@ def update_record(record_id: str, update_data: Dict[str, Any], db_path: str = DE
                 form_family = COALESCE(?, form_family),
                 updated_at = ?
             WHERE id = ?;
-        """, (
-            update_data.get("person_name"),
-            update_data.get("age"),
-            update_data.get("gender"),
-            update_data.get("height"),
-            update_data.get("weight"),
-            update_data.get("blood_pressure"),
-            update_data.get("examination_details"),
-            update_data.get("referral_details"),
-            missing_json if "missing_fields" in update_data else None,
-            uncertain_json if "uncertain_fields" in update_data else None,
-            update_data.get("extraction_notes"),
-            structured_json,
-            update_data.get("status"),
-            update_data.get("reviewer_notes"),
-            update_data.get("reviewed_by"),
-            update_data.get("reviewed_at"),
-            update_data.get("scanned_by"),
-            update_data.get("page1_preview"),
-            update_data.get("page2_preview"),
-            update_data.get("template_id"),
-            update_data.get("template_version"),
-            update_data.get("form_family"),
-            now,
-            record_id
-        ))
+        """, tuple(params))
         if "page1_preview" in update_data or "page2_preview" in update_data:
             link_record_files(
                 record_id=record_id,
@@ -1766,6 +2239,9 @@ def update_reviewed_record(record_id: str, update_data: Dict[str, Any], reviewer
     """Update fields and set status to 'reviewed' upon explicit doctor/staff review.
     Logs field-level changes into edit_history and bumps concurrency version.
     """
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.update_reviewed_record(record_id, update_data, reviewer)
     init_db(db_path)
     now = datetime.now(timezone.utc).isoformat()
     existing = get_record_by_id(record_id, db_path)
@@ -1957,10 +2433,16 @@ def erase_patient_record(record_id: str, db_path: str = DEFAULT_DB_PATH) -> bool
 
 def delete_record(record_id: str, db_path: str = DEFAULT_DB_PATH) -> bool:
     """Permanently delete a single patient intake record."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.delete_record(record_id)
     return erase_patient_record(record_id, db_path)
 
 def get_overall_stats(db_path: str = DEFAULT_DB_PATH) -> Dict[str, int]:
     """Return system-wide totals directly from database queries."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_overall_stats()
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -1986,6 +2468,9 @@ def get_overall_stats(db_path: str = DEFAULT_DB_PATH) -> Dict[str, int]:
 
 def get_camp_analytics(camp_id: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Compute aggregate analytics for charts and clinical dashboard."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_camp_analytics(camp_id=camp_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -2181,8 +2666,22 @@ def get_camp_analytics(camp_id: Optional[str] = None, db_path: str = DEFAULT_DB_
 
 # --- Community (Organization / Workspace) Management ---
 
-def create_community(name: str, creator_name: str, creator_email: str, code: Optional[str] = None, expires_in_days: int = 30, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def create_community(name: str, creator_name: str, creator_email: str, code: Optional[str] = None, expires_in_days: int = 30, db_path: str = DEFAULT_DB_PATH, community_id: Optional[str] = None, **kwargs) -> Dict[str, Any]:
     """Build a new medical outreach community with a unique, non-guessable invite code."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        now_dt = datetime.now(timezone.utc)
+        clean_code = code.strip() if code and code.strip() else secrets.token_urlsafe(12)
+        cid = community_id or f"comm_{secrets.token_hex(4)}"
+        return postgres_service.create_community({
+            "id": cid,
+            "name": name.strip(),
+            "creator_name": creator_name.strip(),
+            "creator_email": creator_email.strip().lower(),
+            "code": clean_code,
+            "expires_at": (now_dt + timedelta(days=expires_in_days)).isoformat(),
+            **kwargs
+        })
     init_db(db_path)
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
@@ -2200,7 +2699,7 @@ def create_community(name: str, creator_name: str, creator_email: str, code: Opt
     else:
         comm_code = secrets.token_urlsafe(12)
         
-    comm_id = f"comm_{secrets.token_hex(4)}"
+    comm_id = community_id or f"comm_{secrets.token_hex(4)}"
     
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -2209,9 +2708,9 @@ def create_community(name: str, creator_name: str, creator_email: str, code: Opt
             VALUES (?, ?, ?, ?, ?, ?, ?);
         """, (comm_id, clean_name, comm_code, creator_name.strip(), creator_email.strip().lower(), now, expires_at))
         
-        # Also register / update creator doctor with admin role in this community
+        # Also register / update creator with community_admin role in this community
         cursor.execute("""
-            UPDATE doctors SET community_id = ?, community_code = ?, community_role = 'admin'
+            UPDATE doctors SET community_id = ?, community_code = ?, community_role = 'community_admin'
             WHERE LOWER(email) = ?;
         """, (comm_id, comm_code, creator_email.strip().lower()))
         conn.commit()
@@ -2228,6 +2727,9 @@ def create_community(name: str, creator_name: str, creator_email: str, code: Opt
 
 def get_community_by_code(code: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Retrieve community by its invite code, validating expiry."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_community_by_code(code)
     init_db(db_path)
     if not code:
         return None
@@ -2251,6 +2753,9 @@ def get_community_by_code(code: str, db_path: str = DEFAULT_DB_PATH) -> Optional
 
 def get_community_by_id(community_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Retrieve community by its ID."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_community_by_id(community_id)
     init_db(db_path)
     if not community_id:
         return None
@@ -2350,6 +2855,9 @@ def get_or_create_doctor(email: str, full_name: str, specialization: str = "Gene
 
 def get_doctor_profile(doctor_id_or_email: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Retrieve doctor details with clinical activity stats and community details."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_doctor_profile(doctor_id_or_email)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -2506,28 +3014,31 @@ def check_duplicate_record(camp_id: str, person_name: str, phone: Optional[str] 
 
 # --- Tokenized Invites Management ---
 
-def create_invite(community_id: str, email: Optional[str] = None, role: str = "doctor", expires_hours: int = 72, created_by: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def create_invite(community_id: str, email: Optional[str] = None, role: str = "worker", expires_hours: int = 72, created_by: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Generate a single-use or time-bound invite token for onboarding healthcare staff."""
     init_db(db_path)
+    clean_role = (role or "worker").strip().lower()
+    if clean_role not in ("community_admin", "worker"):
+        clean_role = "worker"
     now = datetime.now(timezone.utc)
     from datetime import timedelta
     expires_at = (now + timedelta(hours=expires_hours)).isoformat()
     inv_id = f"inv_{os.urandom(4).hex()}"
-    prefix = role.upper()[:3]
+    prefix = "ADM" if clean_role == "community_admin" else "WRK"
     code = f"INV-{prefix}-{os.urandom(3).hex().upper()}"
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO invites (id, code, community_id, email, role, expires_at, is_revoked, created_by, created_at)
             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?);
-        """, (inv_id, code, community_id, email.strip().lower() if email else None, role, expires_at, created_by, now.isoformat()))
+        """, (inv_id, code, community_id, email.strip().lower() if email else None, clean_role, expires_at, created_by, now.isoformat()))
         conn.commit()
     return {
         "id": inv_id,
         "code": code,
         "community_id": community_id,
         "email": email,
-        "role": role,
+        "role": clean_role,
         "expires_at": expires_at,
         "created_at": now.isoformat()
     }
@@ -2596,29 +3107,12 @@ def get_admin_billing(db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
         "quota_used": total_scanned,
         "quota_total": quota_total,
         "quota_pct": min(100.0, round((total_scanned / max(1, quota_total)) * 100, 1)),
-        "est_groq_cost_usd": round(cost_usd, 3),
-        "est_groq_cost_inr": round(cost_inr, 2),
+        "est_claude_cost_usd": round(cost_usd, 3),
+        "est_claude_cost_inr": round(cost_inr, 2),
         "accuracy_rate": accuracy_rate,
         "rescan_rate": rescan_rate,
         "days_remaining_in_cycle": 24
     }
-
-def purchase_credits(credits: int = 1000, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
-    """Add quota credits to health camp organization."""
-    init_db(db_path)
-    now = datetime.now(timezone.utc).isoformat()
-    with get_db_connection(db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT value FROM app_settings WHERE key = 'plan_quota';")
-        row = cursor.fetchone()
-        current = int(row["value"]) if row else 2500
-        new_quota = current + credits
-        cursor.execute("""
-            INSERT INTO app_settings (key, value, updated_at) VALUES ('plan_quota', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?;
-        """, (str(new_quota), now, str(new_quota), now))
-        conn.commit()
-    return {"success": True, "added_credits": credits, "new_quota": new_quota, "message": f"Successfully purchased {credits} form credits!"}
 
 def _format_record_row(row: sqlite3.Row) -> Dict[str, Any]:
     """Helper to convert sqlite Row to JSON-serializable dictionary.
@@ -2759,6 +3253,18 @@ def reserve_paper(
     Works atomically in SQLite and Postgres via conditional UPDATE.
     Returns: (success: bool, status_code: str, papers_left: int).
     """
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        out = postgres_service.reserve_paper(
+            community_id=org_id,
+            org_id=org_id,
+            request_id=record_id or f"req_{datetime.now(timezone.utc).timestamp()}",
+            request_fingerprint=record_id or "default",
+            img_hash="",
+            worker_id="backend",
+            record_id=record_id,
+        )
+        return bool(out.get("reserved")), str(out.get("status_code") or "limit_reached"), int(out.get("papers_left") or 0)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -2849,6 +3355,9 @@ def release_paper(
     """Give the paper back when an AI read fails or is a free re-scan.
     Decrements papers_used and logs a 'release' row. Failed reads are free.
     """
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.release_paper(community_id=org_id, org_id=org_id, record_id=record_id, reason=reason)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -2909,17 +3418,7 @@ def log_usage_ledger(
     if not provider and "provider" in kwargs:
         provider = kwargs["provider"]
     if not provider:
-        m = (model or "").lower()
-        if "claude" in m or "anthropic" in m:
-            provider = "claude"
-        elif "gemini" in m:
-            provider = "gemini"
-        elif "groq" in m or "llama" in m:
-            provider = "groq"
-        elif "meta" in m or "nvidia" in m:
-            provider = "nvidia"
-        else:
-            provider = os.getenv("AI_PROVIDER", "gemini").strip().lower()
+        provider = "claude"
 
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -3162,6 +3661,9 @@ def approve_record(
     Stores approved_by and approved_at.
     Marks paper billed with an 'approve' row in usage_ledger.
     """
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.approve_record(record_id=record_id, approved_by=approved_by, org_id=org_id)
     init_db(db_path)
     rec = get_record_by_id(record_id, db_path)
     if not rec:
@@ -3179,6 +3681,12 @@ def approve_record(
             pass
     if not rec:
         return False, None, "Record not found"
+
+    if rec.get("status") == "approved":
+        return True, rec, None
+
+    if rec.get("reconciliation_hold"):
+        return False, rec, "reconciliation_hold"
 
     # Consent Gating Lock: Enforce hard block preventing doctor approval if consent is withheld or marked 'No'
     consent_given = rec.get("consent_given")
@@ -3244,6 +3752,9 @@ def release_expired_reservations(expiry_days: int = 7, db_path: str = DEFAULT_DB
     """Scheduled job: releases papers reserved but not approved after RESERVATION_EXPIRY_DAYS (default 7).
     Decrements papers_used and logs an 'expired_release' row in usage_ledger.
     """
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.release_expired_reservations(expiry_days=expiry_days)
     init_db(db_path)
     cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=expiry_days)).isoformat()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -3264,10 +3775,10 @@ def release_expired_reservations(expiry_days: int = 7, db_path: str = DEFAULT_DB
             rec_id = res["record_id"]
             org_id = res["org_id"]
 
-            # Check if this record was already settled (approved or released)
+            # Check if this record was already settled (approved or released) or is held pending reconciliation
             cursor.execute("""
                 SELECT COUNT(*) AS cnt FROM usage_ledger
-                WHERE record_id = ? AND action IN ('approve', 'release', 'expired_release');
+                WHERE record_id = ? AND action IN ('approve', 'release', 'expired_release', 'uncertain_hold', 'reconcile_settle', 'reconcile_release');
             """, (rec_id,))
             if cursor.fetchone()["cnt"] > 0:
                 continue
@@ -3296,6 +3807,112 @@ def release_expired_reservations(expiry_days: int = 7, db_path: str = DEFAULT_DB
 
         conn.commit()
     return released_count
+
+
+def has_held_reservation(record_id: str, org_id: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> bool:
+    """Return True if record_id has an unresolved uncertain/held reservation."""
+    if not record_id:
+        return False
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.has_held_reservation_for_record(record_id, org_id=org_id)
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT MAX(id) AS max_hold FROM usage_ledger WHERE record_id = ? AND action = 'uncertain_hold';",
+            (record_id,),
+        )
+        row = cursor.fetchone()
+        max_hold = row["max_hold"] if row else None
+        if not max_hold:
+            return False
+        cursor.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM usage_ledger
+            WHERE record_id = ? AND id > ?
+              AND action IN ('reconcile_settle', 'reconcile_release', 'release', 'approve');
+            """,
+            (record_id, max_hold),
+        )
+        return cursor.fetchone()["cnt"] == 0
+
+
+def list_held_reservations(org_id: str, db_path: str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
+    """List unresolved uncertain/held reservations for an org without any PHI."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.list_held_reservations(org_id)
+    init_db(db_path)
+    now_dt = datetime.now(timezone.utc)
+    items: List[Dict[str, Any]] = []
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT h.id, h.record_id, h.created_at
+            FROM usage_ledger h
+            WHERE h.org_id = ? AND h.action = 'uncertain_hold'
+              AND NOT EXISTS (
+                  SELECT 1 FROM usage_ledger r
+                  WHERE r.record_id = h.record_id AND r.id > h.id
+                    AND r.action IN ('reconcile_settle', 'reconcile_release', 'release', 'approve')
+              )
+            ORDER BY h.id DESC;
+            """,
+            (org_id,),
+        )
+        for row in cursor.fetchall():
+            created_at = row["created_at"]
+            age_seconds = None
+            if created_at:
+                try:
+                    dt = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+                    age_seconds = max(0, int((now_dt - dt).total_seconds()))
+                except Exception:
+                    age_seconds = None
+            items.append({
+                "reservation_id": row["record_id"] or f"hold_{row['id']}",
+                "record_id": row["record_id"],
+                "state": "outcome_unknown",
+                "age_seconds": age_seconds,
+                "created_at": created_at,
+            })
+    return items
+
+
+def reconcile_sqlite_held_reservation(
+    reservation_id: str,
+    org_id: str,
+    admin_user_id: str,
+    decision: str,
+    reason: str = "admin_reconciliation",
+    evidence_ref: str = "",
+    db_path: str = DEFAULT_DB_PATH,
+) -> str:
+    """Reconcile a held reservation in SQLite mode (settle or release) with who/when recorded."""
+    init_db(db_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if decision == "release":
+        with get_db_connection(db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                UPDATE orgs
+                SET papers_used = CASE WHEN papers_used > 0 THEN papers_used - 1 ELSE 0 END
+                WHERE id = ?;
+                """,
+                (org_id,),
+            )
+            conn.commit()
+    log_usage_ledger(
+        org_id=org_id,
+        record_id=reservation_id,
+        action=f"reconcile_{decision}",
+        notes=f"reconciled_by={admin_user_id};reconciled_at={now_iso};reason={reason};evidence_ref={evidence_ref}",
+        db_path=db_path,
+    )
+    return "reconciled_released" if decision == "release" else "reconciled_settled"
 
 
 def process_monthly_rollover(org_id: str, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
@@ -3329,345 +3946,6 @@ def process_monthly_rollover(org_id: str, db_path: str = DEFAULT_DB_PATH) -> Dic
 
         cursor.execute("SELECT * FROM orgs WHERE id = ?;", (org_id,))
         return dict(cursor.fetchone())
-
-
-# ---------------------------------------------------------------------------
-# Phase 4: Razorpay, Idempotent Credits & Sequential GST Invoices
-# ---------------------------------------------------------------------------
-
-INVOICES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "invoices")
-os.makedirs(INVOICES_DIR, exist_ok=True)
-
-
-def get_next_invoice_number(db_path: str = DEFAULT_DB_PATH) -> str:
-    """Generate sequential invoice number: e.g. INV-2026-0001, INV-2026-0002."""
-    init_db(db_path)
-    year = datetime.now(timezone.utc).year
-    prefix = f"INV-{year}-"
-    with get_db_connection(db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT number FROM invoices
-            WHERE number LIKE ?
-            ORDER BY id DESC LIMIT 1;
-        """, (f"{prefix}%",))
-        row = cursor.fetchone()
-        if not row:
-            return f"{prefix}0001"
-        last_num_str = row["number"].replace(prefix, "")
-        try:
-            next_idx = int(last_num_str) + 1
-        except ValueError:
-            next_idx = 1
-        return f"{prefix}{next_idx:04d}"
-
-
-def generate_invoice_pdf(invoice_data: Dict[str, Any], output_path: str) -> str:
-    """Generate a compliant, professional GST Tax Invoice PDF using ReportLab."""
-    try:
-        from reportlab.lib.pagesizes import letter
-        from reportlab.lib import colors
-        from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        REPORTLAB_AVAILABLE = True
-    except ImportError:
-        REPORTLAB_AVAILABLE = False
-
-    if not REPORTLAB_AVAILABLE:
-        # Minimal valid PDF file fallback if reportlab is not installed
-        pdf_content = (
-            b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-            b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-            b"3 0 obj<</Type/Page/MediaBox[0 0 612 792]/Parent 2 0 R/Resources<<>>>>endobj\n"
-            b"xref\n0 4\n0000000000 65535 f \n0000000010 00000 n \n0000000053 00000 n \n0000000102 00000 n \n"
-            b"trailer<</Size 4/Root 1 0 R>>\nstartxref\n178\n%%EOF\n"
-        )
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        with open(output_path, "wb") as f:
-            f.write(pdf_content)
-        return output_path
-
-    doc = SimpleDocTemplate(
-        output_path,
-        pagesize=letter,
-        rightMargin=36,
-        leftMargin=36,
-        topMargin=36,
-        bottomMargin=36
-    )
-
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "InvTitle",
-        parent=styles["Normal"],
-        fontSize=20,
-        leading=24,
-        textColor=colors.HexColor("#0F172A"),
-        fontName="Helvetica-Bold"
-    )
-    h2_style = ParagraphStyle(
-        "InvH2",
-        parent=styles["Normal"],
-        fontSize=11,
-        leading=14,
-        textColor=colors.HexColor("#334155"),
-        fontName="Helvetica-Bold"
-    )
-    body_style = ParagraphStyle(
-        "InvBody",
-        parent=styles["Normal"],
-        fontSize=9,
-        leading=13,
-        textColor=colors.HexColor("#475569")
-    )
-    bold_style = ParagraphStyle(
-        "InvBold",
-        parent=styles["Normal"],
-        fontSize=9,
-        leading=13,
-        textColor=colors.HexColor("#0F172A"),
-        fontName="Helvetica-Bold"
-    )
-
-    story = []
-
-    # Title & Invoice Header
-    inv_number = invoice_data.get("number", "INV-2026-0001")
-    created_at = invoice_data.get("created_at", datetime.now(timezone.utc).strftime("%d %b %Y"))
-    if "T" in created_at:
-        try:
-            created_at = datetime.fromisoformat(created_at).strftime("%d %b %Y")
-        except Exception as e:
-            logger.debug("Failed to parse invoice date '%s': %s", created_at, e)
-
-    header_table = Table([
-        [Paragraph("TAX INVOICE", title_style), Paragraph(f"<b>Invoice #:</b> {inv_number}<br/><b>Date:</b> {created_at}<br/><b>Status:</b> PAID", body_style)]
-    ], colWidths=[340, 200])
-    header_table.setStyle(TableStyle([
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
-    ]))
-    story.append(header_table)
-    story.append(Spacer(1, 16))
-
-    # Seller & Buyer Info Table
-    supplier_info = """<b>Supplier:</b><br/>
-    <b>Ink 2 Insights Private Limited</b><br/>
-    No. 42, Healthtech Corridor, Guindy<br/>
-    Chennai, Tamil Nadu - 600032<br/>
-    <b>GSTIN:</b> 33AAAAA0000A1Z5<br/>
-    State: Tamil Nadu (Code 33)
-    """
-
-    org_name = invoice_data.get("org_name", "Medical Camp Client")
-    org_id = invoice_data.get("org_id", "org_default")
-    customer_info = f"""<b>Billed To:</b><br/>
-    <b>{org_name}</b><br/>
-    Organization ID: {org_id}<br/>
-    State: Tamil Nadu (Code 33)<br/>
-    Place of Supply: Tamil Nadu
-    """
-
-    meta_table = Table([
-        [Paragraph(supplier_info, body_style), Paragraph(customer_info, body_style)]
-    ], colWidths=[270, 270])
-    meta_table.setStyle(TableStyle([
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
-        ('BOX', (0, 0), (-1, -1), 1, colors.HexColor("#E2E8F0")),
-        ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#E2E8F0")),
-        ('TOPPADDING', (0, 0), (-1, -1), 8),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
-        ('LEFTPADDING', (0, 0), (-1, -1), 10),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 10),
-    ]))
-    story.append(meta_table)
-    story.append(Spacer(1, 16))
-
-    # Items Table
-    papers = invoice_data.get("papers", 1000)
-    base_amount = float(invoice_data.get("amount_rs", 5000.0))
-    gst_amount = float(invoice_data.get("gst_rs", 900.0))
-    total_amount = base_amount + gst_amount
-    cgst = round(gst_amount / 2.0, 2)
-    sgst = round(gst_amount / 2.0, 2)
-    rate_per_paper = round(base_amount / papers, 2) if papers > 0 else 5.0
-
-    items_data = [
-        [
-            Paragraph("<b>#</b>", bold_style),
-            Paragraph("<b>Description</b>", bold_style),
-            Paragraph("<b>HSN/SAC</b>", bold_style),
-            Paragraph("<b>Qty</b>", bold_style),
-            Paragraph("<b>Rate (₹)</b>", bold_style),
-            Paragraph("<b>Amount (₹)</b>", bold_style)
-        ],
-        [
-            Paragraph("1", body_style),
-            Paragraph(f"AI Document Scan Add-on Pack ({papers:,} papers)", body_style),
-            Paragraph("998313", body_style),
-            Paragraph(f"{papers:,}", body_style),
-            Paragraph(f"₹{rate_per_paper:.2f}", body_style),
-            Paragraph(f"₹{base_amount:,.2f}", body_style)
-        ],
-        ["", "", "", "", Paragraph("<b>Taxable Subtotal</b>", bold_style), Paragraph(f"₹{base_amount:,.2f}", bold_style)],
-        ["", "", "", "", Paragraph("CGST (9.0%)", body_style), Paragraph(f"₹{cgst:,.2f}", body_style)],
-        ["", "", "", "", Paragraph("SGST (9.0%)", body_style), Paragraph(f"₹{sgst:,.2f}", body_style)],
-        ["", "", "", "", Paragraph("<b>Total (INR)</b>", bold_style), Paragraph(f"<b>₹{total_amount:,.2f}</b>", bold_style)]
-    ]
-
-    items_table = Table(items_data, colWidths=[25, 235, 60, 50, 70, 100])
-    items_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#F1F5F9")),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('ALIGN', (3, 0), (-1, -1), 'RIGHT'),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('LINEBELOW', (0, 0), (-1, 0), 1, colors.HexColor("#CBD5E1")),
-        ('LINEBELOW', (0, 1), (-1, 1), 0.5, colors.HexColor("#E2E8F0")),
-        ('LINEABOVE', (4, 2), (-1, 2), 1, colors.HexColor("#CBD5E1")),
-        ('LINEBELOW', (4, 5), (-1, 5), 1.5, colors.HexColor("#0F172A")),
-        ('TOPPADDING', (0, 0), (-1, -1), 6),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-    ]))
-    story.append(items_table)
-    story.append(Spacer(1, 20))
-
-    # Payment Reference Note
-    payment_id = invoice_data.get("payment_id", "pay_verified")
-    pay_note = f"<b>Payment Method:</b> Razorpay Online Payment &nbsp;|&nbsp; <b>Payment ID:</b> {payment_id} &nbsp;|&nbsp; <b>Status:</b> Fully Paid"
-    story.append(Paragraph(pay_note, body_style))
-    story.append(Spacer(1, 24))
-
-    # Declaration
-    disclaimer = "This is a computer-generated Tax Invoice and requires no physical or digital signature under the Information Technology Act. All disputes subject to Chennai jurisdiction."
-    story.append(Paragraph(f"<font color='#94A3B8'>{disclaimer}</font>", body_style))
-
-    doc.build(story)
-    return output_path
-
-
-def verify_razorpay_signature(order_id: str, payment_id: str, signature: str, secret: Optional[str] = None) -> bool:
-    """Verify Razorpay payment signature using HMAC-SHA256."""
-    key_secret = secret or os.getenv("RAZORPAY_KEY_SECRET", "mock_razorpay_secret")
-    msg = f"{order_id}|{payment_id}".encode("utf-8")
-    expected = hmac.new(key_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
-
-
-def verify_razorpay_webhook_signature(body_bytes: bytes, signature: str, webhook_secret: Optional[str] = None) -> bool:
-    """Verify Razorpay webhook signature header X-Razorpay-Signature."""
-    secret = webhook_secret or os.getenv("RAZORPAY_WEBHOOK_SECRET", "mock_webhook_secret")
-    expected = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
-
-
-def process_successful_payment(
-    org_id: str,
-    payment_id: str,
-    papers: int,
-    amount_rs: float,
-    gst_rs: float,
-    db_path: str = DEFAULT_DB_PATH
-) -> Tuple[bool, Dict[str, Any]]:
-    """Idempotently credit add-on papers, record payment, and generate sequential GST invoice."""
-    init_db(db_path)
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    with get_db_connection(db_path) as conn:
-        cursor = conn.cursor()
-
-        # Idempotency check: duplicate webhook delivery must never double credit
-        cursor.execute("SELECT * FROM payments WHERE razorpay_payment_id = ?;", (payment_id,))
-        existing = cursor.fetchone()
-        if existing:
-            cursor.execute("SELECT * FROM invoices WHERE org_id = ? ORDER BY id DESC LIMIT 1;", (org_id,))
-            inv = cursor.fetchone()
-            return True, {
-                "idempotent": True,
-                "already_credited": True,
-                "payment_id": payment_id,
-                "papers_added": 0,
-                "invoice_number": inv["number"] if inv else None
-            }
-
-        # Record payment
-        cursor.execute("""
-            INSERT INTO payments (org_id, razorpay_payment_id, papers, amount_rs, gst_rs, status, created_at)
-            VALUES (?, ?, ?, ?, ?, 'captured', ?);
-        """, (org_id, payment_id, papers, amount_rs, gst_rs, now_iso))
-
-        # Credit addon_papers to org
-        cursor.execute("""
-            UPDATE orgs
-            SET addon_papers = addon_papers + ?
-            WHERE id = ?;
-        """, (papers, org_id))
-
-        # Generate sequential invoice number
-        inv_number = get_next_invoice_number(db_path)
-        pdf_filename = f"{inv_number}.pdf"
-        pdf_path = os.path.join(INVOICES_DIR, pdf_filename)
-
-        cursor.execute("SELECT name FROM orgs WHERE id = ?;", (org_id,))
-        org_row = cursor.fetchone()
-        org_name = org_row["name"] if org_row else "Organization"
-
-        # Generate PDF
-        inv_data = {
-            "number": inv_number,
-            "org_id": org_id,
-            "org_name": org_name,
-            "papers": papers,
-            "amount_rs": amount_rs,
-            "gst_rs": gst_rs,
-            "payment_id": payment_id,
-            "created_at": now_iso
-        }
-        generate_invoice_pdf(inv_data, pdf_path)
-
-        # Record invoice in database
-        period = datetime.now(timezone.utc).strftime("%B %Y")
-        cursor.execute("""
-            INSERT INTO invoices (org_id, number, period, amount_rs, gst_rs, status, pdf_path, created_at)
-            VALUES (?, ?, ?, ?, ?, 'paid', ?, ?);
-        """, (org_id, inv_number, period, amount_rs, gst_rs, pdf_path, now_iso))
-
-        conn.commit()
-
-        return True, {
-            "idempotent": False,
-            "already_credited": False,
-            "payment_id": payment_id,
-            "papers_added": papers,
-            "invoice_number": inv_number,
-            "pdf_path": pdf_path
-        }
-
-
-def get_invoices_for_org(org_id: str = "org_default", db_path: str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
-    """Return all invoices generated for an organization."""
-    init_db(db_path)
-    with get_db_connection(db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT * FROM invoices
-            WHERE org_id = ?
-            ORDER BY id DESC;
-        """, (org_id,))
-        return [dict(r) for r in cursor.fetchall()]
-
-
-def get_invoice_by_id_or_number(identifier: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
-    """Retrieve invoice row by ID or invoice number."""
-    init_db(db_path)
-    with get_db_connection(db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT * FROM invoices
-            WHERE id = ? OR number = ?;
-        """, (identifier, identifier))
-        row = cursor.fetchone()
-        return dict(row) if row else None
 
 
 def generate_patient_referral_pdf(record_data: Dict[str, Any], output_path: str) -> str:
@@ -4210,6 +4488,21 @@ def save_private_file(
 
     file_id = f"file_{secrets.token_hex(12)}"
     now = datetime.now(timezone.utc).isoformat()
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        postgres_service.create_file_record({
+            "id": file_id,
+            "org_id": org_id,
+            "record_id": record_id,
+            "file_type": file_type,
+            "original_filename": filename,
+            "storage_path": storage_path,
+            "mime_type": mime_type,
+            "file_size": len(data),
+            "created_at": now
+        })
+        return file_id
+
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -4239,6 +4532,9 @@ def save_private_file(
 
 def get_file_by_id(file_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Retrieve file metadata by file ID."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_file_by_id(file_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -4282,30 +4578,36 @@ def generate_signed_file_token(file_id: str, org_id: str, expires_in_seconds: in
     exp = int((datetime.now(timezone.utc) + timedelta(seconds=expires_in_seconds)).timestamp())
     msg = f"{file_id}:{org_id}:{exp}"
     sig = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
-    payload = f"{org_id}:{exp}:{sig}"
+    payload = f"{file_id}:{org_id}:{exp}:{sig}"
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("utf-8").rstrip("=")
 
 
 def verify_signed_file_token(token: str, file_id: str) -> Tuple[bool, Optional[str]]:
-    """Verify short-lived signed token, returning (is_valid, org_id)."""
+    """Verify short-lived signed token, returning (is_valid, org_id_or_error_tag)."""
     try:
         secret = os.getenv("JWT_SECRET") or os.getenv("SUPABASE_JWT_SECRET") or "default_signed_file_secret"
         pad = len(token) % 4
         padded_token = token + ("=" * (4 - pad) if pad else "")
         raw = base64.urlsafe_b64decode(padded_token.encode("utf-8")).decode("utf-8")
         parts = raw.split(":")
-        if len(parts) != 3:
+        if len(parts) == 4:
+            tok_file_id, org_id, exp_str, sig = parts
+        elif len(parts) == 3:
+            tok_file_id = file_id
+            org_id, exp_str, sig = parts
+        else:
             return False, None
-        org_id, exp_str, sig = parts
         exp = int(exp_str)
         now = int(datetime.now(timezone.utc).timestamp())
         if now > exp:
             return False, None
-        expected_msg = f"{file_id}:{org_id}:{exp}"
+        expected_msg = f"{tok_file_id}:{org_id}:{exp}"
         expected_sig = hmac.new(secret.encode("utf-8"), expected_msg.encode("utf-8"), hashlib.sha256).hexdigest()
-        if hmac.compare_digest(sig, expected_sig):
-            return True, org_id
-        return False, None
+        if not hmac.compare_digest(sig, expected_sig):
+            return False, None
+        if tok_file_id != file_id:
+            return False, "FILE_MISMATCH"
+        return True, org_id
     except Exception:
         return False, None
 
@@ -4448,6 +4750,18 @@ def log_record_audit(
     db_path: str = DEFAULT_DB_PATH
 ) -> str:
     """Insert-only audit trail logging for record modifications, approvals, and flag resolution."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.log_record_audit(
+            record_id=record_id,
+            org_id=org_id,
+            user_id=user_id,
+            user_role=user_role,
+            action=action,
+            field_name=field_name,
+            old_value=old_value,
+            new_value=new_value
+        )
     init_db(db_path)
     entry_id = f"aud_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}"
     now = datetime.now(timezone.utc).isoformat()
@@ -4463,6 +4777,9 @@ def log_record_audit(
 
 def get_record_audit_log(record_id: str, db_path: str = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
     """Retrieve audit history for a record in chronological order."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.get_record_audit_log(record_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -4473,4 +4790,76 @@ def get_record_audit_log(record_id: str, db_path: str = DEFAULT_DB_PATH) -> List
             ORDER BY created_at ASC;
         """, (record_id,))
         return [dict(row) for row in cursor.fetchall()]
+
+get_record_audit_logs = get_record_audit_log
+
+
+def log_export_audit(
+    community_id: str,
+    user_id: str,
+    export_type: str,
+    export_scope: Dict[str, Any],
+    row_count: int,
+    camp_id: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    db_path: str = DEFAULT_DB_PATH
+) -> Tuple[bool, Optional[str]]:
+    """Log clinical data export into planned export_audit_log table.
+    
+    Fails closed: If export_audit_log table does not exist or insertion fails,
+    returns (False, error_message). Does NOT create the table in Python.
+    """
+    entry_id = f"exp_aud_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{secrets.token_hex(4)}"
+    now = datetime.now(timezone.utc).isoformat()
+    scope_str = json.dumps(export_scope) if isinstance(export_scope, (dict, list)) else str(export_scope or "{}")
+
+    # If Supabase is configured, attempt Supabase insertion
+    try:
+        from backend.services.supabase_service import supabase_service
+        if supabase_service.is_configured():
+            try:
+                from flask import g
+                user_email = getattr(g, "user_email", None) or (getattr(g, "current_user", {}).get("email") if isinstance(getattr(g, "current_user", None), dict) else None) or "admin@export.audit"
+                payload = {
+                    "id": entry_id,
+                    "org_id": community_id,
+                    "camp_id": camp_id,
+                    "user_id": user_id,
+                    "user_email": user_email,
+                    "export_type": export_type,
+                    "record_count": row_count,
+                    "ip_address": ip_address,
+                    "exported_at": now
+                }
+                res = supabase_service._session.post(
+                    f"{supabase_service.url}/rest/v1/export_audit_log",
+                    headers=supabase_service._headers(),
+                    json=payload,
+                    timeout=5
+                )
+                if res.status_code in (200, 201):
+                    return (True, None)
+                else:
+                    logger.error("Supabase export audit log insertion failed: %d %s", res.status_code, res.text)
+                    return (False, f"Supabase export_audit_log write failed: {res.status_code} {res.text}")
+            except Exception as sup_err:
+                logger.error("Supabase export audit log insertion failed: %s", sup_err)
+                return (False, f"Supabase export_audit_log write failed: {sup_err}")
+    except Exception:
+        pass
+
+    # SQLite insertion (fails closed if table does not exist)
+    try:
+        with get_db_connection(db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO export_audit_log (id, community_id, camp_id, user_id, export_type, export_scope, row_count, ip_address, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """, (entry_id, community_id, camp_id, user_id, export_type, scope_str, row_count, ip_address, now))
+            conn.commit()
+        return (True, None)
+    except Exception as e:
+        logger.error("Export audit logging failed (pending Migration 002 Part 4): %s", e)
+        return (False, f"export_audit_log write failed: {e}")
+
 

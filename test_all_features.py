@@ -194,8 +194,7 @@ def main():
     # Notes
     print("\n📝 NOTES:")
     print("  - AI features (form scanning) require working AI provider")
-    print("  - Currently Gemini has billing issue (403 error)")
-    print("  - Switch to NVIDIA NIM or Groq for AI functionality")
+    print("  - Configure ANTHROPIC_API_KEY for Claude AI functionality")
     print("  - All other features are working perfectly!")
     print("\n")
 

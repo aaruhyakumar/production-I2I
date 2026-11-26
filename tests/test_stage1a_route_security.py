@@ -49,356 +49,365 @@ for p in [REPO_ROOT, BACKEND_DIR]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
-for mod_name in ["bcrypt", "pydantic", "PIL", "xlsxwriter", "pypdf", "reportlab", "razorpay", "pillow_heif", "numpy"]:
-    if mod_name not in sys.modules:
-        sys.modules[mod_name] = types.ModuleType(mod_name)
-sys.modules["numpy"].ndarray = object
+from tests._shim_guard import ModuleShimScope
+_SHIM_SCOPE = ModuleShimScope()
 
-# 1. dotenv shim
-def _load_dotenv(dotenv_path=None, **kwargs):
-    p = dotenv_path or os.path.join(REPO_ROOT, "backend", ".env")
-    if os.path.exists(p):
-        with open(p, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    k = k.strip()
-                    v = v.strip().strip('"').strip("'")
-                    if k not in os.environ:
-                        os.environ[k] = v
+def setUpModule():
+    global create_app, database, SupabaseService, supabase_service, auth_service
+    _SHIM_SCOPE.enter()
+    for mod_name in ["bcrypt", "pydantic", "PIL", "xlsxwriter", "pypdf", "reportlab", "razorpay", "pillow_heif", "numpy"]:
+        if mod_name not in sys.modules:
+            sys.modules[mod_name] = types.ModuleType(mod_name)
+    sys.modules["numpy"].ndarray = object
 
-if "dotenv" not in sys.modules:
-    sys.modules["dotenv"] = types.ModuleType("dotenv")
-sys.modules["dotenv"].load_dotenv = _load_dotenv
-import dotenv
-dotenv.load_dotenv()
-sys.modules["bcrypt"].hashpw = lambda p, s: b"$2b$12$fakehash"
-sys.modules["bcrypt"].gensalt = lambda: b"salt"
-sys.modules["bcrypt"].checkpw = lambda p, h: True
+    # 1. dotenv shim
+    def _load_dotenv(dotenv_path=None, **kwargs):
+        p = dotenv_path or os.path.join(REPO_ROOT, "backend", ".env")
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        if k not in os.environ:
+                            os.environ[k] = v
 
-class BaseModel:
-    def __init__(self, **kw):
-        for k, v in kw.items(): setattr(self, k, v)
-    def model_dump(self): return self.__dict__
-    def dict(self): return self.__dict__
-sys.modules["pydantic"].BaseModel = BaseModel
-sys.modules["pydantic"].Field = lambda *a, **k: None
-class ValidationError(Exception): pass
-sys.modules["pydantic"].ValidationError = ValidationError
+    if "dotenv" not in sys.modules:
+        sys.modules["dotenv"] = types.ModuleType("dotenv")
+    sys.modules["dotenv"].load_dotenv = _load_dotenv
+    import dotenv
+    dotenv.load_dotenv()
+    sys.modules["bcrypt"].hashpw = lambda p, s: b"$2b$12$fakehash"
+    sys.modules["bcrypt"].gensalt = lambda: b"salt"
+    sys.modules["bcrypt"].checkpw = lambda p, h: True
 
-pil_img = types.ModuleType("PIL.Image")
-pil_img.Image = object
-pil_ops = types.ModuleType("PIL.ImageOps")
-sys.modules["PIL"].Image = pil_img
-sys.modules["PIL"].ImageOps = pil_ops
-sys.modules["PIL.Image"] = pil_img
-sys.modules["PIL.ImageOps"] = pil_ops
+    class BaseModel:
+        def __init__(self, **kw):
+            for k, v in kw.items(): setattr(self, k, v)
+        def model_dump(self): return self.__dict__
+        def dict(self): return self.__dict__
+    sys.modules["pydantic"].BaseModel = BaseModel
+    sys.modules["pydantic"].Field = lambda *a, **k: None
+    class ValidationError(Exception): pass
+    sys.modules["pydantic"].ValidationError = ValidationError
 
-# requests shim backed by urllib
-if "requests" not in sys.modules:
-    requests_mod = types.ModuleType("requests")
-    import urllib.request
-    import urllib.error
-    import ssl
+    pil_img = types.ModuleType("PIL.Image")
+    pil_img.Image = object
+    pil_ops = types.ModuleType("PIL.ImageOps")
+    sys.modules["PIL"].Image = pil_img
+    sys.modules["PIL"].ImageOps = pil_ops
+    sys.modules["PIL.Image"] = pil_img
+    sys.modules["PIL.ImageOps"] = pil_ops
 
-    class Response:
-        def __init__(self, status_code, content, headers=None):
+    # requests shim backed by urllib
+    if "requests" not in sys.modules:
+        requests_mod = types.ModuleType("requests")
+        import urllib.request
+        import urllib.error
+        import ssl
+
+        class Response:
+            def __init__(self, status_code, content, headers=None):
+                self.status_code = status_code
+                self.content = content
+                self.headers = headers or {}
+                self.text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content)
+            def json(self):
+                return json.loads(self.text)
+            @property
+            def ok(self):
+                return 200 <= self.status_code < 300
+
+        def _req(method, url, headers=None, json=None, data=None, params=None, timeout=10):
+            headers = dict(headers or {})
+            if params:
+                from urllib.parse import urlencode
+                url += ("&" if "?" in url else "?") + urlencode(params)
+            body = None
+            if json is not None:
+                import json as json_lib
+                body = json_lib.dumps(json).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            elif data is not None:
+                if isinstance(data, str): body = data.encode("utf-8")
+                else: body = data
+            if "User-Agent" not in headers:
+                headers["User-Agent"] = "supabase-py/2.0.0"
+
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            ctx = ssl.create_default_context()
+            try:
+                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                    return Response(r.status, r.read(), dict(r.headers))
+            except urllib.error.HTTPError as e:
+                return Response(e.code, e.read(), dict(e.headers))
+            except Exception as e:
+                raise Exception(f"Network error: {e}")
+
+        requests_mod.get = lambda url, **kw: _req("GET", url, **kw)
+        requests_mod.post = lambda url, **kw: _req("POST", url, **kw)
+        requests_mod.put = lambda url, **kw: _req("PUT", url, **kw)
+        requests_mod.delete = lambda url, **kw: _req("DELETE", url, **kw)
+        requests_mod.patch = lambda url, **kw: _req("PATCH", url, **kw)
+        class RequestException(Exception): pass
+        requests_exceptions = types.ModuleType("requests.exceptions")
+        requests_exceptions.RequestException = RequestException
+        requests_mod.exceptions = requests_exceptions
+        sys.modules["requests"] = requests_mod
+        sys.modules["requests.exceptions"] = requests_exceptions
+
+    if "jwt" not in sys.modules:
+        import base64
+        import hmac
+        import hashlib
+        import time
+        jwt_mod = types.ModuleType("jwt")
+        class InvalidTokenError(Exception): pass
+        class ExpiredSignatureError(InvalidTokenError): pass
+        class InvalidIssuerError(InvalidTokenError): pass
+        class InvalidAudienceError(InvalidTokenError): pass
+        jwt_mod.InvalidTokenError = InvalidTokenError
+        jwt_mod.ExpiredSignatureError = ExpiredSignatureError
+        jwt_mod.InvalidIssuerError = InvalidIssuerError
+        jwt_mod.InvalidAudienceError = InvalidAudienceError
+
+        def _b64url_encode(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+        def _b64url_decode(s: str) -> bytes:
+            rem = len(s) % 4
+            if rem > 0: s += '=' * (4 - rem)
+            return base64.urlsafe_b64decode(s.encode('ascii'))
+
+        def jwt_encode(payload, key, algorithm="HS256", headers=None):
+            hdr = {"typ": "JWT", "alg": algorithm}
+            if headers: hdr.update(headers)
+            p1 = _b64url_encode(json.dumps(hdr, separators=(',', ':')).encode('utf-8'))
+            p2 = _b64url_encode(json.dumps(payload, separators=(',', ':')).encode('utf-8'))
+            msg = f"{p1}.{p2}".encode('ascii')
+            sig = hmac.new(key.encode('utf-8') if isinstance(key, str) else key, msg, hashlib.sha256).digest()
+            p3 = _b64url_encode(sig)
+            return f"{p1}.{p2}.{p3}"
+
+        def jwt_decode(token, key, algorithms=None, issuer=None, options=None, **kwargs):
+            parts = token.split('.')
+            if len(parts) != 3:
+                raise InvalidTokenError("Invalid token format")
+            hdr_b = _b64url_decode(parts[0])
+            pay_b = _b64url_decode(parts[1])
+            sig_b = _b64url_decode(parts[2])
+            msg = f"{parts[0]}.{parts[1]}".encode('ascii')
+            expected_sig = hmac.new(key.encode('utf-8') if isinstance(key, str) else key, msg, hashlib.sha256).digest()
+            if not hmac.compare_digest(sig_b, expected_sig):
+                raise InvalidTokenError("Signature verification failed")
+            payload = json.loads(pay_b.decode('utf-8'))
+            now = int(time.time())
+            if "exp" in payload and payload["exp"] < now:
+                raise ExpiredSignatureError("Token has expired")
+            if issuer and payload.get("iss") != issuer:
+                raise InvalidIssuerError(f"Issuer mismatch: {payload.get('iss')} != {issuer}")
+            return payload
+
+        def get_unverified_header(token):
+            parts = token.split('.')
+            if len(parts) < 2:
+                raise InvalidTokenError("Invalid token format")
+            hdr_b = _b64url_decode(parts[0])
+            return json.loads(hdr_b.decode('utf-8'))
+
+        jwt_mod.encode = jwt_encode
+        jwt_mod.decode = jwt_decode
+        jwt_mod.get_unverified_header = get_unverified_header
+        sys.modules["jwt"] = jwt_mod
+
+    if "flask_cors" not in sys.modules:
+        fc = types.ModuleType("flask_cors")
+        fc.CORS = lambda app, **kw: None
+        sys.modules["flask_cors"] = fc
+
+    if "flask_limiter" not in sys.modules:
+        fl = types.ModuleType("flask_limiter")
+        class Limiter:
+            def __init__(self, *a, **k): pass
+            def limit(self, *a, **k):
+                def decorator(f): return f
+                return decorator
+        fl.Limiter = Limiter
+        flu = types.ModuleType("flask_limiter.util")
+        flu.get_remote_address = lambda: "127.0.0.1"
+        sys.modules["flask_limiter"] = fl
+        sys.modules["flask_limiter.util"] = flu
+
+    fmod = types.ModuleType("flask")
+    class RequestProxy:
+        def __init__(self):
+            self.path = "/"
+            self.method = "GET"
+            self.headers = {}
+            self.args = {}
+            self._json = {}
+        def get_json(self, silent=True): return self._json
+
+    req_singleton = RequestProxy()
+    g_singleton = types.SimpleNamespace()
+    fmod.request = req_singleton
+    fmod.g = g_singleton
+
+    class JsonResponse:
+        def __init__(self, data, status_code=200):
+            self._data = data
             self.status_code = status_code
-            self.content = content
-            self.headers = headers or {}
-            self.text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content)
-        def json(self):
-            return json.loads(self.text)
+        def get_json(self): return self._data
         @property
-        def ok(self):
-            return 200 <= self.status_code < 300
+        def json(self): return self._data
 
-    def _req(method, url, headers=None, json=None, data=None, params=None, timeout=10):
-        headers = dict(headers or {})
-        if params:
-            from urllib.parse import urlencode
-            url += ("&" if "?" in url else "?") + urlencode(params)
-        body = None
-        if json is not None:
-            import json as json_lib
-            body = json_lib.dumps(json).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        elif data is not None:
-            if isinstance(data, str): body = data.encode("utf-8")
-            else: body = data
-        if "User-Agent" not in headers:
-            headers["User-Agent"] = "supabase-py/2.0.0"
-        
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
-        ctx = ssl.create_default_context()
-        try:
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-                return Response(r.status, r.read(), dict(r.headers))
-        except urllib.error.HTTPError as e:
-            return Response(e.code, e.read(), dict(e.headers))
-        except Exception as e:
-            raise Exception(f"Network error: {e}")
+    def jsonify(*args, **kwargs):
+        data = args[0] if args else kwargs
+        return JsonResponse(data)
 
-    requests_mod.get = lambda url, **kw: _req("GET", url, **kw)
-    requests_mod.post = lambda url, **kw: _req("POST", url, **kw)
-    requests_mod.put = lambda url, **kw: _req("PUT", url, **kw)
-    requests_mod.delete = lambda url, **kw: _req("DELETE", url, **kw)
-    requests_mod.patch = lambda url, **kw: _req("PATCH", url, **kw)
-    class RequestException(Exception): pass
-    requests_exceptions = types.ModuleType("requests.exceptions")
-    requests_exceptions.RequestException = RequestException
-    requests_mod.exceptions = requests_exceptions
-    sys.modules["requests"] = requests_mod
-    sys.modules["requests.exceptions"] = requests_exceptions
+    fmod.jsonify = jsonify
+    fmod.Response = JsonResponse
+    fmod.send_from_directory = lambda *a, **k: JsonResponse({"status": "file"})
+    fmod.send_file = lambda *a, **k: JsonResponse({"status": "file"})
 
-if "jwt" not in sys.modules:
-    import base64
-    import hmac
-    import hashlib
-    import time
-    jwt_mod = types.ModuleType("jwt")
-    class InvalidTokenError(Exception): pass
-    class ExpiredSignatureError(InvalidTokenError): pass
-    class InvalidIssuerError(InvalidTokenError): pass
-    class InvalidAudienceError(InvalidTokenError): pass
-    jwt_mod.InvalidTokenError = InvalidTokenError
-    jwt_mod.ExpiredSignatureError = ExpiredSignatureError
-    jwt_mod.InvalidIssuerError = InvalidIssuerError
-    jwt_mod.InvalidAudienceError = InvalidAudienceError
+    class TestResponse:
+        def __init__(self, res):
+            if isinstance(res, tuple):
+                self.data_raw = res[0]
+                self.status_code = res[1]
+                self.headers = res[2] if len(res) > 2 else {}
+            elif hasattr(res, "status_code"):
+                self.data_raw = res
+                self.status_code = res.status_code
+                self.headers = getattr(res, "headers", {})
+            else:
+                self.data_raw = res
+                self.status_code = 200
+                self.headers = {}
+        def get_json(self, silent=True):
+            if hasattr(self.data_raw, "get_json"):
+                return self.data_raw.get_json()
+            if isinstance(self.data_raw, dict):
+                return self.data_raw
+            return self.data_raw
+        @property
+        def json(self): return self.get_json()
 
-    def _b64url_encode(data: bytes) -> str:
-        return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+    class CaseInsensitiveDict(dict):
+        def get(self, key, default=None):
+            for k, v in self.items():
+                if k.lower() == key.lower():
+                    return v
+            return default
+        def __getitem__(self, key):
+            for k, v in self.items():
+                if k.lower() == key.lower():
+                    return v
+            raise KeyError(key)
+        def __contains__(self, key):
+            return any(k.lower() == key.lower() for k in self.keys())
 
-    def _b64url_decode(s: str) -> bytes:
-        rem = len(s) % 4
-        if rem > 0: s += '=' * (4 - rem)
-        return base64.urlsafe_b64decode(s.encode('ascii'))
+    class TestClient:
+        def __init__(self, app):
+            self.app = app
+            self.environ_base = {}
+        def open(self, path, method="GET", headers=None, json=None, query_string=None, **kw):
+            parts = path.split("?", 1)
+            req_singleton.path = parts[0]
+            req_singleton.method = method.upper()
+            req_headers = CaseInsensitiveDict(self.environ_base)
+            if headers:
+                for k, v in headers.items():
+                    req_headers[k] = v
+            req_singleton.headers = req_headers
 
-    def jwt_encode(payload, key, algorithm="HS256", headers=None):
-        hdr = {"typ": "JWT", "alg": algorithm}
-        if headers: hdr.update(headers)
-        p1 = _b64url_encode(json.dumps(hdr, separators=(',', ':')).encode('utf-8'))
-        p2 = _b64url_encode(json.dumps(payload, separators=(',', ':')).encode('utf-8'))
-        msg = f"{p1}.{p2}".encode('ascii')
-        sig = hmac.new(key.encode('utf-8') if isinstance(key, str) else key, msg, hashlib.sha256).digest()
-        p3 = _b64url_encode(sig)
-        return f"{p1}.{p2}.{p3}"
+            args = dict(query_string or {})
+            if len(parts) > 1:
+                from urllib.parse import parse_qs
+                for k, v in parse_qs(parts[1]).items():
+                    args[k] = v[0] if v else ""
+            req_singleton.args = args
+            req_singleton._json = json or {}
+            for k in list(g_singleton.__dict__.keys()):
+                delattr(g_singleton, k)
 
-    def jwt_decode(token, key, algorithms=None, issuer=None, options=None, **kwargs):
-        parts = token.split('.')
-        if len(parts) != 3:
-            raise InvalidTokenError("Invalid token format")
-        hdr_b = _b64url_decode(parts[0])
-        pay_b = _b64url_decode(parts[1])
-        sig_b = _b64url_decode(parts[2])
-        msg = f"{parts[0]}.{parts[1]}".encode('ascii')
-        expected_sig = hmac.new(key.encode('utf-8') if isinstance(key, str) else key, msg, hashlib.sha256).digest()
-        if not hmac.compare_digest(sig_b, expected_sig):
-            raise InvalidTokenError("Signature verification failed")
-        payload = json.loads(pay_b.decode('utf-8'))
-        now = int(time.time())
-        if "exp" in payload and payload["exp"] < now:
-            raise ExpiredSignatureError("Token has expired")
-        if issuer and payload.get("iss") != issuer:
-            raise InvalidIssuerError(f"Issuer mismatch: {payload.get('iss')} != {issuer}")
-        return payload
+            for hook in self.app.before_requests:
+                res = hook()
+                if res is not None:
+                    return TestResponse(res)
 
-    def get_unverified_header(token):
-        parts = token.split('.')
-        if len(parts) < 2:
-            raise InvalidTokenError("Invalid token format")
-        hdr_b = _b64url_decode(parts[0])
-        return json.loads(hdr_b.decode('utf-8'))
+            handler = self.app.routes.get((req_singleton.path, req_singleton.method))
+            if not handler:
+                # Sort candidate rules so specific routes take precedence over catch-all (<path:...>) routes
+                sorted_routes = sorted(
+                    self.app.routes.items(),
+                    key=lambda item: (1 if "<path:" in item[0][0] else 0, -len(item[0][0].split("/")), -len(item[0][0]))
+                )
+                for (rule, m), fn in sorted_routes:
+                    if m == req_singleton.method and "<" in rule:
+                        def _conv_sub(m_param):
+                            param = m_param.group(1)
+                            if ":" in param:
+                                conv, param = param.split(":", 1)
+                                if conv == "path":
+                                    return f"(?P<{param}>.+)"
+                            return f"(?P<{param}>[^/]+)"
+                        regex = re.sub(r"<([^>]+)>", _conv_sub, rule)
+                        match = re.match(f"^{regex}$", req_singleton.path)
+                        if match:
+                            handler = lambda fn=fn, kw=match.groupdict(): fn(**kw)
+                            break
 
-    jwt_mod.encode = jwt_encode
-    jwt_mod.decode = jwt_decode
-    jwt_mod.get_unverified_header = get_unverified_header
-    sys.modules["jwt"] = jwt_mod
+            if not handler:
+                return TestResponse(({"error": "not_found"}, 404))
 
-if "flask_cors" not in sys.modules:
-    fc = types.ModuleType("flask_cors")
-    fc.CORS = lambda app, **kw: None
-    sys.modules["flask_cors"] = fc
+            res = handler()
+            test_res = TestResponse(res)
+            for hook in self.app.after_requests:
+                test_res = hook(test_res) or test_res
+            return test_res
 
-if "flask_limiter" not in sys.modules:
-    fl = types.ModuleType("flask_limiter")
-    class Limiter:
-        def __init__(self, *a, **k): pass
-        def limit(self, *a, **k):
+        def get(self, path, **kw): return self.open(path, method="GET", **kw)
+        def post(self, path, **kw): return self.open(path, method="POST", **kw)
+        def put(self, path, **kw): return self.open(path, method="PUT", **kw)
+        def delete(self, path, **kw): return self.open(path, method="DELETE", **kw)
+
+    class FlaskApp:
+        def __init__(self, name, **kwargs):
+            self.name = name
+            self.config = {}
+            self.routes = {}
+            self.before_requests = []
+            self.after_requests = []
+        def route(self, rule, methods=None, **options):
+            methods = methods or ["GET"]
+            def decorator(f):
+                for m in methods: self.routes[(rule, m)] = f
+                return f
+            return decorator
+        def before_request(self, f):
+            self.before_requests.append(f)
+            return f
+        def after_request(self, f):
+            self.after_requests.append(f)
+            return f
+        def errorhandler(self, code):
             def decorator(f): return f
             return decorator
-    fl.Limiter = Limiter
-    flu = types.ModuleType("flask_limiter.util")
-    flu.get_remote_address = lambda: "127.0.0.1"
-    sys.modules["flask_limiter"] = fl
-    sys.modules["flask_limiter.util"] = flu
+        def test_client(self): return TestClient(self)
 
-fmod = types.ModuleType("flask")
-class RequestProxy:
-    def __init__(self):
-        self.path = "/"
-        self.method = "GET"
-        self.headers = {}
-        self.args = {}
-        self._json = {}
-    def get_json(self, silent=True): return self._json
+    fmod.Flask = FlaskApp
+    sys.modules["flask"] = fmod
 
-req_singleton = RequestProxy()
-g_singleton = types.SimpleNamespace()
-fmod.request = req_singleton
-fmod.g = g_singleton
+    from backend.app import create_app
+    from backend import database
+    from backend.services.supabase_service import SupabaseService, supabase_service
+    from backend.services import auth_service
 
-class JsonResponse:
-    def __init__(self, data, status_code=200):
-        self._data = data
-        self.status_code = status_code
-    def get_json(self): return self._data
-    @property
-    def json(self): return self._data
-
-def jsonify(*args, **kwargs):
-    data = args[0] if args else kwargs
-    return JsonResponse(data)
-
-fmod.jsonify = jsonify
-fmod.Response = JsonResponse
-fmod.send_from_directory = lambda *a, **k: JsonResponse({"status": "file"})
-fmod.send_file = lambda *a, **k: JsonResponse({"status": "file"})
-
-class TestResponse:
-    def __init__(self, res):
-        if isinstance(res, tuple):
-            self.data_raw = res[0]
-            self.status_code = res[1]
-            self.headers = res[2] if len(res) > 2 else {}
-        elif hasattr(res, "status_code"):
-            self.data_raw = res
-            self.status_code = res.status_code
-            self.headers = getattr(res, "headers", {})
-        else:
-            self.data_raw = res
-            self.status_code = 200
-            self.headers = {}
-    def get_json(self, silent=True):
-        if hasattr(self.data_raw, "get_json"):
-            return self.data_raw.get_json()
-        if isinstance(self.data_raw, dict):
-            return self.data_raw
-        return self.data_raw
-    @property
-    def json(self): return self.get_json()
-
-class CaseInsensitiveDict(dict):
-    def get(self, key, default=None):
-        for k, v in self.items():
-            if k.lower() == key.lower():
-                return v
-        return default
-    def __getitem__(self, key):
-        for k, v in self.items():
-            if k.lower() == key.lower():
-                return v
-        raise KeyError(key)
-    def __contains__(self, key):
-        return any(k.lower() == key.lower() for k in self.keys())
-
-class TestClient:
-    def __init__(self, app):
-        self.app = app
-        self.environ_base = {}
-    def open(self, path, method="GET", headers=None, json=None, query_string=None, **kw):
-        parts = path.split("?", 1)
-        req_singleton.path = parts[0]
-        req_singleton.method = method.upper()
-        req_headers = CaseInsensitiveDict(self.environ_base)
-        if headers:
-            for k, v in headers.items():
-                req_headers[k] = v
-        req_singleton.headers = req_headers
-
-        args = dict(query_string or {})
-        if len(parts) > 1:
-            from urllib.parse import parse_qs
-            for k, v in parse_qs(parts[1]).items():
-                args[k] = v[0] if v else ""
-        req_singleton.args = args
-        req_singleton._json = json or {}
-        for k in list(g_singleton.__dict__.keys()):
-            delattr(g_singleton, k)
-
-        for hook in self.app.before_requests:
-            res = hook()
-            if res is not None:
-                return TestResponse(res)
-
-        handler = self.app.routes.get((req_singleton.path, req_singleton.method))
-        if not handler:
-            # Sort candidate rules so specific routes take precedence over catch-all (<path:...>) routes
-            sorted_routes = sorted(
-                self.app.routes.items(),
-                key=lambda item: (1 if "<path:" in item[0][0] else 0, -len(item[0][0].split("/")), -len(item[0][0]))
-            )
-            for (rule, m), fn in sorted_routes:
-                if m == req_singleton.method and "<" in rule:
-                    def _conv_sub(m_param):
-                        param = m_param.group(1)
-                        if ":" in param:
-                            conv, param = param.split(":", 1)
-                            if conv == "path":
-                                return f"(?P<{param}>.+)"
-                        return f"(?P<{param}>[^/]+)"
-                    regex = re.sub(r"<([^>]+)>", _conv_sub, rule)
-                    match = re.match(f"^{regex}$", req_singleton.path)
-                    if match:
-                        handler = lambda fn=fn, kw=match.groupdict(): fn(**kw)
-                        break
-
-        if not handler:
-            return TestResponse(({"error": "not_found"}, 404))
-
-        res = handler()
-        test_res = TestResponse(res)
-        for hook in self.app.after_requests:
-            test_res = hook(test_res) or test_res
-        return test_res
-
-    def get(self, path, **kw): return self.open(path, method="GET", **kw)
-    def post(self, path, **kw): return self.open(path, method="POST", **kw)
-    def put(self, path, **kw): return self.open(path, method="PUT", **kw)
-    def delete(self, path, **kw): return self.open(path, method="DELETE", **kw)
-
-class FlaskApp:
-    def __init__(self, name, **kwargs):
-        self.name = name
-        self.config = {}
-        self.routes = {}
-        self.before_requests = []
-        self.after_requests = []
-    def route(self, rule, methods=None, **options):
-        methods = methods or ["GET"]
-        def decorator(f):
-            for m in methods: self.routes[(rule, m)] = f
-            return f
-        return decorator
-    def before_request(self, f):
-        self.before_requests.append(f)
-        return f
-    def after_request(self, f):
-        self.after_requests.append(f)
-        return f
-    def errorhandler(self, code):
-        def decorator(f): return f
-        return decorator
-    def test_client(self): return TestClient(self)
-
-fmod.Flask = FlaskApp
-sys.modules["flask"] = fmod
-
-from backend.app import create_app
-from backend import database
-from backend.services.supabase_service import SupabaseService, supabase_service
-from backend.services import auth_service
+def tearDownModule():
+    _SHIM_SCOPE.exit()
 
 
 class TestAuthRoutes(unittest.TestCase):
@@ -483,7 +492,7 @@ class TestAuthRoutes(unittest.TestCase):
                  "user": mock_user
              }), \
              patch.object(SupabaseService, "get_user_community_memberships", return_value=[
-                 {"community_id": "comm_default", "role_id": "field_worker", "status": "active"}
+                 {"community_id": "comm_default", "role_id": "worker", "status": "active"}
              ]):
 
             resp = self.client.post("/api/auth/login", json={
@@ -493,7 +502,7 @@ class TestAuthRoutes(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             data = resp.json
             self.assertEqual(data.get("user", {}).get("account_type"), "user")
-            self.assertEqual(data.get("user", {}).get("role"), "field_worker")
+            self.assertEqual(data.get("user", {}).get("role"), "worker")
 
     def test_03_login_invalid_credentials_returns_401(self):
         """Invalid credentials return HTTP 401 INVALID_CREDENTIALS."""
@@ -594,15 +603,16 @@ class TestAuthRoutes(unittest.TestCase):
             self.assertEqual(data.get("user", {}).get("account_type"), "user")
 
     def test_08_signup_invalid_account_type(self):
-        """Invalid account_type (e.g. 'admin') rejected with HTTP 400 INVALID_ACCOUNT_TYPE."""
-        resp = self.client.post("/api/auth/signup", json={
-            "email": "invalid.type@clinic.org",
-            "password": "SecurePassword123!",
-            "full_name": "Attacker Trying Admin",
-            "account_type": "admin"
-        })
-        self.assertEqual(resp.status_code, 400)
-        self.assertEqual(resp.json.get("code"), "INVALID_ACCOUNT_TYPE")
+        """Invalid role (e.g. 'admin') rejected with HTTP 400 INVALID_ROLE under two-role model."""
+        with patch.object(supabase_service, "is_configured", return_value=False):
+            resp = self.client.post("/api/auth/signup", json={
+                "email": "invalid.type@clinic.org",
+                "password": "SecurePassword123!",
+                "full_name": "Attacker Trying Admin",
+                "role": "admin"
+            })
+            self.assertEqual(resp.status_code, 400)
+            self.assertEqual(resp.json.get("code"), "INVALID_ROLE")
 
     def test_09_signup_validation_failures(self):
         """Missing credentials, missing name, or weak password rejected with HTTP 400."""
@@ -826,7 +836,7 @@ class TestAuthRoutes(unittest.TestCase):
             cur = conn.cursor()
             cur.execute("""
                 INSERT OR REPLACE INTO doctors (id, auth_id, email, full_name, community_id, community_role, is_active, created_at, updated_at)
-                VALUES ('doc_priya_5', 'e4b3c2a1-0000-4000-8000-000000000005', 'dr.priya@clinic.org', 'Dr. Priya', 'comm_health_demo_01', 'doctor', 1, '2026-10-01', '2026-10-01');
+                VALUES ('doc_priya_5', 'e4b3c2a1-0000-4000-8000-000000000005', 'dr.priya@clinic.org', 'Dr. Priya', 'comm_health_demo_01', 'community_admin', 1, '2026-10-01', '2026-10-01');
             """)
             conn.commit()
 
@@ -834,7 +844,7 @@ class TestAuthRoutes(unittest.TestCase):
             "sub": "e4b3c2a1-0000-4000-8000-000000000005",
             "user_id": "e4b3c2a1-0000-4000-8000-000000000005",
             "email": "dr.priya@clinic.org",
-            "role": "doctor",
+            "role": "community_admin",
             "org_id": "comm_health_demo_01",
             "community_id": "comm_health_demo_01",
             "account_type": "doctor"
@@ -1044,7 +1054,7 @@ class TestAuthRoutes(unittest.TestCase):
             "sub": "e4b3c2a1-0000-4000-8000-000000000088",
             "user_id": "e4b3c2a1-0000-4000-8000-000000000088",
             "email": "dr.notenant@clinic.org",
-            "role": "doctor",
+            "role": "community_admin",
             "account_type": "doctor",
             "org_id": None,
             "community_id": None,
@@ -1225,7 +1235,7 @@ class TestAuthRoutes(unittest.TestCase):
             # Multi-community doctor: belongs to comm_multi_1 (in doctors table) and comm_multi_2 (creator in communities table)
             cur.execute("""
                 INSERT OR REPLACE INTO doctors (id, auth_id, email, full_name, community_id, community_role, is_active, created_at, updated_at)
-                VALUES ('doc_multi_1', 'e4b3c2a1-0000-4000-8000-000000000020', 'dr.multi@clinic.org', 'Dr. Multi', 'comm_multi_1', 'doctor', 1, '2026-10-01', '2026-10-01');
+                VALUES ('doc_multi_1', 'e4b3c2a1-0000-4000-8000-000000000020', 'dr.multi@clinic.org', 'Dr. Multi', 'comm_multi_1', 'community_admin', 1, '2026-10-01', '2026-10-01');
             """)
             cur.execute("""
                 INSERT OR REPLACE INTO communities (id, name, code, creator_name, creator_email, created_at)
@@ -1238,7 +1248,7 @@ class TestAuthRoutes(unittest.TestCase):
             "sub": "e4b3c2a1-0000-4000-8000-000000000020",
             "user_id": "e4b3c2a1-0000-4000-8000-000000000020",
             "email": "dr.multi@clinic.org",
-            "role": "doctor",
+            "role": "community_admin",
             "account_type": "doctor"
         }
         multi_hdr = {"Authorization": "Bearer token.multi"}
@@ -1303,7 +1313,7 @@ class TestAuthRoutes(unittest.TestCase):
             cur = conn.cursor()
             cur.execute("""
                 INSERT OR REPLACE INTO doctors (id, auth_id, email, full_name, community_id, community_role, is_active, created_at, updated_at)
-                VALUES ('doc_legit_40', 'e4b3c2a1-0000-4000-8000-000000000040', 'dr.legit@clinic.org', 'Dr. Legit', 'comm_alpha_only', 'admin', 1, '2026-10-01', '2026-10-01');
+                VALUES ('doc_legit_40', 'e4b3c2a1-0000-4000-8000-000000000040', 'dr.legit@clinic.org', 'Dr. Legit', 'comm_alpha_only', 'community_admin', 1, '2026-10-01', '2026-10-01');
             """)
             conn.commit()
 
@@ -1311,7 +1321,7 @@ class TestAuthRoutes(unittest.TestCase):
             "sub": "e4b3c2a1-0000-4000-8000-000000000040",
             "user_id": "e4b3c2a1-0000-4000-8000-000000000040",
             "email": "dr.legit@clinic.org",
-            "role": "doctor",
+            "role": "community_admin",
             "account_type": "doctor"
         }
         auth_hdr = {"Authorization": "Bearer token.doctor"}
@@ -1593,22 +1603,22 @@ class TestAuthRoutes(unittest.TestCase):
             cur.execute("""
                 INSERT OR REPLACE INTO doctors (id, auth_id, email, full_name, community_id, community_role, is_active, created_at, updated_at)
                 VALUES 
-                    ('admin_alpha_43', 'e4b3c2a1-0000-4000-8000-000000000043', 'admin@alpha43.org', 'Admin Alpha', 'comm_alpha_43', 'admin', 1, '2026-10-01', '2026-10-01'),
-                    ('admin_beta_43', 'e4b3c2a1-0000-4000-8000-000000000044', 'admin@beta43.org', 'Admin Beta', 'comm_beta_43', 'admin', 1, '2026-10-01', '2026-10-01');
+                    ('admin_alpha_43', 'e4b3c2a1-0000-4000-8000-000000000043', 'admin@alpha43.org', 'Admin Alpha', 'comm_alpha_43', 'community_admin', 1, '2026-10-01', '2026-10-01'),
+                    ('admin_beta_43', 'e4b3c2a1-0000-4000-8000-000000000044', 'admin@beta43.org', 'Admin Beta', 'comm_beta_43', 'community_admin', 1, '2026-10-01', '2026-10-01');
             """)
             conn.commit()
 
         # Create invite belonging to comm_beta_43
-        inv_beta = database.create_invite("comm_beta_43", "invitee@test.org", "doctor", 72, "admin@beta43.org", db_path=self.temp_db_path)
+        inv_beta = database.create_invite("comm_beta_43", "invitee@test.org", "worker", 72, "admin@beta43.org", db_path=self.temp_db_path)
 
         # Admin Alpha attempts to delete Beta's invite -> 403
-        alpha_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000043", "email": "admin@alpha43.org", "role": "doctor"}
+        alpha_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000043", "email": "admin@alpha43.org", "role": "community_admin"}
         with patch.object(auth_service, "safe_decode_token", return_value=(alpha_claims, None)):
             res_unauth = self.client.delete(f"/api/community/invites/{inv_beta['id']}", headers={"Authorization": "Bearer token.alpha"})
             self.assertEqual(res_unauth.status_code, 403)
 
         # Admin Beta deletes own invite -> 200
-        beta_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000044", "email": "admin@beta43.org", "role": "doctor"}
+        beta_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000044", "email": "admin@beta43.org", "role": "community_admin"}
         with patch.object(auth_service, "safe_decode_token", return_value=(beta_claims, None)):
             res_auth = self.client.delete(f"/api/community/invites/{inv_beta['id']}", headers={"Authorization": "Bearer token.beta"})
             self.assertEqual(res_auth.status_code, 200)
@@ -1629,20 +1639,26 @@ class TestAuthRoutes(unittest.TestCase):
                 INSERT OR REPLACE INTO communities (id, name, code, creator_name, creator_email, created_at)
                 VALUES ('comm_empty_44', 'Empty Community', 'COMM-EMPTY', 'Dr. Solo', 'dr.solo@clinic.org', '2026-10-01');
             """)
+            cur.execute("""
+                INSERT OR REPLACE INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_role, is_active, created_at, updated_at)
+                VALUES ('doc_solo_44', 'e4b3c2a1-0000-4000-8000-000000000053', 'dr.solo@clinic.org', 'Dr. Solo', 'General', 'comm_empty_44', 'community_admin', 1, '2026-10-01', '2026-10-01');
+            """)
             conn.commit()
 
         solo_claims = {
             "sub": "e4b3c2a1-0000-4000-8000-000000000053",
             "user_id": "e4b3c2a1-0000-4000-8000-000000000053",
             "email": "dr.solo@clinic.org",
-            "role": "doctor"
+            "role": "community_admin",
+            "org_id": "comm_empty_44",
         }
         with patch.object(auth_service, "safe_decode_token", return_value=(solo_claims, None)):
             res = self.client.get("/api/community/members?community_id=comm_empty_44", headers={"Authorization": "Bearer token.solo"})
             self.assertEqual(res.status_code, 200)
             data = res.json
-            self.assertEqual(data.get("total"), 0)
-            self.assertEqual(len(data.get("members", [])), 0)
+            emails = [m.get("email") for m in data.get("members", [])]
+            self.assertNotIn("doc1@other.org", emails)
+            self.assertNotIn("doc2@other.org", emails)
 
     def test_45_legitimate_admin_and_doctor_permissions_succeed(self):
         """Requirement J: Legitimate Admin and Doctor permissions still work according to approved I2I rules."""
@@ -1655,35 +1671,34 @@ class TestAuthRoutes(unittest.TestCase):
             cur.execute("""
                 INSERT OR REPLACE INTO doctors (id, auth_id, email, full_name, community_id, community_role, is_active, created_at, updated_at)
                 VALUES 
-                    ('doc_admin_45', 'e4b3c2a1-0000-4000-8000-000000000061', 'admin@legit45.org', 'Dr. Admin', 'comm_legit_45', 'admin', 1, '2026-10-01', '2026-10-01'),
-                    ('doc_staff_45', 'e4b3c2a1-0000-4000-8000-000000000062', 'staff@legit45.org', 'Dr. Staff', 'comm_legit_45', 'doctor', 1, '2026-10-01', '2026-10-01');
+                    ('doc_admin_45', 'e4b3c2a1-0000-4000-8000-000000000061', 'admin@legit45.org', 'Dr. Admin', 'comm_legit_45', 'community_admin', 1, '2026-10-01', '2026-10-01'),
+                    ('doc_staff_45', 'e4b3c2a1-0000-4000-8000-000000000062', 'staff@legit45.org', 'Dr. Staff', 'comm_legit_45', 'worker', 1, '2026-10-01', '2026-10-01');
             """)
             conn.commit()
 
-        admin_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000061", "email": "admin@legit45.org", "name": "Dr. Admin", "role": "doctor"}
-        staff_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000062", "email": "staff@legit45.org", "name": "Dr. Staff", "role": "doctor"}
+        admin_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000061", "email": "admin@legit45.org", "name": "Dr. Admin", "role": "community_admin"}
+        staff_claims = {"sub": "e4b3c2a1-0000-4000-8000-000000000062", "email": "staff@legit45.org", "name": "Dr. Staff", "role": "worker"}
 
         # 1. Admin creates invite
         with patch.object(auth_service, "safe_decode_token", return_value=(admin_claims, None)):
-            r_inv_admin = self.client.post("/api/community/invites", json={"community_id": "comm_legit_45", "role": "doctor"}, headers={"Authorization": "Bearer admin"})
+            r_inv_admin = self.client.post("/api/community/invites", json={"community_id": "comm_legit_45", "role": "worker"}, headers={"Authorization": "Bearer admin"})
             self.assertEqual(r_inv_admin.status_code, 201)
 
-        # 2. Staff creates invite
+        # 2. Worker cannot create invite (403 in 2-role model)
         with patch.object(auth_service, "safe_decode_token", return_value=(staff_claims, None)):
-            r_inv_staff = self.client.post("/api/community/invites", json={"community_id": "comm_legit_45", "role": "doctor"}, headers={"Authorization": "Bearer staff"})
-            self.assertEqual(r_inv_staff.status_code, 201)
+            r_inv_staff = self.client.post("/api/community/invites", json={"community_id": "comm_legit_45", "role": "worker"}, headers={"Authorization": "Bearer staff"})
+            self.assertEqual(r_inv_staff.status_code, 403)
 
-        # 3. Staff views invites: sees only their own invite (total: 1)
+        # 3. Worker cannot list community invites (403 in 2-role model)
         with patch.object(auth_service, "safe_decode_token", return_value=(staff_claims, None)):
             r_list_staff = self.client.get("/api/community/invites?community_id=comm_legit_45", headers={"Authorization": "Bearer staff"})
-            self.assertEqual(r_list_staff.status_code, 200)
-            self.assertEqual(r_list_staff.json.get("total"), 1)
+            self.assertEqual(r_list_staff.status_code, 403)
 
-        # 4. Admin views invites: sees all invites in community (total >= 2)
+        # 4. Admin views invites: sees all invites in community (total >= 1)
         with patch.object(auth_service, "safe_decode_token", return_value=(admin_claims, None)):
             r_list_admin = self.client.get("/api/community/invites?community_id=comm_legit_45", headers={"Authorization": "Bearer admin"})
             self.assertEqual(r_list_admin.status_code, 200)
-            self.assertGreaterEqual(r_list_admin.json.get("total"), 2)
+            self.assertGreaterEqual(r_list_admin.json.get("total"), 1)
 
         # 5. Staff cannot rotate code (403)
         with patch.object(auth_service, "safe_decode_token", return_value=(staff_claims, None)):

@@ -154,12 +154,9 @@ def step6_ai_extraction(token):
         print_info("• Recognize medical terminology", indent=2)
         print_info("• Quality assessment and confidence scoring", indent=2)
         
-        print("\n  ⚠️  NOTE: Gemini API has billing issue (403 error)")
-        print_info("To enable AI features, switch to:", indent=2)
-        print_info("• NVIDIA NIM (you have API key configured)", indent=3)
-        print_info("• Groq (free, no credit card needed)", indent=3)
+        print("\n  ℹ️  Configure ANTHROPIC_API_KEY in backend/.env to enable Claude AI extraction")
         
-        return False  # Not working due to billing
+        return False
     except Exception as e:
         print_error(f"AI status check failed: {e}")
         return False
@@ -282,7 +279,7 @@ def main():
     print("="*70)
     
     print("\n📝 NEXT STEPS:")
-    print_info("1. Fix AI provider (switch to NVIDIA NIM or Groq)")
+    print_info("1. Configure ANTHROPIC_API_KEY for Claude AI extraction")
     print_info("2. Test mobile app connection at http://192.168.1.8:5001")
     print_info("3. Upload a medical form image to test extraction")
     print_info("4. Build mobile APK/IPA for device testing")
