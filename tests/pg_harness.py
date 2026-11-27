@@ -59,6 +59,7 @@ def pg_schema_ready():
                 MIGRATIONS_DIR / "002_final_architecture_reconciliation.sql",
                 MIGRATIONS_DIR / "003_preflight_checks.sql",
                 MIGRATIONS_DIR / "003_quota_usage_ledger_integrity.sql",
+                MIGRATIONS_DIR / "proposed_004_release_stale_undispatched.sql",
             ):
                 cur.execute(sql_file.read_text(encoding="utf-8"))
         yield True
@@ -92,10 +93,12 @@ def pg_rollback_reapply(pg_schema_ready):
                 MIGRATIONS_DIR / "001_initial_schema.sql",
                 MIGRATIONS_DIR / "002_final_architecture_reconciliation.sql",
                 MIGRATIONS_DIR / "003_quota_usage_ledger_integrity.sql",
+                MIGRATIONS_DIR / "proposed_004_release_stale_undispatched.sql",
             ):
                 cur.execute(sql_file.read_text(encoding="utf-8"))
             cur.execute((MIGRATIONS_DIR / "003_rollback.sql").read_text(encoding="utf-8"))
             cur.execute((MIGRATIONS_DIR / "003_quota_usage_ledger_integrity.sql").read_text(encoding="utf-8"))
+            cur.execute((MIGRATIONS_DIR / "proposed_004_release_stale_undispatched.sql").read_text(encoding="utf-8"))
         return True
     finally:
         conn.close()

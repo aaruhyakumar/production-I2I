@@ -347,8 +347,82 @@ def test_c10b_stale_undispatched_reservation_is_released(pg_conn):
 
         cur.execute("SELECT status FROM public.paper_reservations WHERE id = %s;", (res_stale,))
         assert cur.fetchone()[0] == "expired_released"
+        cur.execute("SELECT status FROM public.extraction_executions WHERE reservation_id = %s;", (res_stale,))
+        assert cur.fetchone()[0] == "expired_unattached"
         cur.execute("SELECT papers_used FROM public.orgs WHERE id = 'org_c10b';")
         assert cur.fetchone()[0] == 0
+
+
+def test_c10c_dispatched_and_unknown_never_released_by_expiry(pg_conn):
+    """C10c: Stale provider_dispatched and outcome_unknown reservations (10 days old) are NOT released."""
+    with pg_conn.cursor() as cur:
+        _seed_org_and_comm(cur, "org_c10c", "comm_c10c", quota=5, daily_cap=5)
+        cur.execute("SELECT reservation_id, execution_id, lease_token FROM public.rpc_reserve_paper('comm_c10c','org_c10c','req_c10c_d','fp_c10c_d','h_c10c_d','wrk_1');")
+        res_disp, exec_disp, lease_disp = cur.fetchone()
+        cur.execute("SELECT public.rpc_mark_extraction_dispatched(%s, 'wrk_1', %s, 'att_c10c_d', 1, 'claude-sonnet', FALSE, 240);", (exec_disp, lease_disp))
+
+        cur.execute("SELECT reservation_id, execution_id, lease_token FROM public.rpc_reserve_paper('comm_c10c','org_c10c','req_c10c_u','fp_c10c_u','h_c10c_u','wrk_1');")
+        res_unk, exec_unk, lease_unk = cur.fetchone()
+        cur.execute("SELECT public.rpc_mark_extraction_dispatched(%s, 'wrk_1', %s, 'att_c10c_u', 1, 'claude-sonnet', FALSE, 240);", (exec_unk, lease_unk))
+        cur.execute("SELECT public.rpc_fail_or_mark_unknown_extraction(%s, 'wrk_1', %s, 'outcome_unknown', 'TIMEOUT', 'att_c10c_u', 504, 'timeout');", (exec_unk, lease_unk))
+
+        cur.execute("UPDATE public.paper_reservations SET created_at = now() - interval '10 days' WHERE id IN (%s, %s);", (res_disp, res_unk))
+        cur.execute("SELECT released_count FROM public.rpc_release_expired_reservations(7);")
+        assert cur.fetchone()[0] == 0
+
+        cur.execute("SELECT papers_used FROM public.orgs WHERE id = 'org_c10c';")
+        assert cur.fetchone()[0] == 2
+        cur.execute("SELECT status FROM public.paper_reservations WHERE id = %s;", (res_disp,))
+        assert cur.fetchone()[0] == "reserved"
+        cur.execute("SELECT status FROM public.extraction_executions WHERE id = %s;", (exec_disp,))
+        assert cur.fetchone()[0] == "provider_dispatched"
+        cur.execute("SELECT status FROM public.paper_reservations WHERE id = %s;", (res_unk,))
+        assert cur.fetchone()[0] == "reconciliation_hold"
+
+
+def test_c10d_expiry_second_run_idempotent(pg_conn):
+    """C10d: Second run of rpc_release_expired_reservations(7) releases 0 and changes nothing."""
+    with pg_conn.cursor() as cur:
+        _seed_org_and_comm(cur, "org_c10d", "comm_c10d", quota=5, daily_cap=5)
+        cur.execute("SELECT reservation_id FROM public.rpc_reserve_paper('comm_c10d','org_c10d','req_c10d','fp_c10d','h_c10d','wrk_1');")
+        res_id = cur.fetchone()[0]
+        cur.execute("UPDATE public.paper_reservations SET created_at = now() - interval '10 days' WHERE id = %s;", (res_id,))
+        cur.execute("SELECT released_count FROM public.rpc_release_expired_reservations(7);")
+        assert cur.fetchone()[0] >= 1
+        cur.execute("SELECT released_count FROM public.rpc_release_expired_reservations(7);")
+        assert cur.fetchone()[0] == 0
+        cur.execute("SELECT papers_used FROM public.orgs WHERE id = 'org_c10d';")
+        assert cur.fetchone()[0] == 0
+
+
+def test_c10e_recent_undispatched_not_released(pg_conn):
+    """C10e: Reserved, never-dispatched reservation only 1 day old is NOT released by rpc_release_expired_reservations(7)."""
+    with pg_conn.cursor() as cur:
+        _seed_org_and_comm(cur, "org_c10e", "comm_c10e", quota=5, daily_cap=5)
+        cur.execute("SELECT reservation_id FROM public.rpc_reserve_paper('comm_c10e','org_c10e','req_c10e','fp_c10e','h_c10e','wrk_1');")
+        res_id = cur.fetchone()[0]
+        cur.execute("UPDATE public.paper_reservations SET created_at = now() - interval '1 day' WHERE id = %s;", (res_id,))
+        cur.execute("SELECT released_count FROM public.rpc_release_expired_reservations(7);")
+        assert cur.fetchone()[0] == 0
+        cur.execute("SELECT status FROM public.paper_reservations WHERE id = %s;", (res_id,))
+        assert cur.fetchone()[0] == "reserved"
+        cur.execute("SELECT papers_used FROM public.orgs WHERE id = 'org_c10e';")
+        assert cur.fetchone()[0] == 1
+
+
+def test_c10f_papers_used_non_negative_and_single_ledger_row(pg_conn):
+    """C10f: papers_used never goes below 0 and usage_ledger has exactly one expired_release row per released reservation."""
+    with pg_conn.cursor() as cur:
+        _seed_org_and_comm(cur, "org_c10f", "comm_c10f", quota=5, daily_cap=5)
+        cur.execute("SELECT reservation_id FROM public.rpc_reserve_paper('comm_c10f','org_c10f','req_c10f','fp_c10f','h_c10f','wrk_1');")
+        res_id = cur.fetchone()[0]
+        cur.execute("UPDATE public.paper_reservations SET created_at = now() - interval '10 days' WHERE id = %s;", (res_id,))
+        cur.execute("SELECT released_count FROM public.rpc_release_expired_reservations(7);")
+        assert cur.fetchone()[0] >= 1
+        cur.execute("SELECT papers_used FROM public.orgs WHERE id = 'org_c10f';")
+        assert cur.fetchone()[0] == 0
+        cur.execute("SELECT COUNT(*) FROM public.usage_ledger WHERE reservation_id = %s AND action = 'expired_release';", (res_id,))
+        assert cur.fetchone()[0] == 1
 
 
 def test_c11_rls_and_grants_by_role(pg_conn):
