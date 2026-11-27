@@ -138,6 +138,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         raise RuntimeError(
             f"CRITICAL CONFIGURATION ERROR: DEMO_MODE=1 is forbidden when APP_ENV={app_env!r}."
         )
+    if not pg_mode and app_env in ("staging", "production", "prod"):
+        raise RuntimeError(
+            f"CRITICAL CONFIGURATION ERROR: DATABASE_BACKEND='sqlite' is forbidden when APP_ENV={app_env!r}. "
+            "PostgreSQL is required outside local development/testing."
+        )
     
     # Configure CORS with strict per-environment origin control
     raw_allowed = os.environ.get("CORS_ALLOWED_ORIGINS", "")
@@ -204,7 +209,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             raise RuntimeError("JWT_SECRET is missing. Cannot start application in production.")
         if not provider_keys.get(ai_provider):
             raise RuntimeError(f"{required_key_name} is missing for configured provider '{ai_provider}'. Cannot start in production.")
-        if not db_path:
+        if not pg_mode and not db_path:
             raise RuntimeError("Database path is missing. Cannot start in production.")
         if is_vercel and (not os.environ.get("DATABASE_URL") or "sqlite" in (db_path or "").lower()):
             raise RuntimeError("Local SQLite database cannot be used in serverless Vercel: must configure Supabase or Postgres.")
@@ -2155,8 +2160,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     db_path=db_path
                 )
 
-        # 3. Asynchronous Sync: Sync updates to Supabase in background thread
-        if is_supabase_enabled():
+        # 3. Asynchronous Sync: Sync updates to Supabase in background thread (SQLite mode only)
+        if not pg_mode and is_supabase_enabled():
             def _bg_sync_update(r_id, p_data):
                 try:
                     supabase_service.update_record(r_id, p_data)
@@ -2502,7 +2507,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         doctor_name = data.get("doctor_name") or request.headers.get("X-Doctor-ID") or "Dr. Priya"
         # Local-first: lock instantly in SQLite
         res = database.lock_record(record_id, doctor_name, db_path=db_path)
-        if is_supabase_enabled():
+        if not pg_mode and is_supabase_enabled():
             def _bg_lock(r_id, doc):
                 try:
                     supabase_service.lock_record(r_id, doc)
@@ -2520,7 +2525,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         doctor_name = data.get("doctor_name") or request.headers.get("X-Doctor-ID") or "Dr. Priya"
         # Local-first: unlock instantly in SQLite
         success = database.unlock_record(record_id, doctor_name, db_path=db_path)
-        if is_supabase_enabled():
+        if not pg_mode and is_supabase_enabled():
             def _bg_unlock(r_id, doc):
                 try:
                     supabase_service.unlock_record(r_id, doc)
@@ -4646,6 +4651,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "code": "COMMUNITY_ADMIN_REQUIRED",
                 "message": "Only Community Administrators can trigger Supabase sync."
             }), 403
+        if pg_mode:
+            return jsonify({
+                "error": "SQLite-to-Supabase sync is disabled in PostgreSQL mode.",
+                "code": "SYNC_DISABLED_IN_PG_MODE",
+            }), 400
         if not supabase_service.is_configured():
             return jsonify({"error": "Supabase credentials not configured in backend/.env"}), 400
         try:

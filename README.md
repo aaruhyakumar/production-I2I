@@ -86,8 +86,8 @@ From the project root:
 python3 -m venv .venv
 source .venv/bin/activate
 
-# Install required packages
-pip install -r backend/requirements.txt
+# Install required runtime + dev/test packages
+pip install -r backend/requirements.txt -r requirements-dev.txt
 ```
 
 ### 3. Configure Environment Variables

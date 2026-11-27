@@ -33,13 +33,13 @@ def resolve_database_backend(backend: Optional[str] = None) -> str:
 
     Precedence:
     1. Explicit `backend` argument when provided.
-    2. `DATABASE_BACKEND` environment variable (defaults to 'sqlite' when unset or empty).
+    2. `DATABASE_BACKEND` environment variable (defaults to 'postgresql' when unset or empty).
 
     Raises ValueError for unsupported backend values. Filename extensions (.db/.sqlite)
     never override explicit backend selection.
     """
-    raw = backend if backend is not None else os.environ.get("DATABASE_BACKEND", "sqlite")
-    mode = str(raw).strip().lower() or "sqlite"
+    raw = backend if backend is not None else os.environ.get("DATABASE_BACKEND", "postgresql")
+    mode = str(raw).strip().lower() or "postgresql"
     if mode not in VALID_DATABASE_BACKENDS:
         raise ValueError(
             f"Invalid DATABASE_BACKEND={mode!r}. Expected 'sqlite', 'postgresql', or 'postgres'."

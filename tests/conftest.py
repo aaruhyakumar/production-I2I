@@ -240,6 +240,7 @@ def pytest_configure(config):
     if not _RUN_STAGING:
         _scrub_credentials(os.environ)
         os.environ.setdefault("APP_ENV", "testing")
+        os.environ.setdefault("DATABASE_BACKEND", "sqlite")
         os.environ.setdefault("JWT_SECRET", _DUMMY)
         os.environ.setdefault("ANTHROPIC_API_KEY", _DUMMY)
         os.environ.setdefault("SUPABASE_URL", "https://test-not-real.supabase.co")

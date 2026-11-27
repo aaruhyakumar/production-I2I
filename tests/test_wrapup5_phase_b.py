@@ -142,10 +142,11 @@ def test_b3_camp_default_isolation(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)
     monkeypatch.setenv("JWT_SECRET", "wrapup5-phase-b3-jwt-secret-at-least-32-bytes")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-dummy")
-    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("APP_ENV", "testing")
     monkeypatch.setenv("DEMO_MODE", "0")
     database.init_db(db)
     app = create_app(db_path=db)
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = False
     client = app.test_client()

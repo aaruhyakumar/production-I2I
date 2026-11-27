@@ -93,6 +93,9 @@ def test_a3_cors_per_environment(tmp_path, monkeypatch):
 
     # Production with empty CORS_ALLOWED_ORIGINS -> no cross-origin access
     monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    from backend.services import postgres_service as pg_mod
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
     monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
     app_prod_empty = create_app(db_path=db)
     r_pe = app_prod_empty.test_client().options("/api/health", headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"})
@@ -116,12 +119,16 @@ def test_a4_rate_limiter_missing_package_policy(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-dummy")
     monkeypatch.setenv("DEMO_MODE", "0")
     monkeypatch.setattr(app_mod, "LIMITER_AVAILABLE", False)
+    from backend.services import postgres_service as pg_mod
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
 
     for env in ("staging", "production"):
         monkeypatch.setenv("APP_ENV", env)
+        monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
         with pytest.raises(RuntimeError, match="flask_limiter"):
             create_app(db_path=db)
 
+    monkeypatch.setenv("DATABASE_BACKEND", "sqlite")
     monkeypatch.setenv("APP_ENV", "development")
     with caplog.at_level(logging.WARNING):
         app_dev = create_app(db_path=db)

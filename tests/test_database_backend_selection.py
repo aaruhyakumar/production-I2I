@@ -24,10 +24,10 @@ def test_postgresql_selected_even_with_db_filename(monkeypatch):
 
 
 def test_explicit_sqlite_and_default_selection(monkeypatch):
-    """DATABASE_BACKEND=sqlite or unset selects SQLite deterministically."""
+    """Unset DATABASE_BACKEND defaults to postgresql; explicit sqlite selects SQLite deterministically."""
     monkeypatch.delenv("DATABASE_BACKEND", raising=False)
-    assert database.resolve_database_backend() == "sqlite"
-    assert database.is_postgres_mode() is False
+    assert database.resolve_database_backend() == "postgresql"
+    assert database.is_postgres_mode() is True
 
     monkeypatch.setenv("DATABASE_BACKEND", "sqlite")
     assert database.resolve_database_backend() == "sqlite"

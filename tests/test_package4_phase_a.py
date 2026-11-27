@@ -14,10 +14,11 @@ def _setup_app(tmp_path, monkeypatch, app_env):
     monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)
     monkeypatch.setenv("JWT_SECRET", "package4-phase-a-jwt-secret-at-least-32-bytes")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-dummy")
-    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.setenv("APP_ENV", "testing" if app_env == "production" else app_env)
     monkeypatch.setenv("DEMO_MODE", "0")
     database.init_db(db)
     app = create_app(db_path=db)
+    monkeypatch.setenv("APP_ENV", app_env)
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = False
     return app, app.test_client(), db

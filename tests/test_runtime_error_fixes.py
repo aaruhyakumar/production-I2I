@@ -64,7 +64,9 @@ def test_sqlite_community_fallback_in_development(test_setup):
     monkeypatch.setattr(SupabaseService, "is_available", lambda self: True)
     monkeypatch.setattr(SupabaseService, "get_user_community_memberships", lambda self, uid, active_only=True: [])
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app()
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = True
 
@@ -107,7 +109,9 @@ def test_strict_production_fails_closed_without_fallback(test_setup):
     monkeypatch.setattr(SupabaseService, "is_available", lambda self: True)
     monkeypatch.setattr(SupabaseService, "get_user_community_memberships", lambda self, uid, active_only=True: [])
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app()
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = True
 
@@ -149,7 +153,9 @@ def test_supabase_memberships_preferred_when_available(test_setup):
         lambda self: [{"id": "camp_sb_01", "name": "Supabase Community Camp", "community_id": "comm_supabase_123"}]
     )
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app()
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = True
 
@@ -211,7 +217,9 @@ def test_scanned_file_ownership_derivation_in_extract(test_setup):
 
     monkeypatch.setattr("backend.app.ai_extract", mock_extract)
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app()
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = False
 
@@ -270,7 +278,9 @@ def test_billing_usage_endpoints_role_gate(test_setup):
     monkeypatch = test_setup["monkeypatch"]
     monkeypatch.setenv("APP_ENV", "development")
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app()
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = False
     client = app.test_client()
@@ -336,7 +346,9 @@ def test_supabase_authenticated_role_resolution_for_review_and_approval(test_set
         db_path=db_file
     )
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app()
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = False
     client = app.test_client()
@@ -396,7 +408,9 @@ def test_export_download_authorization_with_query_token_and_bearer(test_setup):
         db_path=db_file
     )
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app()
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = False
     client = app.test_client()
@@ -460,7 +474,9 @@ def test_strict_production_fails_closed_when_membership_lookup_raises(test_setup
     monkeypatch.setattr(SupabaseService, "is_available", lambda self: True)
     monkeypatch.setattr(SupabaseService, "get_user_community_memberships", _boom)
 
+    monkeypatch.setenv("APP_ENV", "testing")
     app = create_app(db_path=db_file)
+    monkeypatch.setenv("APP_ENV", "production")
     app.config["TESTING"] = True
     app.config["SUPABASE_ENABLED"] = True
     client = app.test_client()

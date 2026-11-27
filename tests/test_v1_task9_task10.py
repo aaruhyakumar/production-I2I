@@ -286,9 +286,12 @@ def test_9_3_production_startup_validation_fail_fast(tmp_path, monkeypatch):
     """9.3: APP_ENV=production fails fast if JWT_SECRET missing, API key missing, or Vercel SQLite."""
     db_file = str(tmp_path / "prod_startup.db")
     monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
     monkeypatch.setenv("DATABASE_PATH", db_file)
     monkeypatch.delenv("JWT_SECRET", raising=False)
     monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)
+    from backend.services import postgres_service as pg_mod
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
 
     # 1. Missing JWT secret in production -> RuntimeError
     with pytest.raises(RuntimeError, match="JWT_SECRET is missing"):
@@ -301,7 +304,10 @@ def test_9_3_production_startup_validation_fail_fast(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY is missing"):
         create_app(db_path=db_file)
 
-    # 3. Vercel environment with local SQLite database -> RuntimeError
+    # 3. Vercel environment without DATABASE_URL -> RuntimeError
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("AI_PROVIDER", "claude")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy_claude_key")
     monkeypatch.setenv("VERCEL", "1")
