@@ -103,14 +103,22 @@ def test_02_recognize_pcs_9_7_as_paediatric_examination():
     engine = default_template_engine
 
     # Exact registered footer code
-    res_exact = engine.classify_page(footer_code_detected="ASF-D&A-PCS-9.7/07/26")
+    res_exact = engine.classify_page(footer_code_detected="ASF-D&A-PCS-11.0/11/26")
     assert res_exact["matched"] is True
     assert res_exact["template_id"] == "tpl_paediatric_examination_v9_7"
     assert res_exact["template"]["family"] == "paediatric"
     assert res_exact["template"]["page_type"] == "examination"
 
+    # Also supports original v9.7 code
+    res_v97 = engine.classify_page(footer_code_detected="ASF-D&A-PCS-9.7/07/26")
+    assert res_v97["matched"] is True
+    assert res_v97["template_id"] == "tpl_paediatric_examination_v9_7"
+
     # Substring and fuzzy variations
-    for code in ["ASF-D&A-PCS-9.7", "PCS-9.7", "PCS 9.7", "pcs 9.7", "asf d&a pcs 9.7"]:
+    for code in [
+        "ASF-D&A-PCS-11.0/11/26", "ASF-D&A-PCS-11.0", "PCS-11.0", "PCS 11.0", "pcs 11", "asf d&a pcs 11.0",
+        "ASF-D&A-PCS-9.7", "PCS-9.7", "PCS 9.7", "pcs 9.7", "asf d&a pcs 9.7"
+    ]:
         res = engine.classify_page(footer_code_detected=code)
         assert res["matched"] is True, f"Failed for {code}"
         assert res["template_id"] == "tpl_paediatric_examination_v9_7", f"Failed for {code}"

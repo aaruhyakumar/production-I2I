@@ -2,9 +2,10 @@
   "id": "tpl_paediatric_examination_v9_7",
   "family": "paediatric",
   "page_type": "examination",
-  "footer_code": "ASF-D&A-PCS-9.7/07/26",
-  "version": "1.0.0",
-  "title": "Paediatric Clinical Examination Form (Doctor Assessment)",
+  "footer_code": "ASF-D&A-PCS-11.0/11/26",
+  "footer_aliases": ["ASF-D&A-PCS-9.7/07/26"],
+  "version": "1.1.0",
+  "title": "Paediatric Clinical Examination Form (Doctor Assessment v11.0)",
   "pairing_keys": ["moc_doc_id", "admission_id", "person_name", "class_and_section"],
   "regions": {
     "header": {"x": 0.05, "y": 0.02, "w": 0.90, "h": 0.12},
@@ -184,7 +185,7 @@
         },
         {
           "key": "otoscope_right_ear",
-          "label": "Otoscope Findings Right Ear",
+          "label": "Otoscope Findings Right Ear (Wax, Ear Discharge, Foreign body, TM perforation, Others)",
           "type": "short_text",
           "writer": "doctor",
           "required": false,
@@ -193,7 +194,7 @@
         },
         {
           "key": "otoscope_left_ear",
-          "label": "Otoscope Findings Left Ear",
+          "label": "Otoscope Findings Left Ear (Wax, Ear Discharge, Foreign body, TM perforation, Others)",
           "type": "short_text",
           "writer": "doctor",
           "required": false,
@@ -304,7 +305,7 @@
         },
         {
           "key": "dental_abnormality",
-          "label": "Dental Abnormality Details (Caries, Malocclusion, etc.)",
+          "label": "Dental Abnormality Details (Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, Mobile Teeth, Fractured Tooth, Fluorosis, Others)",
           "type": "short_text",
           "writer": "doctor",
           "required": false,
@@ -326,6 +327,15 @@
       "title": "Referral & Physician Authentication",
       "fields": [
         {
+          "key": "doctor_advice",
+          "label": "Doctor's Advice",
+          "type": "short_text",
+          "writer": "doctor",
+          "required": false,
+          "glossary_scope": "examination",
+          "export_column": "Doctor_Advice"
+        },
+        {
           "key": "specialist_referred_to",
           "label": "Specialist Referred To",
           "type": "short_text",
@@ -335,7 +345,7 @@
         },
         {
           "key": "doctor_name",
-          "label": "Examining Pediatrician / Doctor Name",
+          "label": "Examining Doctor Name & Signature",
           "type": "name",
           "writer": "doctor",
           "required": true,

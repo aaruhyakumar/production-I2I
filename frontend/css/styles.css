@@ -1,29 +1,42 @@
 :root {
-  --primary: #1565C0;          /* Professional Medical Blue */
-  --primary-hover: #0D47A1;    /* Deep Blue */
-  --primary-light: #E3F2FD;    /* Soft Blue Background */
-  --primary-tint: #F5F9FF;     /* Ultra-light blue highlight */
-  --accent-blue: #1976D2;      /* Action Blue */
+  --primary: #1565C0;
+  /* Professional Medical Blue */
+  --primary-hover: #0D47A1;
+  /* Deep Blue */
+  --primary-light: #E3F2FD;
+  /* Soft Blue Background */
+  --primary-tint: #F5F9FF;
+  /* Ultra-light blue highlight */
+  --accent-blue: #1976D2;
+  /* Action Blue */
   --accent-glow: rgba(25, 118, 210, 0.25);
 
-  --excel-green: #107C41;      /* Microsoft Excel Green */
+  --excel-green: #107C41;
+  /* Microsoft Excel Green */
   --excel-dark: #0B552C;
   --excel-light: #E9F4EE;
 
-  --ink: #1A1A1A;              /* Professional Dark Gray */
+  --ink: #1A1A1A;
+  /* Professional Dark Gray */
   --ink-secondary: #424242;
-  --mute: #757575;             /* Supporting text */
-  --paper: #FFFFFF;            /* Pure White */
-  --mist: #F5F5F5;             /* Light Gray Background */
-  --line: #E0E0E0;             /* Professional borders */
+  --mute: #757575;
+  /* Supporting text */
+  --paper: #FFFFFF;
+  /* Pure White */
+  --mist: #F5F5F5;
+  /* Light Gray Background */
+  --line: #E0E0E0;
+  /* Professional borders */
   --line-focus: #1565C0;
-  --teal: #1565C0;             /* Primary action buttons */
+  --teal: #1565C0;
+  /* Primary action buttons */
   --teal2: #0D47A1;
   --amber: #EF6C00;
   --amberbg: #FFF3E0;
   --ok: #E8F5E9;
   --ok-text: #2E7D32;
-  --bg: #FAFAFA;               /* Professional background */
+  --bg: #FAFAFA;
+  /* Professional background */
   --card: #FFFFFF;
   --card-alt: #F9F9F9;
   --input-bg: #FFFFFF;
@@ -62,7 +75,8 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-html, body {
+html,
+body {
   height: 100%;
   width: 100%;
 }
@@ -77,7 +91,10 @@ body {
   overflow: hidden;
 }
 
-h1, h2, h3, .d {
+h1,
+h2,
+h3,
+.d {
   font-family: 'Plus Jakarta Sans', sans-serif;
   letter-spacing: -0.02em;
 }
@@ -116,6 +133,7 @@ h1, h2, h3, .d {
     height: min(900px, 96vh);
     border: 8px solid #0F172A;
   }
+
   #phone.expanded {
     max-width: 900px;
     border-radius: 24px;
@@ -140,8 +158,13 @@ h1, h2, h3, .d {
   border: 1px solid rgba(255, 255, 255, 0.2);
   display: none !important;
 }
+
 @media (min-width: 900px) and (pointer: fine) {
-  .view-toggle-pill { display: flex !important; align-items: center; gap: 6px; }
+  .view-toggle-pill {
+    display: flex !important;
+    align-items: center;
+    gap: 6px;
+  }
 }
 
 /* Screen Management */
@@ -189,7 +212,10 @@ button {
   color: inherit;
 }
 
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
   outline: 3px solid var(--amber);
   outline-offset: 2px;
 }
@@ -244,7 +270,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   cursor: pointer;
 }
 
-.btn-excel:hover, .btn-excel:active {
+.btn-excel:hover,
+.btn-excel:active {
   background: #0E6B38 !important;
   transform: scale(0.99);
 }
@@ -267,7 +294,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   pointer-events: none;
   opacity: 0.045;
   background-size: 40px 40px;
-  background-image: 
+  background-image:
     linear-gradient(to right, #D81B60 1px, transparent 1px),
     linear-gradient(to bottom, #D81B60 1px, transparent 1px);
   mask-image: radial-gradient(circle at 50% 50%, #000 30%, transparent 85%);
@@ -313,8 +340,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @keyframes splash-aura-pulse {
-  0% { transform: translate(-50%, -50%) scale(0.94); opacity: 0.75; }
-  100% { transform: translate(-50%, -50%) scale(1.08); opacity: 1; }
+  0% {
+    transform: translate(-50%, -50%) scale(0.94);
+    opacity: 0.75;
+  }
+
+  100% {
+    transform: translate(-50%, -50%) scale(1.08);
+    opacity: 1;
+  }
 }
 
 /* Top Status Bar & Beacon */
@@ -353,8 +387,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @keyframes pulse-dot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(0.8); }
+
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
 }
 
 /* Center Stage: Full Screen Optical Scanner Brand Experience */
@@ -383,8 +426,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @keyframes splash-float {
-  0% { transform: translateY(0px) scale(1); }
-  100% { transform: translateY(-8px) scale(1.01); }
+  0% {
+    transform: translateY(0px) scale(1);
+  }
+
+  100% {
+    transform: translateY(-8px) scale(1.01);
+  }
 }
 
 /* Brand Logo (Ultra-Crisp, Unboxed) */
@@ -441,8 +489,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @keyframes reticle-track {
-  0% { transform: scale(1); opacity: 0.85; }
-  100% { transform: scale(1.08); opacity: 1; border-color: #00F0FF; }
+  0% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+
+  100% {
+    transform: scale(1.08);
+    opacity: 1;
+    border-color: #00F0FF;
+  }
 }
 
 /* Laser Scanner Beam & Light Sheen */
@@ -470,13 +526,25 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @keyframes laser-sweep {
-  0% { top: 4%; }
-  100% { top: 96%; }
+  0% {
+    top: 4%;
+  }
+
+  100% {
+    top: 96%;
+  }
 }
 
 @keyframes laser-sheen-sweep {
-  0% { top: 4%; opacity: 0.5; }
-  100% { top: calc(96% - 56px); opacity: 0.9; }
+  0% {
+    top: 4%;
+    opacity: 0.5;
+  }
+
+  100% {
+    top: calc(96% - 56px);
+    opacity: 0.9;
+  }
 }
 
 /* Bottom Progress and Telemetry Pipeline */
@@ -808,9 +876,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @keyframes scanLaser {
-  0% { top: 35px; opacity: 0.85; }
-  50% { opacity: 1; }
-  100% { top: 255px; opacity: 0.85; }
+  0% {
+    top: 35px;
+    opacity: 0.85;
+  }
+
+  50% {
+    opacity: 1;
+  }
+
+  100% {
+    top: 255px;
+    opacity: 0.85;
+  }
 }
 
 .landing-status-pill {
@@ -1332,6 +1410,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   gap: 6px;
   color: #64748B;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .signin-remember-wrap input[type="checkbox"] {
@@ -1637,7 +1717,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @keyframes rotate {
-  100% { transform: rotate(360deg); }
+  100% {
+    transform: rotate(360deg);
+  }
 }
 
 .perm-guide-box {
@@ -1710,7 +1792,9 @@ label {
   margin: 14px 0 6px;
 }
 
-input, select, textarea {
+input,
+select,
+textarea {
   width: 100%;
   padding: 12px 14px;
   border: 1.5px solid var(--line);
@@ -1726,12 +1810,15 @@ select option {
   color: var(--ink);
 }
 
-input::placeholder, textarea::placeholder {
+input::placeholder,
+textarea::placeholder {
   color: var(--mute);
   opacity: 0.75;
 }
 
-input:focus, select:focus, textarea:focus {
+input:focus,
+select:focus,
+textarea:focus {
   border-color: var(--teal);
   outline: none;
 }
@@ -1993,9 +2080,20 @@ input:focus, select:focus, textarea:focus {
 }
 
 @keyframes pulse-attention {
-  0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(217, 119, 6, 0.6); }
-  70% { transform: scale(1); box-shadow: 0 0 0 6px rgba(217, 119, 6, 0); }
-  100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(217, 119, 6, 0); }
+  0% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(217, 119, 6, 0.6);
+  }
+
+  70% {
+    transform: scale(1);
+    box-shadow: 0 0 0 6px rgba(217, 119, 6, 0);
+  }
+
+  100% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(217, 119, 6, 0);
+  }
 }
 
 .kpi-tile-mint {
@@ -2191,9 +2289,11 @@ input:focus, select:focus, textarea:focus {
 .bento-emerald {
   background: #E8F7F0;
 }
+
 .bento-emerald .bento-icon-box {
   color: #059669;
 }
+
 .bento-emerald .bento-desc {
   color: #059669;
 }
@@ -2201,9 +2301,11 @@ input:focus, select:focus, textarea:focus {
 .bento-sky {
   background: #EBF5FE;
 }
+
 .bento-sky .bento-icon-box {
   color: #0284C7;
 }
+
 .bento-sky .bento-desc {
   color: #0284C7;
 }
@@ -2211,9 +2313,11 @@ input:focus, select:focus, textarea:focus {
 .bento-amber {
   background: #FEF3D6;
 }
+
 .bento-amber .bento-icon-box {
   color: #D97706;
 }
+
 .bento-amber .bento-desc {
   color: #B45309;
 }
@@ -2231,9 +2335,11 @@ input:focus, select:focus, textarea:focus {
 .bento-rose {
   background: #FDF0F5;
 }
+
 .bento-rose .bento-icon-box {
   color: #D81B60;
 }
+
 .bento-rose .bento-desc {
   color: #D81B60;
 }
@@ -2334,9 +2440,20 @@ input:focus, select:focus, textarea:focus {
 }
 
 @keyframes ekg-draw {
-  0% { stroke-dashoffset: 200; opacity: 0.7; }
-  50% { stroke-dashoffset: 0; opacity: 1; }
-  100% { stroke-dashoffset: -200; opacity: 0.7; }
+  0% {
+    stroke-dashoffset: 200;
+    opacity: 0.7;
+  }
+
+  50% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+
+  100% {
+    stroke-dashoffset: -200;
+    opacity: 0.7;
+  }
 }
 
 /* Automated Clinical Triage Alert Card */
@@ -2431,8 +2548,15 @@ input:focus, select:focus, textarea:focus {
   margin: 18px 0 10px;
 }
 
-.sec h3 { font-size: 17px; }
-.sec button { color: var(--teal); font-weight: 600; font-size: 13.5px; }
+.sec h3 {
+  font-size: 17px;
+}
+
+.sec button {
+  color: var(--teal);
+  font-weight: 600;
+  font-size: 13.5px;
+}
 
 .camp {
   background: #fff;
@@ -2457,8 +2581,15 @@ input:focus, select:focus, textarea:focus {
   gap: 8px;
 }
 
-.camp b { font-weight: 600; font-size: 14.5px; }
-.camp small { color: var(--mute); font-size: 12px; }
+.camp b {
+  font-weight: 600;
+  font-size: 14.5px;
+}
+
+.camp small {
+  color: var(--mute);
+  font-size: 12px;
+}
 
 .pb {
   height: 6px;
@@ -2514,9 +2645,24 @@ input:focus, select:focus, textarea:focus {
   flex: none;
 }
 
-.rec div { flex: 1; min-width: 0; }
-.rec b { font-size: 14.5px; font-weight: 700; color: #0F172A; }
-.rec small { color: #64748B; font-size: 12px; font-weight: 500; display: block; margin-top: 2px; }
+.rec div {
+  flex: 1;
+  min-width: 0;
+}
+
+.rec b {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #0F172A;
+}
+
+.rec small {
+  color: #64748B;
+  font-size: 12px;
+  font-weight: 500;
+  display: block;
+  margin-top: 2px;
+}
 
 .tag {
   font-size: 11px;
@@ -2529,9 +2675,20 @@ input:focus, select:focus, textarea:focus {
   letter-spacing: 0.02em;
 }
 
-.tag.w { background: #FEF3C7; color: #B45309; }
-.tag.r { background: #F1F5F9; color: #64748B; }
-.tag.err { background: #FEE2E2; color: #DC2626; }
+.tag.w {
+  background: #FEF3C7;
+  color: #B45309;
+}
+
+.tag.r {
+  background: #F1F5F9;
+  color: #64748B;
+}
+
+.tag.err {
+  background: #FEE2E2;
+  color: #DC2626;
+}
 
 /* Floating Frosted Glass Bottom Navigation Bar */
 .nav {
@@ -2591,12 +2748,12 @@ input:focus, select:focus, textarea:focus {
 
 #scan .top {
   background: #0B1420;
-  border-bottom: 1px solid rgba(255,255,255,0.1);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
   color: #fff;
 }
 
 #scan .back {
-  background: rgba(255,255,255,0.15);
+  background: rgba(255, 255, 255, 0.15);
   color: #fff;
 }
 
@@ -2635,7 +2792,7 @@ input:focus, select:focus, textarea:focus {
   color: #9aa8b6;
   font-size: 11px;
   position: relative;
-  box-shadow: 0 12px 28px rgba(0,0,0,0.3);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.3);
 }
 
 .sheet:before {
@@ -2644,6 +2801,21 @@ input:focus, select:focus, textarea:focus {
   font: 700 13px 'Bricolage Grotesque';
   color: #44566a;
   margin-bottom: 6px;
+}
+
+.ov .sheet {
+  width: 100%;
+  max-width: 420px;
+  aspect-ratio: auto;
+  transform: none;
+  background-image: none;
+  color: var(--ink);
+  font-size: inherit;
+}
+
+.ov .sheet:before {
+  content: none;
+  display: none;
 }
 
 .cr {
@@ -2655,10 +2827,37 @@ input:focus, select:focus, textarea:focus {
   pointer-events: none;
 }
 
-.cr.a { left: 12%; top: 10%; border-right: 0; border-bottom: 0; border-radius: 10px 0 0 0; }
-.cr.b { right: 12%; top: 10%; border-left: 0; border-bottom: 0; border-radius: 0 10px 0 0; }
-.cr.c { left: 12%; bottom: 10%; border-right: 0; border-top: 0; border-radius: 0 0 0 10px; }
-.cr.d { right: 12%; bottom: 10%; border-left: 0; border-top: 0; border-radius: 0 0 10px 0; }
+.cr.a {
+  left: 12%;
+  top: 10%;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 10px 0 0 0;
+}
+
+.cr.b {
+  right: 12%;
+  top: 10%;
+  border-left: 0;
+  border-bottom: 0;
+  border-radius: 0 10px 0 0;
+}
+
+.cr.c {
+  left: 12%;
+  bottom: 10%;
+  border-right: 0;
+  border-top: 0;
+  border-radius: 0 0 0 10px;
+}
+
+.cr.d {
+  right: 12%;
+  bottom: 10%;
+  border-left: 0;
+  border-top: 0;
+  border-radius: 0 0 10px 0;
+}
 
 .ln {
   position: absolute;
@@ -2673,8 +2872,13 @@ input:focus, select:focus, textarea:focus {
 }
 
 @keyframes sw2 {
-  from { top: 12%; }
-  to { top: 86%; }
+  from {
+    top: 12%;
+  }
+
+  to {
+    top: 86%;
+  }
 }
 
 .flash {
@@ -2691,8 +2895,13 @@ input:focus, select:focus, textarea:focus {
 }
 
 @keyframes fl {
-  from { opacity: 0.95; }
-  to { opacity: 0; }
+  from {
+    opacity: 0.95;
+  }
+
+  to {
+    opacity: 0;
+  }
 }
 
 .steps {
@@ -2878,7 +3087,9 @@ input:focus, select:focus, textarea:focus {
   -webkit-overflow-scrolling: touch;
 }
 
-.review-tabs::-webkit-scrollbar { display: none; }
+.review-tabs::-webkit-scrollbar {
+  display: none;
+}
 
 .review-tab-btn {
   padding: 8px 16px;
@@ -2924,7 +3135,7 @@ input:focus, select:focus, textarea:focus {
   gap: 12px;
 }
 
-.form-grid > div {
+.form-grid>div {
   display: flex;
   flex-direction: column;
 }
@@ -2966,7 +3177,7 @@ input:focus, select:focus, textarea:focus {
   display: flex;
 }
 
-.ov > div {
+.ov>div {
   background: var(--paper);
   width: 100%;
   border-radius: 26px 26px 0 0;
@@ -2979,7 +3190,7 @@ input:focus, select:focus, textarea:focus {
 /* Toast Notification */
 .toast {
   position: fixed;
-  bottom: 24px;
+  bottom: 84px;
   left: 50%;
   transform: translateX(-50%) translateY(30px);
   width: calc(100% - 32px);
@@ -3002,7 +3213,7 @@ input:focus, select:focus, textarea:focus {
   font-weight: 500;
   text-align: center;
   word-break: break-word;
-  box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
 }
@@ -3159,7 +3370,8 @@ input:focus, select:focus, textarea:focus {
   background: #F0FDF4;
 }
 
-.excel-table td.row-num, .excel-table th.col-corner {
+.excel-table td.row-num,
+.excel-table th.col-corner {
   background: #F1F5F9;
   color: #64748B;
   font-weight: 800;
@@ -3190,6 +3402,7 @@ input:focus, select:focus, textarea:focus {
   gap: 6px;
   scrollbar-width: none;
 }
+
 .excel-sheet-tabs::-webkit-scrollbar {
   display: none;
 }
@@ -3295,9 +3508,12 @@ input:focus, select:focus, textarea:focus {
 }
 
 @keyframes pulse-missing {
-  0%, 100% {
+
+  0%,
+  100% {
     box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25);
   }
+
   50% {
     box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.45);
   }
@@ -3307,10 +3523,14 @@ input:focus, select:focus, textarea:focus {
 .hypertensive-crisis-pulse {
   animation: pulse-crisis 1.5s infinite ease-in-out !important;
 }
+
 @keyframes pulse-crisis {
-  0%, 100% {
+
+  0%,
+  100% {
     box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.4);
   }
+
   50% {
     box-shadow: 0 0 0 6px rgba(220, 38, 38, 0.15);
   }
@@ -3448,6 +3668,174 @@ textarea.field-flagged-red:focus,
   box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25) !important;
   outline: none !important;
 }
+
+/* ==========================================================================
+   Apple-Style Grouped Settings & Clean Sheets (Organization, Camp Codes, Team)
+   ========================================================================== */
+.ios-section-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #6E6E73;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 0 4px;
+  margin: 18px 0 7px;
+}
+
+.ios-group {
+  background: #ffffff;
+  border-radius: 16px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.03);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+.ios-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 15px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+  color: inherit;
+  font-family: inherit;
+}
+
+.ios-row + .ios-row {
+  border-top: 1px solid #F1F5F9;
+}
+
+button.ios-row:active,
+.ios-row.tappable:active {
+  background-color: #F8FAFC;
+}
+
+.ios-glyph {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ios-row-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.ios-row-title {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #0F172A;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ios-row-sub {
+  display: block;
+  font-size: 12px;
+  color: #64748B;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ios-chevron {
+  width: 16px;
+  height: 16px;
+  color: #CBD5E1;
+  flex-shrink: 0;
+}
+
+.ios-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  background: #F1F5F9;
+  padding: 3px;
+  border-radius: 11px;
+  margin-bottom: 14px;
+}
+
+.ios-seg-btn {
+  border: none;
+  background: transparent;
+  padding: 7px 10px;
+  border-radius: 8.5px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #64748B;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.ios-seg-btn.active {
+  background: #ffffff;
+  color: #0F172A;
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+.ios-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: #F1F5F9;
+  color: #0F172A;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ios-chip-btn:active {
+  opacity: 0.75;
+}
+
+.ios-chip-btn.primary {
+  background: #EFF6FF;
+  color: #007AFF;
+}
+
+.ios-chip-btn.danger {
+  background: #FEF2F2;
+  color: #DC2626;
+}
+
+.ios-modal-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: none;
+  background: #F1F5F9;
+  color: #64748B;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
 
 
 

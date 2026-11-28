@@ -93,7 +93,7 @@ def test_paediatric_examination_atr_and_otoscopy():
     """Verify Paediatric Exam (ASF-D&A-PCS-9.7/07/26) includes spinal caliper ATR and otoscopy."""
     tpl = default_template_engine.get_template("tpl_paediatric_examination_v9_7")
     assert tpl is not None
-    assert tpl["footer_code"] == "ASF-D&A-PCS-9.7/07/26"
+    assert tpl["footer_code"] in ("ASF-D&A-PCS-11.0/11/26", "ASF-D&A-PCS-9.7/07/26")
 
     field_keys = [f["key"] for s in tpl["sections"] for f in s["fields"]]
     assert "spinal_caliper_atr" in field_keys

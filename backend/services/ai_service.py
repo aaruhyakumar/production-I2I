@@ -49,10 +49,10 @@ a string or null and confidence is a number from 0 to 1.
 Rules:
 - Never guess. If a field is blank, return [null, 1].
 - If you cannot read it, return [null, a number below 0.5].
-- Yes or No fields return exactly 'Yes', 'No' or null.
-- Normal or abnormal fields return exactly 'Normal', 'Abnormal' or null, with details in the _d field.
-- Abdomen: If normal, extract as "Soft, non-tender, no organomegaly". Never include "Existing" in abdomen.
-- Central Nervous System (CNS): If normal, extract as "Conscious and oriented, normal reflexes" (or "Conscious and oriented").
+- Yes or No fields (except ENT/system/dental abnormalities): return 'Yes', 'No', or null; if a medicine/allergy/surgery detail is written, ALSO put the written detail into the corresponding `_d` key (e.g. `current_medication_d`, `allergy_d`, `past_surgery_d`) or return `'Yes — <details>'`.
+- Normal or abnormal fields: for general toggles (`vital_signs_status`, `gait_status`, `dental_status`), return 'Normal', 'Abnormal', or null, with specifics in `vital_signs_details`, `gait_details`, `dental_abnormality`. For ENT/System fields (`otoscope_right_ear`, `otoscope_left_ear`, `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair`), extract the SPECIFIC finding directly (e.g. `'Wax'`, `'Ear Discharge'`, `'DNS'`, `'Tonsillitis'`, `'Normal'`, `'NAD'`) rather than bare `'Abnormal'`. If completely blank/unmarked, return `[null, 1]`.
+- Abdomen: If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal"). Never include "Existing" in abdomen.
+- Central Nervous System (CNS): If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal").
 - Pediatric Social History: For paediatric / school screening sheets, children do not have smoking or alcohol history; return null or "N/A".
 - Copy numbers exactly as written. Do not convert units.
 - Doctors' shorthand may appear: BP, PR, HR, Wt, Ht, RBS, NAD, WNL, HTN, T2DM, Adv, F/U, Ref, Rx, O/E, H/O, C/O.
@@ -92,10 +92,10 @@ Return only valid JSON. For every field return [value, confidence], where value 
 Rules:
 - Never guess. If a field is blank, return [null, 1].
 - If you cannot read it, return [null, a number below 0.5].
-- Yes or No fields return exactly 'Yes', 'No' or null.
-- Normal or abnormal fields return exactly 'Normal', 'Abnormal' or null, with details in the _d field.
-- Abdomen: If normal, extract as "Soft, non-tender, no organomegaly". Never include "Existing" in abdomen.
-- Central Nervous System (CNS): If normal, extract as "Conscious and oriented, normal reflexes" (or "Conscious and oriented").
+- Yes or No fields (except ENT/system/dental abnormalities): return 'Yes', 'No', or null; if a medicine/allergy/surgery detail is written, ALSO put the written detail into the corresponding `_d` key (e.g. `current_medication_d`, `allergy_d`, `past_surgery_d`) or return `'Yes — <details>'`.
+- Normal or abnormal fields: for general toggles (`vital_signs_status`, `gait_status`, `dental_status`), return 'Normal', 'Abnormal', or null, with specifics in `vital_signs_details`, `gait_details`, `dental_abnormality`. For ENT/System fields (`otoscope_right_ear`, `otoscope_left_ear`, `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair`), extract the SPECIFIC finding directly (e.g. `'Wax'`, `'Ear Discharge'`, `'DNS'`, `'Tonsillitis'`, `'Normal'`, `'NAD'`) rather than bare `'Abnormal'`. If completely blank/unmarked, return `[null, 1]`.
+- Abdomen: If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal"). Never include "Existing" in abdomen.
+- Central Nervous System (CNS): If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal").
 - Pediatric Social History: For paediatric / school screening sheets, children do not have smoking or alcohol history; return null or "N/A".
 - Checkboxes, tick marks & options:
   * Any checkmark (✓), tick, diagonal slash (/), vertical stroke (|), dot, filled square, or circled option indicates selected (Yes or the chosen option).
@@ -132,6 +132,35 @@ Rules:
 - Common camp shorthand to recognize:
   * 'NAD' (No Abnormality Detected), 'WNL' (Within Normal Limits), 'DNS' (Deviated Nasal Septum), 'CSOM' (Chronic Suppurative Otitis Media), 'AOM' (Acute Otitis Media), 'TM intact/dull/retracted', 'Caries irt [tooth#]' (irt = in relation to), 'Pediculosis' (Head lice), 'Pityriasis alba', 'C/O' (Complains of), 'H/O' (History of), 'Ref' (Referred), 'Adv' (Advised).
   * Do not invent diagnoses or extrapolate advice not present on paper.
+- Page 1 Medical History & Family Members (read carefully — NEVER skip):
+  * `known_allergies`: Extract 'No' / 'Yes' and any written allergy details (`allergy_d` or `'Yes — Peanuts'`).
+  * `current_medication`: Look at "Current Long-Term Medications" / "Current/Previous Medications". If 'Yes' is ticked or any drug name is written, extract `'Yes — <medicine name & dose>'` into `current_medication` (and/or `current_medication_d`). If 'No' is ticked, return 'No'.
+  * `past_surgery`: Extract 'No' / 'Yes' plus any written surgical details.
+  * `vaccinated_for_age`: Look at "Vaccinated for Age" checkboxes (`Yes` / `No` / details) and extract `'Yes'` or `'No'` into `vaccinated_for_age`.
+  * `behaviour_concerns` & `other_medical_issues`: Transcribe any checked/written notes.
+  * `family_adults_count` & `family_minors_count`: Look at Family section for "Number of Adults" and "Number of Minors/Children" (or total family members -> `immediate_family_count`). Always extract the exact numbers! Also extract any family medical history conditions (`fh_diabetes`, `fh_hypertension`, `fh_heart`, `fh_thyroid`, `fh_asthma`, `fh_cancer`, `fh_epilepsy`, `fh_others`) if present.
+- Page 2 Vitals, BMI & ATR:
+  * Always extract `exam_date`, `height`, `weight`, `waist_circumference`, `bmi` (read printed/written BMI directly into `bmi`), `blood_pressure`, `pulse`, and `spinal_caliper_atr` (degrees or Nil/NAD).
+  * Extract `vital_signs_status` (`Normal`/`Abnormal`) and `vital_signs_details` if written, plus `gait_status` (`Normal`/`Abnormal`) and `gait_details`.
+- Examination Form (v11.0 / v9.7) Specific Fields & Checkboxes:
+  * Otoscope Findings (SEPARATE Right Ear & Left Ear):
+    - Capture `otoscope_right_ear` (Right Ear R) and `otoscope_left_ear` (Left Ear L) independently as SEPARATE fields. Never collapse them into one field or guess 'Normal' if the section was left blank!
+    - Checkboxes: Wax [ ], Ear Discharge [ ], Foreign body [ ], Tympanic membrane perforation [ ], and Others: ____.
+    - If Normal/NAD/WNL/Clear is marked or written, extract 'Normal' or 'NAD'. If completely blank/unexamined, extract [null, 1].
+    - If any checkbox is ticked, extract ALL ticked conditions directly (e.g. 'Wax', 'Ear Discharge', 'Foreign body', 'TM perforation'). Never return bare 'Abnormal' when checkboxes/text are present.
+    - CRITICAL for Others: If 'Others: ____' has handwritten or stamped text (e.g. 'Fungal debris', 'Otitis externa', 'Retracted TM', 'Dull TM', 'Erythema'), ALWAYS include 'Others: <handwritten text>' or append it directly (e.g. 'Wax; Others: Fungal debris').
+  * Nose, Throat, Skin, Hair (SEPARATE fields):
+    - Extract `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair` independently.
+    - If NORMAL column is ticked or 'N'/'Normal'/'NAD'/'WNL' written, extract 'Normal' or 'NAD'. If left blank/unmarked, return [null, 1] (do NOT default blank to Normal).
+    - If SPECIFY DETAILS IF ABNORMAL has ANY written notes (e.g. 'DNS', 'Bilateral Tonsillitis Grade 2', 'Pityriasis alba', 'Pediculosis'), extract that SPECIFIC abnormality text directly into `sys_nose`, `sys_throat`, `sys_skin`, or `sys_hair` instead of bare 'Abnormal'!
+  * OTHER SYSTEMS EXAMINATION: Extract all handwritten text or notes in 'OTHER SYSTEMS EXAMINATION' (RS, CVS, Abdomen, CNS, or any other findings) into `sys_other_systems`. For Abdomen and CNS when normal, use 'Normal' or 'NAD'.
+  * Vision: Checkboxes: Unaided [ ], Aided - Glass [ ], Lens [ ], Not brought glass [ ], couldn’t be Assessed [ ]. Extract the selected category into `vision_aid_status`. Distant visual acuity 6/___ for Right Eye and Left Eye into `vision_distant_right` and `vision_distant_left`.
+  * Dental:
+    - Extract BOTH `dental_status` ('Normal' or 'Abnormal') AND `dental_abnormality` (specific abnormality).
+    - If NORMAL is ticked, `dental_status`='Normal'.
+    - If any ABNORMALITY box is ticked (Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, Mobile Teeth, Fractured Tooth, Fluorosis) or written in Others: ____, extract `dental_status`='Abnormal' AND extract ALL specific abnormalities into `dental_abnormality` (e.g. 'Caries, Calculus' or 'Caries; Others: Crowding irt lower anteriors').
+  * Doctor's Advice (`doctor_advice`): Transcribe 'Doctor’s Advice: ____' into `doctor_advice`.
+  * Specialist Referred to (`specialist_referred_to`): Transcribe 'Specialist Referred to: ____'.
 - Numerical fidelity:
   * Copy numbers exactly as written: never round, interpolate, shift decimal points (e.g. if written '15.4' or '154', copy exactly), or convert units.
 
@@ -142,7 +171,7 @@ History: known_allergies, current_medication, past_surgery, vaccinated_for_age, 
 Consent: consent_screening, consent_first_aid, consent_data_research, parent_signature
 Vitals & Growth: exam_date, height, weight, waist_circumference, bmi, blood_pressure, pulse, spinal_caliper_atr
 General & ENT: vital_signs_status, vital_signs_details, gait_status, gait_details, otoscope_right_ear, otoscope_left_ear, sys_nose, sys_throat, sys_skin, sys_hair, sys_other_systems
-Vision & Dental: vision_aid_status, vision_distant_right, vision_distant_left, vision_color, dental_status, dental_abnormality, dental_advice, specialist_referred_to, doctor_name, doctor_signature"""
+Vision & Dental: vision_aid_status, vision_distant_right, vision_distant_left, dental_status, dental_abnormality, dental_advice, doctor_advice, specialist_referred_to, doctor_name, doctor_signature"""
 
 def get_prompt_for_target_group(target_group: Optional[str]) -> str:
     """Return the prompt matching the selected form family, with paediatric keys only for paediatric scans."""
@@ -948,13 +977,44 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
                     return cs
         return None
 
+    def _combine_status_and_detail(raw_val: Any, detail_str: Optional[str], prefer_detail_on_abnormal: bool = True) -> Any:
+        if raw_val is None and detail_str:
+            return [detail_str, 0.90]
+        if isinstance(raw_val, list) and len(raw_val) >= 1:
+            v0 = _clean_str(raw_val[0])
+            conf = float(raw_val[1]) if len(raw_val) >= 2 else 0.95
+            if detail_str:
+                if v0 is None or (prefer_detail_on_abnormal and str(v0).strip().lower() in ("abnormal", "abn", "ab")):
+                    return [detail_str, conf]
+                if str(v0).strip().lower() not in str(detail_str).strip().lower() and detail_str.lower() not in str(v0).lower():
+                    return [f"{v0} — {detail_str}", conf]
+            return raw_val
+        if isinstance(raw_val, str):
+            v0 = _clean_str(raw_val)
+            if detail_str:
+                if v0 is None or (prefer_detail_on_abnormal and v0.lower() in ("abnormal", "abn", "ab")):
+                    return detail_str
+                if detail_str.lower() not in v0.lower():
+                    return f"{v0} — {detail_str}"
+            return v0
+        return raw_val
+
+    med_hist_raw_d = _fdet("medications_d", "current_medication_d", "current_medication_details", "current_previous_medications_d")
+    allergy_d_val = _fdet("allergy_d", "known_allergies_d", "known_allergies_details")
+    surgery_d_val = _fdet("surgery_d", "past_surgery_d", "past_surgery_details", "previous_surgery_hospitalization_d")
+    vaccine_d_val = _fdet("vaccinated_for_age_d", "immunization_d", "immunization_details")
+
     medical_history = {
-        "known_allergies": _format_meta_field(med_hist_raw.get("known_allergies") or _fval("known_allergies", "allergy", "any_known_allergy"), 1, details=_fdet("allergy_d", "known_allergies_details")),
+        "known_allergies": _format_meta_field(med_hist_raw.get("known_allergies") or _fval("known_allergies", "allergy", "any_known_allergy"), 1, details=allergy_d_val),
         "abdominal_pain_indigestion_constipation": _format_meta_field(med_hist_raw.get("abdominal_pain_indigestion_constipation") or _fval("abdominal_pain_indigestion_constipation", "abdominal", "abdominal_pain"), 1, details=_fdet("abdominal_d", "abdominal_pain_d")),
         "irregular_pcod_menopause": _format_meta_field(med_hist_raw.get("irregular_pcod_menopause") or _fval("irregular_pcod_menopause", "menstrual", "pcod"), 1, details=_fdet("menstrual_d")),
         "skin_hair_ear_nose_problems": _format_meta_field(med_hist_raw.get("skin_hair_ear_nose_problems") or _fval("skin_hair_ear_nose_problems", "skin_ear_nose", "skin_hair_ear_nose_problem"), 1, details=_fdet("skin_ear_nose_d")),
-        "current_previous_medications": _format_meta_field(med_hist_raw.get("current_previous_medications") or _fval("current_previous_medications", "medications", "any_current_previous_medications"), 1, details=_fdet("medications_d")),
-        "previous_surgery_hospitalization": _format_meta_field(med_hist_raw.get("previous_surgery_hospitalization") or _fval("previous_surgery_hospitalization", "surgery", "any_previous_surgery_hospitalization"), 1, details=_fdet("surgery_d")),
+        "current_previous_medications": _format_meta_field(med_hist_raw.get("current_previous_medications") or med_hist_raw.get("current_medication") or _fval("current_medication", "current_previous_medications", "medications", "any_current_previous_medications"), 1, details=med_hist_raw_d),
+        "current_medication": _format_meta_field(med_hist_raw.get("current_medication") or med_hist_raw.get("current_previous_medications") or _fval("current_medication", "current_previous_medications", "medications", "any_current_previous_medications"), 1, details=med_hist_raw_d),
+        "previous_surgery_hospitalization": _format_meta_field(med_hist_raw.get("previous_surgery_hospitalization") or med_hist_raw.get("past_surgery") or _fval("past_surgery", "previous_surgery_hospitalization", "surgery", "any_previous_surgery_hospitalization"), 1, details=surgery_d_val),
+        "past_surgery": _format_meta_field(med_hist_raw.get("past_surgery") or med_hist_raw.get("previous_surgery_hospitalization") or _fval("past_surgery", "previous_surgery_hospitalization", "surgery", "any_previous_surgery_hospitalization"), 1, details=surgery_d_val),
+        "vaccinated_for_age": _format_meta_field(med_hist_raw.get("vaccinated_for_age") or _fval("vaccinated_for_age", "immunization_status", "vaccination_status", "vaccinated"), 1, details=vaccine_d_val),
+        "behaviour_concerns": _format_meta_field(med_hist_raw.get("behaviour_concerns") or _fval("behaviour_concerns", "behavior_concerns"), 1, details=_fdet("behaviour_concerns_d")),
         "social_history": _format_meta_field(med_hist_raw.get("social_history") or _fval("social_history", "social"), 1, details=_fdet("social_d")),
         "physical_activity": _format_meta_field(med_hist_raw.get("physical_activity") or _fval("physical_activity", "activity"), 1, details=_fdet("activity_d")),
         "other_medical_issues": _format_meta_field(med_hist_raw.get("other_medical_issues") or _fval("other_medical_issues", "other_issues"), 1),
@@ -962,7 +1022,27 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
         "personal_physician": _format_meta_field(med_hist_raw.get("personal_physician") or _fval("personal_physician", "physician", "pediatrician_name"), 1),
     }
 
+    adults_raw = fam_hist_raw.get("family_adults_count") or _fval("family_adults_count", "adults_count")
+    minors_raw = fam_hist_raw.get("family_minors_count") or _fval("family_minors_count", "minors_count", "children_count")
+    total_fam_raw = fam_hist_raw.get("immediate_family_count") or med_hist_raw.get("immediate_family_count") or _fval("immediate_family_count", "family_members", "total_family_members")
+    if not total_fam_raw:
+        try:
+            a_v = adults_raw[0] if isinstance(adults_raw, list) else (adults_raw.get("value") if isinstance(adults_raw, dict) else adults_raw)
+            m_v = minors_raw[0] if isinstance(minors_raw, list) else (minors_raw.get("value") if isinstance(minors_raw, dict) else minors_raw)
+            a_i = int(re.findall(r'\d+', str(a_v))[0]) if a_v is not None and re.findall(r'\d+', str(a_v)) else 0
+            m_i = int(re.findall(r'\d+', str(m_v))[0]) if m_v is not None and re.findall(r'\d+', str(m_v)) else 0
+            if a_i > 0 or m_i > 0:
+                total_fam_raw = [str(a_i + m_i), 0.95]
+                if not medical_history["immediate_family_count"].get("value"):
+                    medical_history["immediate_family_count"] = _format_meta_field(total_fam_raw, 1)
+        except Exception:
+            pass
+
     family_history = {
+        "family_adults_count": _format_meta_field(adults_raw, 1),
+        "family_minors_count": _format_meta_field(minors_raw, 1),
+        "immediate_family_count": _format_meta_field(total_fam_raw, 1),
+        "pediatrician_name": _format_meta_field(fam_hist_raw.get("pediatrician_name") or _fval("pediatrician_name", "personal_physician", "physician"), 1),
         "thyroid": _format_meta_field(fam_hist_raw.get("thyroid") or _fval("thyroid", "fh_thyroid"), 1, details=_fdet("fh_thyroid_d")),
         "diabetes": _format_meta_field(fam_hist_raw.get("diabetes") or _fval("diabetes", "fh_diabetes"), 1, details=_fdet("fh_diabetes_d")),
         "heart_disease": _format_meta_field(fam_hist_raw.get("heart_disease") or _fval("heart_disease", "fh_heart"), 1, details=_fdet("fh_heart_d")),
@@ -973,17 +1053,25 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
         "other_conditions": _format_meta_field(fam_hist_raw.get("other_conditions") or _fval("other_conditions", "fh_others"), 1, details=_fdet("fh_others_d")),
     }
 
+    extracted_bmi_field = health_raw.get("bmi") or _fval("bmi", "body_mass_index")
+    effective_bmi_field = extracted_bmi_field if (extracted_bmi_field and (not isinstance(extracted_bmi_field, list) or extracted_bmi_field[0] is not None)) else ([str(flags_meta["calculated_bmi"]), 0.99] if flags_meta["calculated_bmi"] is not None else None)
+
     health_assessment = {
         "patient_name": _format_meta_field(health_raw.get("patient_name") or fields.get("full_name") or fields.get("person_name"), 2),
         "examination_date": _format_meta_field(health_raw.get("examination_date") or fields.get("exam_date"), 2),
         "height_cm": _format_meta_field(health_raw.get("height_cm") or fields.get("height_cm") or fields.get("height"), 2),
         "weight_kg": _format_meta_field(health_raw.get("weight_kg") or fields.get("weight_kg") or fields.get("weight"), 2),
+        "bmi": _format_meta_field(effective_bmi_field, 2),
         "pulse_bpm": _format_meta_field(health_raw.get("pulse_bpm") or fields.get("pulse") or fields.get("pulse_bpm"), 2),
         "blood_pressure_mmhg": _format_meta_field(health_raw.get("blood_pressure_mmhg") or fields.get("bp") or fields.get("blood_pressure"), 2),
         "random_blood_sugar_mgdl": _format_meta_field(health_raw.get("random_blood_sugar_mgdl") or fields.get("rbs") or fields.get("random_blood_sugar_mgdl"), 2),
         "waist_circumference_cm": _format_meta_field(health_raw.get("waist_circumference_cm") or fields.get("waist_cm") or fields.get("waist_circumference") or fields.get("waist"), 2),
         "atr_degrees": _format_meta_field(health_raw.get("atr_degrees") or fields.get("spinal_caliper_atr") or fields.get("atr") or fields.get("atr_degrees"), 2),
         "spinal_caliper_atr": _format_meta_field(health_raw.get("spinal_caliper_atr") or fields.get("spinal_caliper_atr") or fields.get("atr") or fields.get("atr_degrees"), 2),
+        "vital_signs_status": _format_meta_field(health_raw.get("vital_signs_status") or _fval("vital_signs_status"), 2),
+        "vital_signs_details": _format_meta_field(health_raw.get("vital_signs_details") or _fval("vital_signs_details", "vital_signs_status_d"), 2),
+        "gait_status": _format_meta_field(health_raw.get("gait_status") or _fval("gait_status"), 2),
+        "gait_details": _format_meta_field(health_raw.get("gait_details") or _fval("gait_details", "gait_status_d"), 2),
         "ecg_notes": _format_meta_field(health_raw.get("ecg_notes") or fields.get("ecg"), 2),
         "echo_notes": _format_meta_field(health_raw.get("echo_notes") or fields.get("echo"), 2),
         "pallor": _format_meta_field(health_raw.get("pallor") or fields.get("pallor"), 2),
@@ -1003,19 +1091,19 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
             t = re.sub(r'[\(\[\{]\s*[\)\]\}]', '', t).strip()
             t = re.sub(r'[,;\-\s]+$', '', t).strip()
 
-            if field_name == "abdomen":
-                if not t or re.search(r'^(normal|nad)$', t, re.IGNORECASE) or (re.search(r'\bnormal\b', t, re.IGNORECASE) and re.search(r'\bnad\b', t, re.IGNORECASE)):
-                    return "Soft, non-tender, no organomegaly"
-                if re.search(r'soft|non-?tender|organomegaly', t, re.IGNORECASE):
-                    t = re.sub(r'\b(normal|nad)\s*[\(/\-]*\s*', '', t, flags=re.IGNORECASE)
-                    t = re.sub(r'[\(\)]', '', t).strip()
-                    if not any(k in t.lower() for k in ("tender", "mass", "hepatomegaly", "splenomegaly", "guarding")):
-                        return "Soft, non-tender, no organomegaly"
-            elif field_name == "cns":
-                if not t or re.search(r'^(normal|nad)$', t, re.IGNORECASE) or (re.search(r'\bnormal\b', t, re.IGNORECASE) and re.search(r'\bnad\b', t, re.IGNORECASE)):
-                    return "Conscious and oriented, normal reflexes"
-                if re.search(r'conscious|oriented', t, re.IGNORECASE):
-                    return "Conscious and oriented, normal reflexes"
+            if field_name in ("abdomen", "cns"):
+                if not t:
+                    return "Normal"
+                if re.search(r'^nad$', t, re.IGNORECASE) or re.search(r'^n\.a\.d\.?$', t, re.IGNORECASE):
+                    return "NAD"
+                if re.search(r'^normal$', t, re.IGNORECASE) or (re.search(r'\bnormal\b', t, re.IGNORECASE) and re.search(r'\bnad\b', t, re.IGNORECASE)):
+                    return "Normal"
+                if field_name == "abdomen" and re.search(r'soft|non-?tender|organomegaly', t, re.IGNORECASE):
+                    if not any(k in t.lower() for k in ("tender", "mass", "hepatomegaly", "splenomegaly", "guarding")) or re.search(r'non-?tender|no\s+organomegaly', t, re.IGNORECASE):
+                        return "Normal"
+                if field_name == "cns" and re.search(r'conscious|oriented', t, re.IGNORECASE):
+                    if not any(k in t.lower() for k in ("deficit", "weakness", "seizure", "drowsy", "abnormal")):
+                        return "Normal"
 
             # If both Normal and NAD are present, standardize to Normal
             if re.search(r'\bnormal\b', t, re.IGNORECASE) and re.search(r'\bnad\b', t, re.IGNORECASE):
@@ -1030,18 +1118,41 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
             return _sanitize_text(val)
         return val
 
+    oto_r_d = _fdet("otoscope_right_ear_d", "otoscopy_right_ear_d")
+    oto_l_d = _fdet("otoscope_left_ear_d", "otoscopy_left_ear_d")
+    nose_d_val = _fdet("nose_d", "sys_nose_d")
+    throat_d_val = _fdet("throat_d", "sys_throat_d")
+    skin_d_val = _fdet("skin_d", "sys_skin_d")
+    hair_d_val = _fdet("hair_d", "sys_hair_d")
+
+    oto_r_val = _combine_status_and_detail(sys_raw.get("otoscope_right_ear") or _fval("otoscope_right_ear", "otoscopy_right_ear"), oto_r_d, prefer_detail_on_abnormal=True)
+    oto_l_val = _combine_status_and_detail(sys_raw.get("otoscope_left_ear") or _fval("otoscope_left_ear", "otoscopy_left_ear"), oto_l_d, prefer_detail_on_abnormal=True)
+    nose_val = _combine_status_and_detail(sys_raw.get("nose") or sys_raw.get("sys_nose") or _fval("sys_nose", "nose"), nose_d_val, prefer_detail_on_abnormal=True)
+    throat_val = _combine_status_and_detail(sys_raw.get("throat") or sys_raw.get("sys_throat") or _fval("sys_throat", "throat"), throat_d_val, prefer_detail_on_abnormal=True)
+    skin_val = _combine_status_and_detail(sys_raw.get("skin") or sys_raw.get("sys_skin") or _fval("sys_skin", "skin"), skin_d_val, prefer_detail_on_abnormal=True)
+    hair_val = _combine_status_and_detail(sys_raw.get("hair") or sys_raw.get("sys_hair") or _fval("sys_hair", "hair"), hair_d_val, prefer_detail_on_abnormal=True)
+
     system_examination = {
-        "ear": _format_meta_field(sys_raw.get("ear") or _fval("ear", "otoscope_right_ear", "otoscope_left_ear"), 2, details=_fdet("ear_d", "otoscope_right_ear", "otoscope_left_ear")),
-        "nose": _format_meta_field(sys_raw.get("nose") or _fval("nose", "sys_nose"), 2, details=_fdet("nose_d", "sys_nose_d")),
-        "throat": _format_meta_field(sys_raw.get("throat") or _fval("throat", "sys_throat"), 2, details=_fdet("throat_d", "sys_throat_d")),
+        "ear": _format_meta_field(sys_raw.get("ear") or _fval("ear"), 2, details=_fdet("ear_d")),
+        "otoscope_right_ear": _format_meta_field(oto_r_val, 2, details=oto_r_d),
+        "otoscope_left_ear": _format_meta_field(oto_l_val, 2, details=oto_l_d),
+        "nose": _format_meta_field(nose_val, 2, details=nose_d_val),
+        "sys_nose": _format_meta_field(nose_val, 2, details=nose_d_val),
+        "throat": _format_meta_field(throat_val, 2, details=throat_d_val),
+        "sys_throat": _format_meta_field(throat_val, 2, details=throat_d_val),
         "respiratory_system": _format_meta_field(sys_raw.get("respiratory_system") or _fval("respiratory_system", "rs"), 2, details=_fdet("rs_d")),
         "cardiovascular_system": _format_meta_field(sys_raw.get("cardiovascular_system") or _fval("cardiovascular_system", "cvs"), 2, details=_fdet("cvs_d")),
         "abdomen": _format_meta_field(_clean_sys_val(sys_raw.get("abdomen") or _fval("abdomen"), "abdomen"), 2, details=_fdet("abdomen_d")),
         "central_nervous_system": _format_meta_field(_clean_sys_val(sys_raw.get("central_nervous_system") or _fval("central_nervous_system", "cns"), "cns"), 2, details=_fdet("cns_d")),
-        "skin": _format_meta_field(sys_raw.get("skin") or _fval("skin", "sys_skin"), 2, details=_fdet("skin_d", "sys_skin_d")),
-        "hair": _format_meta_field(sys_raw.get("hair") or _fval("hair", "sys_hair"), 2, details=_fdet("hair_d", "sys_hair_d")),
+        "skin": _format_meta_field(skin_val, 2, details=skin_d_val),
+        "sys_skin": _format_meta_field(skin_val, 2, details=skin_d_val),
+        "hair": _format_meta_field(hair_val, 2, details=hair_d_val),
+        "sys_hair": _format_meta_field(hair_val, 2, details=hair_d_val),
         "musculoskeletal_system": _format_meta_field(sys_raw.get("musculoskeletal_system") or _fval("musculoskeletal_system", "msk"), 2, details=_fdet("msk_d")),
-        "others": _format_meta_field(sys_raw.get("others") or _fval("exam_others", "others", "sys_other_systems"), 2, details=_fdet("exam_others_d")),
+        "gait_status": _format_meta_field(sys_raw.get("gait_status") or _fval("gait_status"), 2),
+        "gait_details": _format_meta_field(sys_raw.get("gait_details") or _fval("gait_details"), 2),
+        "others": _format_meta_field(sys_raw.get("others") or _fval("sys_other_systems", "exam_others", "others", "other_systems"), 2, details=_fdet("exam_others_d", "sys_other_systems_d")),
+        "sys_other_systems": _format_meta_field(sys_raw.get("sys_other_systems") or sys_raw.get("others") or _fval("sys_other_systems", "exam_others", "others", "other_systems"), 2),
         "psychological_consultation": _format_meta_field(sys_raw.get("psychological_consultation") or _fval("psych", "psychological_consultation"), 2, details=_fdet("psych_d")),
     }
 
@@ -1058,6 +1169,7 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
     }
 
     referral_obj = {
+        "doctor_advice": _format_meta_field(ref_raw.get("doctor_advice") or fields.get("doctor_advice"), 2),
         "specialist_referred_to": _format_meta_field(ref_raw.get("specialist_referred_to") or fields.get("specialist") or fields.get("specialist_referred_to"), 2),
         "doctor_signature_present": _format_meta_field(ref_raw.get("doctor_signature_present") or fields.get("signature_present") or fields.get("doctor_signature"), 2),
     }
@@ -1105,9 +1217,31 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
         "height": height_display,
         "weight": weight_display,
         "blood_pressure": bp_display,
+        "pulse": pulse,
+        "waist_circumference": _extract_top(health_assessment.get("waist_circumference_cm")),
+        "spinal_caliper_atr": _extract_top(health_assessment.get("spinal_caliper_atr")),
+        "exam_date": _extract_top(health_assessment.get("examination_date")),
+        "vital_signs_status": _extract_top(health_assessment.get("vital_signs_status")),
+        "vital_signs_details": _extract_top(health_assessment.get("vital_signs_details")),
+        "gait_status": _extract_top(health_assessment.get("gait_status")),
+        "gait_details": _extract_top(health_assessment.get("gait_details")),
+        "vaccinated_for_age": _extract_top(medical_history.get("vaccinated_for_age")),
+        "current_medication": _extract_top(medical_history.get("current_medication")),
+        "family_adults_count": _extract_top(family_history.get("family_adults_count")),
+        "family_minors_count": _extract_top(family_history.get("family_minors_count")),
+        "otoscope_right_ear": _extract_top(system_examination.get("otoscope_right_ear")),
+        "otoscope_left_ear": _extract_top(system_examination.get("otoscope_left_ear")),
+        "sys_nose": _extract_top(system_examination.get("sys_nose")),
+        "sys_throat": _extract_top(system_examination.get("sys_throat")),
+        "sys_skin": _extract_top(system_examination.get("sys_skin")),
+        "sys_hair": _extract_top(system_examination.get("sys_hair")),
         "examination_details": examination_details,
         "referral_details": referral,
-        "bmi": flags_meta["calculated_bmi"],
+        "doctor_advice": _extract_top(referral_obj.get("doctor_advice")),
+        "sys_other_systems": _extract_top(system_examination.get("sys_other_systems")) or _extract_top(system_examination.get("others")),
+        "dental_status": _extract_top(dental.get("normal")),
+        "dental_abnormality": _extract_top(dental.get("abnormality")),
+        "bmi": _extract_top(health_assessment.get("bmi")) or flags_meta["calculated_bmi"],
         "bmi_classification": flags_meta.get("bmi_classification", {}),
         "bp_classification": flags_meta.get("bp_classification", {}),
         # Paediatric screening (IAP percentiles, ATR)
@@ -1154,7 +1288,7 @@ PAGE2_EXAMINATION_KEYS = {
     "otoscope_left_ear", "sys_nose", "sys_throat", "sys_skin", "sys_hair",
     "sys_other_systems", "vision_aid_status", "vision_distant_right",
     "vision_distant_left", "vision_color", "dental_status", "dental_abnormality",
-    "dental_advice", "specialist_referred_to", "doctor_name", "doctor_signature"
+    "dental_advice", "doctor_advice", "specialist_referred_to", "doctor_name", "doctor_signature"
 }
 
 SHARED_LINKING_KEYS = {
@@ -1702,11 +1836,34 @@ def extract(
     try:
         from .extraction_v2 import default_extraction_pipeline
         raw_extracted = extraction_res.get("data") or {}
+        # Build flat raw dictionary combining extracted `fields`, top-level keys, and structured groups
+        # so ExtractionV2Pipeline sees every field (current_medication, vaccinated_for_age, family_adults_count, etc.)
+        template_raw_input: Dict[str, Any] = {}
+        if isinstance(raw_extracted.get("fields"), dict):
+            template_raw_input.update(raw_extracted["fields"])
+        for k, v in raw_extracted.items():
+            if k not in ("fields", "structured_record", "flag_details", "flags", "paediatric_alerts") and k not in template_raw_input:
+                if v is not None and not isinstance(v, dict):
+                    if isinstance(v, (list, tuple)) and len(v) >= 2 and isinstance(v[1], (int, float)):
+                        template_raw_input[k] = [v[0], float(v[1])]
+                    elif isinstance(v, (list, tuple)):
+                        template_raw_input[k] = [", ".join(str(x) for x in v if x is not None), 0.95]
+                    else:
+                        template_raw_input[k] = [v, 0.95]
+        # Map structural aliases for template keys
+        sr_tmp = raw_extracted.get("structured_record") or {}
+        if isinstance(sr_tmp, dict):
+            for grp_dict in sr_tmp.values():
+                if isinstance(grp_dict, dict):
+                    for gk, gv in grp_dict.items():
+                        if gk not in template_raw_input and isinstance(gv, dict) and gv.get("value") is not None:
+                            template_raw_input[gk] = [gv.get("value"), gv.get("confidence", 0.95)]
+
         templates_to_normalize = resolved_templates if resolved_templates else [authoritative_primary_tid]
 
         template_norm_results = []
         for tid in templates_to_normalize:
-            norm_res = default_extraction_pipeline.process_extracted_payload(tid, raw_extracted)
+            norm_res = default_extraction_pipeline.process_extracted_payload(tid, template_raw_input)
             if norm_res:
                 template_norm_results.append(norm_res)
 
@@ -1721,11 +1878,14 @@ def extract(
             extraction_res["uncertain_fields"] = merged_norm.get("uncertain_fields") or []
             if merged_norm.get("conflicts"):
                 extraction_res["conflicts"] = merged_norm.get("conflicts")
-            # Update extraction_res["data"] with complete coalesced values across both pages
+            # Merge only non-empty normalized values into extraction_res["data"] without clobbering extracted fields
+            merged_data = {k: v for k, v in (merged_norm.get("data") or {}).items() if v is not None and str(v).strip() != ""}
             if isinstance(extraction_res.get("data"), dict):
-                extraction_res["data"].update(merged_norm.get("data") or {})
+                for mk, mv in merged_data.items():
+                    if extraction_res["data"].get(mk) is None or extraction_res["data"].get(mk) == "":
+                        extraction_res["data"][mk] = mv
             else:
-                extraction_res["data"] = merged_norm.get("data") or {}
+                extraction_res["data"] = merged_data
     except Exception as norm_err:
         logger.warning("Glossary/invariant normalization error: %s", norm_err)
 

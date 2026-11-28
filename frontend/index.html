@@ -33,6 +33,22 @@
       }
     };
   </script>
+  <script>
+    // Global skip hook for the intro splash. Resolve directly to a landing transition
+    // so the intro callback does not recurse back into itself.
+    window.finishSplash = function() {
+      const landing = document.getElementById('landing');
+      if (window.app && typeof window.app.go === 'function') {
+        window.app.go('landing');
+        return;
+      }
+      if (landing) {
+        document.querySelectorAll('.scr').forEach(s => {
+          s.classList.toggle('on', s.id === 'landing');
+        });
+      }
+    };
+  </script>
 </head>
 <body>
 
@@ -79,7 +95,7 @@
         </h1>
 
         <p class="landing-hero-desc">
-          Enterprise-grade clinical data digitization platform for healthcare organizations. Convert paper-based medical records into structured digital format with AI-assisted validation and physician oversight.
+          Enterprise-grade clinical data digitization platform for healthcare organizations. Convert paper-based medical records into structured digital format with AI-assisted validation and admin oversight.
         </p>
 
         <div class="landing-cta-stack">
@@ -123,7 +139,7 @@
 
           <div class="landing-status-pill pill-bottom">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#8A4B00" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2z"></path><path d="M12 10v5M12 18v.5"></path></svg>
-            <span>Doctor to check</span>
+            <span>Admin to check</span>
           </div>
         </div>
       </div>
@@ -159,8 +175,8 @@
           <div class="landing-step-row">
             <div class="landing-step-num">3</div>
             <div class="landing-step-body">
-              <div class="landing-step-title">Physician Verification</div>
-              <p class="landing-step-desc">Licensed medical professionals review flagged entries and authorize final record submission with digital signature.</p>
+              <div class="landing-step-title">Admin Verification</div>
+              <p class="landing-step-desc">Authorized camp admins review flagged entries and approve final record submission with digital signature.</p>
             </div>
           </div>
         </div>
@@ -191,15 +207,15 @@
           <div class="landing-feature-ico" style="background:#FFF3E0;">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#EF6C00" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
           </div>
-          <div class="landing-feature-title">Clinical Oversight</div>
-          <p class="landing-feature-desc">Mandatory physician review and approval workflow ensures medical accuracy and regulatory compliance.</p>
+          <div class="landing-feature-title">Admin Oversight</div>
+          <p class="landing-feature-desc">Mandatory admin review and approval workflow ensures record accuracy and regulatory compliance.</p>
         </div>
 
         <div class="landing-feature-card">
           <div class="landing-feature-ico" style="background:#E0F2F1;">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#00695C" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M3 10h18M9 4v16"></path></svg>
           </div>
-          <div class="landing-feature-title">Data Export & Integration</div>
+          <div class="landing-feature-title">Data Export &amp; Integration</div>
           <p class="landing-feature-desc">Structured data output in industry-standard formats compatible with existing healthcare information systems.</p>
         </div>
       </div>
@@ -209,16 +225,12 @@
         <h2 class="landing-section-title">The right view for every role</h2>
         <div class="landing-roles-stack">
           <div class="landing-role-card">
-            <div class="landing-role-name">User</div>
-            <p class="landing-role-desc">A scan-first home screen. Capture forms and fix identity details.</p>
-          </div>
-          <div class="landing-role-card">
-            <div class="landing-role-name">Doctor</div>
-            <p class="landing-role-desc">Review flagged fields, edit clinical details and approve records.</p>
+            <div class="landing-role-name">Field Worker</div>
+            <p class="landing-role-desc">A scan-first home screen. Join a camp by code, capture forms, and fix identity details.</p>
           </div>
           <div class="landing-role-card">
             <div class="landing-role-name">Admin</div>
-            <p class="landing-role-desc">Manage your team, usage and exports for the whole camp.</p>
+            <p class="landing-role-desc">Create camps, share join codes, review flagged records, approve entries, and manage analytics &amp; exports.</p>
           </div>
         </div>
       </div>
@@ -279,13 +291,25 @@
           <div class="signin-title-underline"></div>
         </div>
 
+        <!-- Role Selector (Admin / Field Worker) -->
+        <div class="reg-type-selector" role="radiogroup" aria-label="Login Role" style="margin-bottom:14px;">
+          <button type="button" class="reg-type-btn active" id="login-role-btn-doctor" onclick="window.app.setLoginRole('community_admin')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Admin</span>
+          </button>
+          <button type="button" class="reg-type-btn" id="login-role-btn-worker" onclick="window.app.setLoginRole('worker')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            <span>Field Worker</span>
+          </button>
+        </div>
+
         <!-- EMAIL / PASSWORD AUTHENTICATION FORM -->
         <form id="auth-form-email" onsubmit="event.preventDefault(); window.app.login();">
           <div class="signin-form-group">
             <label class="signin-label" for="login-email">Email</label>
             <div class="signin-input-wrap">
               <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-              <input id="login-email" type="email" placeholder="physician@hospital.org" autocomplete="email" required />
+              <input id="login-email" type="email" placeholder="admin@organization.org" autocomplete="email" required />
             </div>
           </div>
 
@@ -315,16 +339,49 @@
           </button>
         </form>
 
+        <!-- FIELD WORKER JOIN CODE ONLY FORM -->
+        <form id="auth-form-worker-code" style="display:none;" onsubmit="event.preventDefault(); window.app.workerJoinLogin();">
+          <div class="signin-form-group">
+            <label class="signin-label" for="worker-login-name">Your Name</label>
+            <div class="signin-input-wrap">
+              <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              <input id="worker-login-name" type="text" placeholder="e.g. Alex" autocomplete="name" />
+            </div>
+          </div>
+
+          <div class="signin-form-group">
+            <label class="signin-label" for="worker-login-code">Camp Join Code</label>
+            <div class="signin-input-wrap">
+              <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+              <input id="worker-login-code" type="text" placeholder="CAMP-XXXXXX" maxlength="11" style="text-transform:uppercase;letter-spacing:2px;font-weight:800;" required />
+            </div>
+          </div>
+
+          <p class="err" id="worker-login-error" style="margin-bottom:8px;"></p>
+
+          <button type="submit" class="signin-submit-btn" id="worker-login-submit-btn" style="background:linear-gradient(135deg, #0d9488 0%, #047857 100%);">
+            Join Camp &amp; Start Scanning
+          </button>
+        </form>
+
         <!-- Quick Demo One-Click Sign In -->
         <button type="button" id="login-demo-btn" class="btn ghost demo-only-btn" style="margin-top:12px;border:1.5px dashed #D81B60;color:#D81B60;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:8px;background:#FFF0F5;" onclick="window.app.loginDemo()">
-          <span>⚡ Demo 1-Click Access (Dr. Priya · Attending Physician)</span>
+          <span>⚡ Demo 1-Click Access (Camp Admin)</span>
         </button>
 
-        <div class="signin-footer-link" style="margin-top:14px;">
-          Don't have an account? <span class="action" onclick="window.app.go('register')">Create Account</span>
+        <div id="login-doctor-footer" style="margin-top:16px;">
+          <div style="background:#FFF1F2;border:1px solid #FECDD3;border-radius:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div style="text-align:left;">
+              <div style="font-size:12px;font-weight:700;color:#9F1239;">New Admin Onboarding</div>
+              <div style="font-size:11px;color:#64748B;margin-top:2px;">Self-signup coming soon · Invite-only access for now</div>
+            </div>
+            <span style="background:#FFE4E6;color:#BE123C;font-size:10px;font-weight:800;padding:4px 9px;border-radius:99px;white-space:nowrap;letter-spacing:0.3px;">COMING SOON</span>
+          </div>
         </div>
-        <div class="signin-footer-link" style="margin-top:6px;font-size:12px;">
-          Need a clinic account? <span class="action" onclick="window.app.promptSignUp()">Contact Administrator</span>
+        <div id="login-worker-footer" style="display:none;">
+          <div class="signin-footer-link" style="margin-top:14px;font-size:12px;color:#64748B;">
+            No email or password needed. Enter the Camp Code from your Admin.
+          </div>
         </div>
       </div>
     </section>
@@ -364,15 +421,15 @@
           <div class="signin-title-underline"></div>
         </div>
 
-        <!-- Account Type Selector (Doctor / User) -->
+        <!-- Account Type Selector (Admin / Field Worker) -->
         <div class="reg-type-selector" role="radiogroup" aria-label="Account Type">
           <button type="button" class="reg-type-btn active" id="reg-type-btn-doctor" onclick="window.app.setRegisterAccountType('doctor')">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M2 12h20"/></svg>
-            <span>Doctor</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Admin</span>
           </button>
           <button type="button" class="reg-type-btn" id="reg-type-btn-user" onclick="window.app.setRegisterAccountType('user')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            <span>User</span>
+            <span>Field Worker</span>
           </button>
         </div>
 
@@ -382,15 +439,23 @@
             <label class="signin-label" for="reg-full-name">Full Name</label>
             <div class="signin-input-wrap">
               <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-              <input id="reg-full-name" type="text" placeholder="Dr. Priya Sharma" autocomplete="name" required />
+              <input id="reg-full-name" type="text" placeholder="Alex Morgan" autocomplete="name" required />
             </div>
           </div>
 
-          <div class="signin-form-group" id="reg-group-specialization">
-            <label class="signin-label" for="reg-specialization">Medical Specialization</label>
+          <div class="signin-form-group" id="reg-group-doctor-access">
+            <label class="signin-label" for="reg-doctor-access-code">Admin Access Code</label>
             <div class="signin-input-wrap">
-              <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-              <input id="reg-specialization" type="text" placeholder="e.g. General Physician, Pediatrics" />
+              <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+              <input id="reg-doctor-access-code" type="password" placeholder="Enter Admin Access Code" autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="signin-form-group" id="reg-group-camp-code" style="display:none;">
+            <label class="signin-label" for="reg-camp-code">Camp Join Code <span style="font-weight:500;color:#64748B;">(Optional — or enter after login)</span></label>
+            <div class="signin-input-wrap">
+              <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <input id="reg-camp-code" type="text" placeholder="CAMP-XXXXXX" maxlength="11" style="text-transform:uppercase;letter-spacing:1.5px;font-weight:700;" />
             </div>
           </div>
 
@@ -398,7 +463,7 @@
             <label class="signin-label" for="reg-email">Email</label>
             <div class="signin-input-wrap">
               <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-              <input id="reg-email" type="email" placeholder="physician@hospital.org" autocomplete="email" required />
+              <input id="reg-email" type="email" placeholder="admin@organization.org" autocomplete="email" required />
             </div>
           </div>
 
@@ -427,7 +492,7 @@
           <p class="err" id="reg-error" style="margin-bottom:8px;"></p>
 
           <button type="submit" class="signin-submit-btn" id="reg-submit-btn">
-            Create Doctor Account
+            Create Admin Account
           </button>
         </form>
 
@@ -593,18 +658,18 @@
       <div class="head">
         <div>
           <small class="greeting-sub">Good day,</small>
-          <h2 id="home-doctor-name" class="greeting-name">Physician</h2>
+          <h2 id="home-doctor-name" class="greeting-name">Admin</h2>
         </div>
         <div class="header-actions">
-          <button class="notif-bell-btn" onclick="window.app.triggerSessionTimeout()" title="Lock Station (Test Page 5: Session Expired Modal)">
+          <button class="notif-bell-btn admin-only-header" onclick="window.app.triggerSessionTimeout()" title="Lock Station (PIN)">
             <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           </button>
-          <button class="notif-bell-btn" onclick="window.app.go('records')" title="Notifications & Triage Alerts">
+          <button class="notif-bell-btn admin-only-header" onclick="window.app.openNotificationsModal()" title="Notifications &amp; Admin Alerts">
             <svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 01-3.46 0"/></svg>
             <span class="bell-badge" id="header-notif-count">0</span>
           </button>
-          <div class="av" id="home-avatar" onclick="window.app.go('settings')" title="Doctor Profile">
-            <span>D</span>
+          <div class="av" id="home-avatar" onclick="window.app.go('settings')" title="Profile">
+            <span>A</span>
             <span class="avatar-status-dot"></span>
           </div>
         </div>
@@ -614,14 +679,16 @@
         <!-- USER SCAN-FIRST HERO -->
         <div id="worker-home-section" style="display:none;margin-bottom:16px;">
           <div style="background:linear-gradient(135deg, #0d9488 0%, #047857 100%);color:#fff;border-radius:20px;padding:22px 18px;text-align:center;box-shadow:0 8px 24px rgba(13,148,136,0.25);">
-            <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;opacity:0.9;margin-bottom:12px;">User Quick Intake</div>
+            <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;opacity:0.9;margin-bottom:8px;">Field Worker Intake</div>
+            <div id="worker-joined-camp-badge" style="display:inline-block;font-size:12px;font-weight:700;background:rgba(255,255,255,0.22);padding:5px 12px;border-radius:999px;margin-bottom:12px;">Checking joined camp...</div>
             <button id="worker-large-scan-btn" onclick="window.app.startScan()" style="width:100%;background:#fff;color:#047857;border:none;border-radius:16px;padding:18px 20px;font-size:17px;font-weight:800;display:flex;align-items:center;justify-content:center;gap:10px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,0.12);">
               <svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#047857;fill:none;stroke-width:2.5;"><path d="M4 8V5a1 1 0 011-1h3M16 4h3a1 1 0 011 1v3M20 16v3a1 1 0 01-1 1h-3M8 20H5a1 1 0 01-1-1v-3M4 12h16"/></svg>
               <span>Scan Patient Document</span>
             </button>
-            <div style="margin-top:12px;">
+            <div id="worker-join-camp-wrap" style="margin-top:12px;">
               <button id="worker-join-camp-btn" type="button" onclick="window.app.openWorkerJoinCampModal()" style="width:100%;background:rgba(255,255,255,0.2);color:#fff;border:1px solid rgba(255,255,255,0.4);border-radius:12px;padding:10px 14px;font-size:14px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;">
-                <span>➕ Join Camp via Code</span>
+                <svg viewBox="0 0 24 24" style="width:16px;height:16px;stroke:#fff;fill:none;stroke-width:2.5;stroke-linecap:round;"><path d="M12 5v14M5 12h14"/></svg>
+                <span>Join Camp via Code</span>
               </button>
             </div>
             <div style="display:flex;justify-content:space-around;margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.25);">
@@ -636,14 +703,65 @@
             </div>
           </div>
 
+          <!-- Quick Info / Shortcut Tiles -->
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:12px;">
+            <button type="button" onclick="window.app.go('records')" style="text-align:left;background:#fff;border:1px solid var(--line);border-radius:16px;padding:12px 14px;display:flex;align-items:center;gap:10px;box-shadow:0 2px 8px rgba(15,23,42,0.04);">
+              <div style="width:36px;height:36px;border-radius:10px;background:#EFF6FF;color:#1D4ED8;display:grid;place-items:center;flex-shrink:0;">
+                <svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2.2;"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+              </div>
+              <div style="min-width:0;">
+                <b id="worker-total-scans-tile" style="font-size:15px;color:var(--ink);display:block;line-height:1.2;">0 Scans</b>
+                <small style="font-size:11px;color:var(--mute);">View my records</small>
+              </div>
+            </button>
+            <button type="button" onclick="window.app.openWorkerJoinCampModal()" style="text-align:left;background:#fff;border:1px solid var(--line);border-radius:16px;padding:12px 14px;display:flex;align-items:center;gap:10px;box-shadow:0 2px 8px rgba(15,23,42,0.04);">
+              <div style="width:36px;height:36px;border-radius:10px;background:#ECFDF5;color:#047857;display:grid;place-items:center;flex-shrink:0;">
+                <svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2.2;"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0118 0z"/><circle cx="12" cy="10" r="3"/></svg>
+              </div>
+              <div style="min-width:0;">
+                <b id="worker-camp-tile-name" style="font-size:13px;color:var(--ink);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.2;">Active Camp</b>
+                <small id="worker-camp-tile-sub" style="font-size:11px;color:var(--mute);">Tap to switch</small>
+              </div>
+            </button>
+          </div>
+
+          <!-- Retake Queue -->
           <div style="margin-top:16px;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
               <b style="font-size:15px;color:var(--ink);">My Records Needing Retake</b>
               <small style="color:var(--mute);font-size:12px;" id="worker-retake-sub">0 pending</small>
             </div>
             <div id="worker-retake-list" style="display:flex;flex-direction:column;gap:8px;">
-              <div style="padding:16px;text-align:center;color:var(--mute);background:#fff;border-radius:14px;border:1px solid var(--line);font-size:13px;">
-                🎉 All your captured scans are clear! No retakes required.
+              <div style="padding:14px;text-align:center;color:#065F46;background:#ECFDF5;border-radius:14px;border:1px solid #A7F3D0;font-size:13px;font-weight:600;">
+                ✓ All captured scans are clear — no retakes needed
+              </div>
+            </div>
+          </div>
+
+          <!-- Recent Scans by Worker -->
+          <div style="margin-top:16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <b style="font-size:15px;color:var(--ink);">Recent Scans</b>
+              <button type="button" onclick="window.app.go('records')" style="font-size:12px;font-weight:700;color:#047857;background:none;border:none;cursor:pointer;">See All →</button>
+            </div>
+            <div id="worker-recent-scans-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+          </div>
+
+          <!-- Field Capture Checklist -->
+          <div style="margin-top:16px;background:#F8FAFC;border:1px solid var(--line);border-radius:16px;padding:14px 16px;">
+            <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#475569;margin-bottom:10px;">2-Page Capture Checklist</div>
+            <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:#334155;">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="width:20px;height:20px;border-radius:99px;background:#CCFBF1;color:#0F766E;font-weight:800;font-size:11px;display:grid;place-items:center;flex-shrink:0;">1</span>
+                <span>Capture <b>Page 1</b> (Patient Details &amp; Vitals) clearly in bright light</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="width:20px;height:20px;border-radius:99px;background:#CCFBF1;color:#0F766E;font-weight:800;font-size:11px;display:grid;place-items:center;flex-shrink:0;">2</span>
+                <span>Capture <b>Page 2</b> (Clinical Exam &amp; Referral) for the same patient</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="width:20px;height:20px;border-radius:99px;background:#CCFBF1;color:#0F766E;font-weight:800;font-size:11px;display:grid;place-items:center;flex-shrink:0;">3</span>
+                <span>Verify both pages match before submitting for Admin review</span>
               </div>
             </div>
           </div>
@@ -1039,7 +1157,7 @@
         <button class="back" aria-label="Back" onclick="window.app.goBack()">
           <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
         </button>
-        <b id="review-title">Physician Verification</b>
+        <b id="review-title">Admin Verification</b>
         <span class="tag" id="review-status-tag">To check</span>
       </div>
 
@@ -1064,7 +1182,7 @@
           <!-- Concurrency Review Lock Warning Banner -->
           <div id="review-lock-alert" style="display:none;background:#FEF2F2;border:1px solid #DC2626;border-radius:10px;padding:9px 12px;margin-top:10px;align-items:center;gap:8px;color:#991B1B;font-size:12px;">
             <span style="font-size:16px;">🔒</span>
-            <span id="review-lock-msg">This record is currently locked for review by another physician.</span>
+            <span id="review-lock-msg">This record is currently locked for review by another admin.</span>
           </div>
 
           <!-- Collapsible Scanned Document Previews -->
@@ -1166,19 +1284,20 @@
 
         <!-- 8-Section Category Tabs -->
         <div class="review-tabs" id="static-review-tabs">
-          <button class="review-tab-btn active" id="rtab-personal" onclick="window.app.switchReviewTab('personal')">1. Personal & Vitals</button>
-          <button class="review-tab-btn" id="rtab-medical" onclick="window.app.switchReviewTab('medical')">2. Medical History</button>
-          <button class="review-tab-btn" id="rtab-family" onclick="window.app.switchReviewTab('family')">3. Family History</button>
-          <button class="review-tab-btn" id="rtab-health" onclick="window.app.switchReviewTab('health')">4. Physical Exam</button>
-          <button class="review-tab-btn" id="rtab-system" onclick="window.app.switchReviewTab('system')">5. Systemic Exam</button>
-          <button class="review-tab-btn" id="rtab-vision" onclick="window.app.switchReviewTab('vision')">6. Vision & Dental</button>
-          <button class="review-tab-btn" id="rtab-referral" onclick="window.app.switchReviewTab('referral')">7. Referral & Sign</button>
+          <button class="review-tab-btn active" id="rtab-personal" onclick="window.app.switchReviewTab('personal')">1. Personal Info</button>
+          <button class="review-tab-btn" id="rtab-vitals" onclick="window.app.switchReviewTab('vitals')">2. Vitals &amp; ATR</button>
+          <button class="review-tab-btn" id="rtab-medical" onclick="window.app.switchReviewTab('medical')">3. Medical History</button>
+          <button class="review-tab-btn" id="rtab-family" onclick="window.app.switchReviewTab('family')">4. Family History</button>
+          <button class="review-tab-btn" id="rtab-health" onclick="window.app.switchReviewTab('health')">5. Assessment</button>
+          <button class="review-tab-btn" id="rtab-system" onclick="window.app.switchReviewTab('system')">6. Systemic &amp; ENT</button>
+          <button class="review-tab-btn" id="rtab-vision" onclick="window.app.switchReviewTab('vision')">7. Vision &amp; Dental</button>
+          <button class="review-tab-btn" id="rtab-referral" onclick="window.app.switchReviewTab('referral')">8. Referral &amp; Sign</button>
         </div>
 
         <!-- Dynamic Template UI Tabs (gated by USE_TEMPLATE_UI=1) -->
         <div class="review-tabs" id="dynamic-review-tabs" style="display:none;"></div>
 
-        <!-- Section 1: Personal Information & Vitals -->
+        <!-- Section 1: Personal Information -->
         <div class="review-section active" id="rsec-personal">
           <!-- Informed Consent Gating Card -->
           <div id="consent-gating-card" style="background:#F0FDF4; border:1.5px solid #86EFAC; border-radius:10px; padding:10px 14px; margin-bottom:12px;">
@@ -1229,30 +1348,22 @@
               </div>
             </div>
             <div>
-              <label for="rev-exam-date">Date of Examination <span class="field-badge-warn" id="badge-exam-date" style="display:none;">Check value</span></label>
-              <input id="rev-exam-date" placeholder="DD/MM/YYYY" oninput="window.app.onVitalsChanged()">
-              <div class="crop-snippet-preview" id="crop-preview-exam-date" style="display:none;margin-top:6px;border-radius:6px;border:1px solid #FCD34D;background:#FFFBEB;padding:6px;overflow:hidden;">
-                <small style="font-size:10px;font-weight:700;color:#92400E;display:block;margin-bottom:3px;">🔍 Source Handwriting Snippet</small>
-                <canvas id="crop-canvas-exam-date" style="max-width:100%;height:auto;border-radius:4px;display:block;"></canvas>
-              </div>
+              <label for="rev-blood-group">Blood Group</label>
+              <input id="rev-blood-group" placeholder="Blood Group (A+, B+, O+, etc.)">
             </div>
           </div>
 
           <div class="form-grid">
             <div>
-              <label for="rev-blood-group">Blood Group</label>
-              <input id="rev-blood-group" placeholder="Blood Group (A+, B+, O+, etc.)">
-            </div>
-            <div>
-              <label for="rev-doc-id">Document ID</label>
+              <label for="rev-doc-id">Moc Doc ID / Document ID</label>
               <input id="rev-doc-id" placeholder="DOC-XXXX">
             </div>
-          </div>
-          <div class="form-grid">
             <div>
               <label for="rev-adm-id">Admission / Roll ID</label>
               <input id="rev-adm-id" placeholder="ADM-XXXX">
             </div>
+          </div>
+          <div class="form-grid">
             <div>
               <label for="rev-class-and-section">Class & Section <span class="field-badge-warn" id="badge-class-and-section" style="display:none;">Check value</span></label>
               <input id="rev-class-and-section" placeholder="e.g. 5-B / Class 5">
@@ -1261,27 +1372,58 @@
                 <canvas id="crop-canvas-class-and-section" style="max-width:100%;height:auto;border-radius:4px;display:block;"></canvas>
               </div>
             </div>
-          </div>
-
-          <div class="form-grid single">
             <div>
               <label for="rev-school">School / College Name</label>
               <input id="rev-school" placeholder="Institution Name">
             </div>
+          </div>
+
+          <div class="form-grid">
+            <div>
+              <label for="rev-parent-name">Parent / Guardian Name</label>
+              <input id="rev-parent-name" placeholder="Parent / Guardian Full Name">
+            </div>
             <div>
               <label for="rev-mobile">Mobile Number</label>
-              <input id="rev-mobile" placeholder="Phone Number">
+              <input id="rev-mobile" placeholder="10-Digit Phone Number">
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div>
+              <label for="rev-email">Email ID</label>
+              <input id="rev-email" placeholder="parent@email.com">
             </div>
             <div>
               <label for="rev-address">Residential Address</label>
               <input id="rev-address" placeholder="Address">
             </div>
           </div>
+        </div>
 
-          <!-- Section 1 Vitals & Anthropometrics (Front Screen Verification) -->
-          <div style="background:#F8FAFC; border:1px solid #CBD5E1; border-radius:10px; padding:12px; margin-top:14px; margin-bottom:14px;">
-            <div style="font-size:12px; font-weight:800; color:#334155; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:10px;">
-              📊 Patient Vitals & Anthropometrics
+        <!-- Section 2: Dedicated Vitals, BMI & ATR Section -->
+        <div class="review-section" id="rsec-vitals">
+          <div style="background:#F8FAFC; border:1px solid #CBD5E1; border-radius:10px; padding:12px; margin-bottom:14px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+              <div style="font-size:12px; font-weight:800; color:#334155; text-transform:uppercase; letter-spacing:0.5px;">
+                📊 Patient Vitals, BMI &amp; Anthropometrics
+              </div>
+              <span id="rev-calculated-bmi" style="font-size:12px; font-weight:800; color:#0284C7; background:#E0F2FE; padding:3px 10px; border-radius:12px;">-- kg/m²</span>
+            </div>
+
+            <div class="form-grid">
+              <div>
+                <label for="rev-exam-date">Date of Examination <span class="field-badge-warn" id="badge-exam-date" style="display:none;">Check value</span></label>
+                <input id="rev-exam-date" placeholder="DD/MM/YYYY" oninput="window.app.onVitalsChanged()">
+                <div class="crop-snippet-preview" id="crop-preview-exam-date" style="display:none;margin-top:6px;border-radius:6px;border:1px solid #FCD34D;background:#FFFBEB;padding:6px;overflow:hidden;">
+                  <small style="font-size:10px;font-weight:700;color:#92400E;display:block;margin-bottom:3px;">🔍 Source Handwriting Snippet</small>
+                  <canvas id="crop-canvas-exam-date" style="max-width:100%;height:auto;border-radius:4px;display:block;"></canvas>
+                </div>
+              </div>
+              <div>
+                <label for="rev-bmi">BMI Reading (kg/m²)</label>
+                <input id="rev-bmi" placeholder="Auto-calculated or Doctor-written" oninput="window.app.onVitalsChanged()">
+              </div>
             </div>
 
             <div class="form-grid">
@@ -1295,18 +1437,9 @@
               </div>
             </div>
 
-            <!-- Real-Time Interactive Live BMI Indicator -->
-            <div style="display:flex; align-items:center; justify-content:space-between; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:10px; padding:7px 14px; margin-bottom:12px;">
-              <div style="display:flex; align-items:center; gap:6px;">
-                <span style="font-size:14px;">⚖️</span>
-                <span style="font-size:12px; font-weight:700; color:#475569;">Live BMI Calculator:</span>
-              </div>
-              <span id="rev-calculated-bmi" style="font-size:12px; font-weight:800; color:#0284C7; background:#E0F2FE; padding:3px 10px; border-radius:12px;">-- kg/m²</span>
-            </div>
-
             <div class="form-grid">
               <div>
-                <label for="rev-bp">Blood Pressure <span class="field-badge-warn" id="badge-bp" style="display:none;">Check value</span></label>
+                <label for="rev-bp">Blood Pressure (mmHg) <span class="field-badge-warn" id="badge-bp" style="display:none;">Check value</span></label>
                 <input id="rev-bp" placeholder="120/80" oninput="window.app.onVitalsChanged()">
                 <div class="crop-snippet-preview" id="crop-preview-bp" style="display:none;margin-top:6px;border-radius:6px;border:1px solid #FCD34D;background:#FFFBEB;padding:6px;overflow:hidden;">
                   <small style="font-size:10px;font-weight:700;color:#92400E;display:block;margin-bottom:3px;">🔍 Source Handwriting Snippet</small>
@@ -1321,24 +1454,54 @@
 
             <div class="form-grid">
               <div>
+                <label for="rev-waist">Waist Circumference (cm)</label>
+                <input id="rev-waist" placeholder="Waist cm">
+              </div>
+              <div>
                 <label for="rev-rbs">RBS (mg/dL)</label>
                 <input id="rev-rbs" placeholder="RBS mg/dL">
               </div>
+            </div>
+
+            <div class="form-grid">
               <div>
-                <label for="rev-waist">Waist (cm)</label>
-                <input id="rev-waist" placeholder="Waist cm">
+                <label for="rev-vital-signs-status">Vital Signs Status</label>
+                <input id="rev-vital-signs-status" placeholder="Normal / Abnormal" oninput="window.app.onVitalsChanged()">
+              </div>
+              <div>
+                <label for="rev-vital-signs-details">Vital Signs Abnormal Details</label>
+                <input id="rev-vital-signs-details" placeholder="Details if abnormal (e.g. Tachycardia)" oninput="window.app.onVitalsChanged()">
               </div>
             </div>
           </div>
 
-          <!-- PAEDIATRIC GROWTH & IAP PERCENTILE PANEL (Active for Age < 18 or School Health) -->
+          <!-- Dedicated Spinal Caliper ATR Section -->
+          <div style="background:#FFF7ED; border:1.5px solid #FDBA74; border-radius:12px; padding:12px 14px; margin-bottom:14px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+              <div style="display:flex; align-items:center; gap:8px;">
+                <span style="font-size:16px;">📐</span>
+                <div>
+                  <b style="font-size:13px; color:#9A3412;">Spinal Caliper ATR (Adams Forward Bend Test)</b>
+                  <small style="display:block; font-size:11px; color:#C2410C;">Scoliosis Referral Threshold: &ge; 5&deg;</small>
+                </div>
+              </div>
+              <span id="paediatric-atr-alert-badge" class="tag" style="display:none; font-size:11px; background:#FEE2E2; color:#991B1B; font-weight:700;">Scoliosis Review (&ge;5&deg;)</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:10px;">
+              <label for="rev-atr" style="margin:0; font-size:12px; font-weight:700; color:#7C2D12;">ATR Angle / Reading:</label>
+              <input id="rev-atr" type="text" placeholder="0° / Nil / 5°" oninput="window.app.onVitalsChanged()" style="width:110px; height:34px; font-size:13px; font-weight:700; text-align:center; padding:0 8px; border:1.5px solid #FB923C; border-radius:8px; background:#fff;">
+              <span style="font-size:12px; font-weight:700; color:#9A3412;">&deg; (degrees)</span>
+            </div>
+          </div>
+
+          <!-- PAEDIATRIC GROWTH & IAP PERCENTILE PANEL -->
           <div id="paediatric-growth-card" style="display:none; background:linear-gradient(135deg, #FAF5FF 0%, #F3E8FF 100%); border:1.5px solid #C084FC; border-radius:14px; padding:12px 14px; margin-bottom:14px; box-shadow:0 2px 4px rgba(124,58,237,0.06);">
             <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
               <div style="display:flex; align-items:center; gap:8px;">
                 <span style="font-size:18px;">🧒</span>
                 <div>
                   <b style="font-size:13px; color:#581C87;">Paediatric Screening Engine (IAP 2015 / WHO)</b>
-                  <small style="display:block; font-size:11px; color:#7E22CE;" id="paediatric-growth-subtitle">Age- & Sex-adjusted Growth Monitoring</small>
+                  <small style="display:block; font-size:11px; color:#7E22CE;" id="paediatric-growth-subtitle">Age- &amp; Sex-adjusted Growth Monitoring</small>
                 </div>
               </div>
               <span class="tag" id="paediatric-status-pill" style="background:#7C3AED; color:#ffffff; font-size:11px; font-weight:700;">Paediatric Mode</span>
@@ -1351,7 +1514,6 @@
 
             <!-- Grid: BMI Percentile & BP Percentile -->
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:8px;">
-              <!-- 1. IAP BMI-for-Age Centile -->
               <div style="background:#ffffff; border:1px solid #E9D5FF; border-radius:10px; padding:10px;">
                 <div style="display:flex; justify-content:space-between; align-items:center;">
                   <small style="font-size:11px; font-weight:700; color:#6B21A8; text-transform:uppercase;">BMI-for-Age (IAP)</small>
@@ -1360,7 +1522,6 @@
                 <div id="paediatric-nutrition-category" style="font-size:13px; font-weight:800; color:#1E293B; margin-top:4px;">
                   Normal Weight
                 </div>
-                <!-- Visual Centile Progress Bar -->
                 <div style="background:#F1F5F9; border-radius:6px; height:8px; overflow:hidden; margin-top:6px; position:relative;">
                   <div id="paediatric-centile-progress" style="width:50%; height:100%; background:linear-gradient(90deg, #F59E0B 0%, #10B981 30%, #10B981 70%, #EF4444 100%); transition:width 0.3s ease;"></div>
                 </div>
@@ -1371,7 +1532,6 @@
                 </div>
               </div>
 
-              <!-- 2. Paediatric BP-for-Height Centile -->
               <div style="background:#ffffff; border:1px solid #E9D5FF; border-radius:10px; padding:10px;">
                 <div style="display:flex; justify-content:space-between; align-items:center;">
                   <small style="font-size:11px; font-weight:700; color:#6B21A8; text-transform:uppercase;">BP Staging (AAP/IAP)</small>
@@ -1385,25 +1545,10 @@
                 </small>
               </div>
             </div>
-
-            <!-- Adams Forward Bend Test (ATR) Scoliosis Row -->
-            <div style="display:flex; align-items:center; justify-content:space-between; background:#ffffff; border:1px solid #E9D5FF; border-radius:10px; padding:8px 12px; margin-top:10px;">
-              <div style="display:flex; align-items:center; gap:8px;">
-                <span style="font-size:15px;">📐</span>
-                <div>
-                  <small style="font-size:11px; font-weight:700; color:#6B21A8; text-transform:uppercase;">Adams Forward Bend Test (ATR):</small>
-                  <span id="paediatric-atr-alert-badge" class="tag" style="display:none; font-size:10.5px; background:#FEF3C7; color:#92400E; margin-left:6px;">Scoliosis Review (&ge;5&deg;)</span>
-                </div>
-              </div>
-              <div style="display:flex; align-items:center; gap:6px;">
-                <input id="rev-atr" type="number" step="0.5" placeholder="0" oninput="window.app.onVitalsChanged()" style="width:65px; height:30px; font-size:12px; text-align:center; padding:0 4px; border:1px solid #CBD5E1; border-radius:6px; background:#fff;">
-                <span style="font-size:12px; font-weight:700; color:#64748B;">&deg;</span>
-              </div>
-            </div>
           </div>
         </div>
 
-        <!-- Section 2: Medical History -->
+        <!-- Section 3: Medical History -->
         <div class="review-section" id="rsec-medical">
           <label for="rev-allergies">Known Allergies <span class="field-badge-warn" id="badge-allergies" style="display:none;">Check value</span></label>
           <input id="rev-allergies" placeholder="No known allergies / details" oninput="window.app.onVitalsChanged()">
@@ -1412,55 +1557,138 @@
             <canvas id="crop-canvas-allergies" style="max-width:100%;height:auto;border-radius:4px;display:block;"></canvas>
           </div>
 
-          <label for="rev-surgery">Previous Surgery / Hospitalization</label>
-          <input id="rev-surgery" placeholder="Surgery / Hospitalization details">
+          <label for="rev-medications">Current / Long-Term Medications</label>
+          <input id="rev-medications" placeholder="No / Yes — medicine details" oninput="window.app.onVitalsChanged()">
 
-          <label for="rev-medications">Current / Previous Medications</label>
-          <input id="rev-medications" placeholder="Medications details">
+          <label for="rev-surgery">Previous Surgery / Hospitalization</label>
+          <input id="rev-surgery" placeholder="No / Surgery & hospitalization details" oninput="window.app.onVitalsChanged()">
+
+          <label for="rev-vaccinated">Vaccinated for Age (National Immunization Schedule)</label>
+          <input id="rev-vaccinated" placeholder="Yes / No / Details" oninput="window.app.onVitalsChanged()">
+
+          <label for="rev-behaviour">Behaviour / Learning / Lifestyle Concerns</label>
+          <input id="rev-behaviour" placeholder="None / details" oninput="window.app.onVitalsChanged()">
+
+          <label for="rev-other-medical">Other Medical Issues (Asthma, Seizures, etc.)</label>
+          <input id="rev-other-medical" placeholder="None / details" oninput="window.app.onVitalsChanged()">
 
           <label for="rev-abdominal">Abdominal Pain / Constipation / Indigestion</label>
           <input id="rev-abdominal" placeholder="None / details">
 
-          <label for="rev-ent">Skin / Hair / ENT Problems</label>
+          <label for="rev-ent">Skin / Hair / ENT History</label>
           <input id="rev-ent" placeholder="None / details">
 
           <label for="rev-activity">Physical Activity / Exercise</label>
-          <input id="rev-activity" placeholder="Daily walking, gym, etc.">
+          <input id="rev-activity" placeholder="Daily sports, walking, etc.">
 
           <div id="rev-social-container">
             <label for="rev-social">Social History (Alcohol / Smoking)</label>
-            <input id="rev-social" placeholder="Non-smoker, occasional, etc.">
+            <input id="rev-social" placeholder="Non-smoker, N/A">
           </div>
         </div>
 
-        <!-- Section 3: Family History -->
+        <!-- Section 4: Family History -->
         <div class="review-section" id="rsec-family">
+          <div style="background:#F8FAFC; border:1px solid #CBD5E1; border-radius:10px; padding:12px; margin-bottom:12px;">
+            <div style="font-size:11.5px; font-weight:800; color:#334155; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:8px;">
+              👨‍👩‍👧‍👦 Family Composition &amp; Physician
+            </div>
+            <div class="form-grid">
+              <div>
+                <label for="rev-fam-adults">Number of Adults in Family</label>
+                <input id="rev-fam-adults" placeholder="e.g. 2">
+              </div>
+              <div>
+                <label for="rev-fam-minors">Number of Children / Minors</label>
+                <input id="rev-fam-minors" placeholder="e.g. 2">
+              </div>
+            </div>
+            <div class="form-grid">
+              <div>
+                <label for="rev-fam-total">Total Immediate Family Members</label>
+                <input id="rev-fam-total" placeholder="Total count">
+              </div>
+              <div>
+                <label for="rev-pediatrician">Family Pediatrician Name</label>
+                <input id="rev-pediatrician" placeholder="Pediatrician / Physician name">
+              </div>
+            </div>
+          </div>
+
           <label for="rev-fam-diabetes">Family: Diabetes</label>
-          <input id="rev-fam-diabetes" placeholder="Relationship / Details">
+          <input id="rev-fam-diabetes" placeholder="No / Relationship & Details">
 
           <label for="rev-fam-hypertension">Family: Hypertension</label>
-          <input id="rev-fam-hypertension" placeholder="Relationship / Details">
+          <input id="rev-fam-hypertension" placeholder="No / Relationship & Details">
 
           <label for="rev-fam-heart">Family: Heart Disease</label>
-          <input id="rev-fam-heart" placeholder="None / details">
+          <input id="rev-fam-heart" placeholder="No / details">
 
           <label for="rev-fam-thyroid">Family: Thyroid</label>
-          <input id="rev-fam-thyroid" placeholder="None / details">
+          <input id="rev-fam-thyroid" placeholder="No / details">
 
           <label for="rev-fam-asthma">Family: Asthma</label>
-          <input id="rev-fam-asthma" placeholder="None / details">
+          <input id="rev-fam-asthma" placeholder="No / details">
 
           <label for="rev-fam-other">Family: Other Conditions</label>
-          <input id="rev-fam-other" placeholder="None">
+          <input id="rev-fam-other" placeholder="None / details">
         </div>
 
-        <!-- Section 4: Physical Examination -->
+        <!-- Section 5: Physical Assessment (Includes Live Vitals & ATR Summary) -->
         <div class="review-section" id="rsec-health">
+          <!-- Vitals & ATR Summary Strip inside Assessment -->
+          <div style="background:#EFF6FF; border:1.5px solid #93C5FD; border-radius:10px; padding:10px 12px; margin-bottom:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <b style="font-size:12px; color:#1E40AF; text-transform:uppercase; letter-spacing:0.4px;">🩺 Vitals, BMI &amp; ATR Summary</b>
+              <button type="button" class="btn ghost" style="width:auto; padding:3px 9px; font-size:11px; color:#1D4ED8; border-color:#93C5FD; background:#fff;" onclick="window.app.switchReviewTab('vitals')">
+                Edit Vitals / ATR ↗
+              </button>
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; font-size:11.5px;">
+              <div style="background:#fff; border-radius:7px; padding:6px 8px; border:1px solid #DBEAFE;">
+                <small style="color:#64748B; display:block; font-size:10px;">Height</small>
+                <b id="summary-vital-height" style="color:#0F172A;">-- cm</b>
+              </div>
+              <div style="background:#fff; border-radius:7px; padding:6px 8px; border:1px solid #DBEAFE;">
+                <small style="color:#64748B; display:block; font-size:10px;">Weight</small>
+                <b id="summary-vital-weight" style="color:#0F172A;">-- kg</b>
+              </div>
+              <div id="summary-card-bmi" style="background:#fff; border-radius:7px; padding:6px 8px; border:1px solid #DBEAFE;">
+                <small style="color:#64748B; display:block; font-size:10px;">BMI</small>
+                <b id="summary-vital-bmi" style="color:#0F172A;">-- kg/m²</b>
+              </div>
+              <div id="summary-card-bp" style="background:#fff; border-radius:7px; padding:6px 8px; border:1px solid #DBEAFE;">
+                <small style="color:#64748B; display:block; font-size:10px;">Blood Pressure</small>
+                <b id="summary-vital-bp" style="color:#0F172A;">--/-- mmHg</b>
+              </div>
+              <div style="background:#fff; border-radius:7px; padding:6px 8px; border:1px solid #DBEAFE;">
+                <small style="color:#64748B; display:block; font-size:10px;">Pulse Rate</small>
+                <b id="summary-vital-pulse" style="color:#0F172A;">-- bpm</b>
+              </div>
+              <div id="summary-card-atr" style="background:#fff; border-radius:7px; padding:6px 8px; border:1px solid #DBEAFE;">
+                <small style="color:#64748B; display:block; font-size:10px;">Spinal ATR</small>
+                <b id="summary-vital-atr" style="color:#0F172A;">--°</b>
+              </div>
+            </div>
+          </div>
+
           <div style="display:flex; justify-content:flex-end; margin-bottom:12px;">
             <button type="button" class="btn ghost" style="width:auto; padding:6px 14px; font-size:12px; font-weight:700; color:#059669; border-color:#10B981; background:#ECFDF5;" onclick="window.app.markPhysicalExamNormal()">
               ✨ Quick-Fill Physical Exam as Normal (NAD)
             </button>
           </div>
+
+          <div class="form-grid">
+            <div>
+              <label for="rev-gait-status">Gait &amp; Posture Status</label>
+              <input id="rev-gait-status" placeholder="Normal / Abnormal" oninput="window.app.onVitalsChanged()">
+            </div>
+            <div>
+              <label for="rev-gait-details">Gait Abnormality Details</label>
+              <input id="rev-gait-details" placeholder="Details if abnormal" oninput="window.app.onVitalsChanged()">
+            </div>
+          </div>
+
           <div class="form-grid">
             <div>
               <label for="rev-pallor">Pallor</label>
@@ -1501,49 +1729,69 @@
           <input id="rev-echo" placeholder="Normal">
         </div>
 
-        <!-- Section 5: Systemic Examination -->
+        <!-- Section 6: Systemic Examination & ENT -->
         <div class="review-section" id="rsec-system">
           <div style="display:flex; justify-content:flex-end; margin-bottom:12px;">
             <button type="button" class="btn ghost" style="width:auto; padding:6px 14px; font-size:12px; font-weight:700; color:#059669; border-color:#10B981; background:#ECFDF5;" onclick="window.app.markPhysicalExamNormal()">
               ✨ Quick-Fill Systemic Exam as Normal (NAD)
             </button>
           </div>
-          <label for="rev-sys-rs">Respiratory System (RS)</label>
-          <input id="rev-sys-rs" placeholder="Normal vesicular breath sounds">
 
-          <label for="rev-sys-cvs">Cardiovascular System (CVS)</label>
-          <input id="rev-sys-cvs" placeholder="S1 S2 heard, no murmurs">
-
-          <label for="rev-sys-abdomen">Abdomen Examination</label>
-          <input id="rev-sys-abdomen" placeholder="Soft, non-tender, no organomegaly">
-
-          <label for="rev-sys-cns">Central Nervous System (CNS)</label>
-          <input id="rev-sys-cns" placeholder="Conscious, oriented, normal">
-
+          <div style="font-size:11.5px; font-weight:800; color:#334155; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:6px;">
+            👂 ENT &amp; Otoscopy Examination (Separate Fields)
+          </div>
           <input type="hidden" id="rev-sys-ent">
           <div class="form-grid">
             <div>
-              <label for="rev-ent-rear">Otoscopy Right Ear <span class="field-badge-warn" id="badge-ent-rear" style="display:none;">Check value</span></label>
-              <input id="rev-ent-rear" placeholder="Not Recorded" oninput="window.app.onVitalsChanged()">
+              <label for="rev-ent-rear">Otoscopy Right Ear (R) <span class="field-badge-warn" id="badge-ent-rear" style="display:none;">Check value</span></label>
+              <input id="rev-ent-rear" placeholder="Not Recorded (e.g. Wax, Ear Discharge, Others)" oninput="window.app.onVitalsChanged()">
             </div>
             <div>
-              <label for="rev-ent-lear">Otoscopy Left Ear <span class="field-badge-warn" id="badge-ent-lear" style="display:none;">Check value</span></label>
-              <input id="rev-ent-lear" placeholder="Not Recorded" oninput="window.app.onVitalsChanged()">
+              <label for="rev-ent-lear">Otoscopy Left Ear (L) <span class="field-badge-warn" id="badge-ent-lear" style="display:none;">Check value</span></label>
+              <input id="rev-ent-lear" placeholder="Not Recorded (e.g. Wax, TM perforation, Others)" oninput="window.app.onVitalsChanged()">
             </div>
           </div>
           <div class="form-grid">
             <div>
               <label for="rev-ent-nose">Nose <span class="field-badge-warn" id="badge-ent-nose" style="display:none;">Check value</span></label>
-              <input id="rev-ent-nose" placeholder="Not Recorded" oninput="window.app.onVitalsChanged()">
+              <input id="rev-ent-nose" placeholder="Not Recorded (e.g. Normal or DNS / Discharge)" oninput="window.app.onVitalsChanged()">
             </div>
             <div>
               <label for="rev-ent-throat">Throat <span class="field-badge-warn" id="badge-ent-throat" style="display:none;">Check value</span></label>
-              <input id="rev-ent-throat" placeholder="Not Recorded" oninput="window.app.onVitalsChanged()">
+              <input id="rev-ent-throat" placeholder="Not Recorded (e.g. Normal or Tonsillitis)" oninput="window.app.onVitalsChanged()">
             </div>
           </div>
 
-          <label for="rev-sys-skin">Skin & Hair</label>
-          <input id="rev-sys-skin" placeholder="Normal">
+          <div class="form-grid">
+            <div>
+              <label for="rev-sys-skin">Skin</label>
+              <input id="rev-sys-skin" placeholder="Normal / Specify abnormality" oninput="window.app.onVitalsChanged()">
+            </div>
+            <div>
+              <label for="rev-sys-hair">Hair</label>
+              <input id="rev-sys-hair" placeholder="Normal / Specify abnormality" oninput="window.app.onVitalsChanged()">
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div>
+              <label for="rev-sys-abdomen">Abdomen Examination</label>
+              <input id="rev-sys-abdomen" placeholder="Normal / NAD">
+            </div>
+            <div>
+              <label for="rev-sys-cns">Central Nervous System (CNS)</label>
+              <input id="rev-sys-cns" placeholder="Normal / NAD">
+            </div>
+          </div>
+
+          <label for="rev-sys-rs">Respiratory System (RS)</label>
+          <input id="rev-sys-rs" placeholder="Normal / NAD">
+
+          <label for="rev-sys-cvs">Cardiovascular System (CVS)</label>
+          <input id="rev-sys-cvs" placeholder="Normal / NAD">
+
+          <label for="rev-sys-others">Other Systems Examination (RS, CVS, Abdomen, CNS, Others)</label>
+          <input id="rev-sys-others" placeholder="Normal / NAD or specific clinical notes" oninput="window.app.onVitalsChanged()">
         </div>
 
         <!-- Section 6: Vision & Dental -->
@@ -1565,35 +1813,41 @@
           <label for="rev-dental-status">Dental Examination</label>
           <input id="rev-dental-status" placeholder="Normal / Caries noted">
 
+          <label for="rev-dental-abnormality">Dental Abnormality Details</label>
+          <input id="rev-dental-abnormality" placeholder="Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, etc.">
+
           <label for="rev-dental-advice">Dental Advice / Recommendations</label>
           <input id="rev-dental-advice" placeholder="Brushing twice daily, Dental OPD">
         </div>
 
         <!-- Section 7: Referral & Sign -->
         <div class="review-section" id="rsec-referral">
+          <label for="rev-doctor-advice">Admin / Clinical Advice</label>
+          <input id="rev-doctor-advice" placeholder="Clinical advice or follow-up notes">
+
           <label for="rev-referral">Specialist Referred To</label>
           <input id="rev-referral" placeholder="None / Dental / Ophthalmology OPD">
 
-          <label for="rev-doc-sign">Doctor Signature Present</label>
+          <label for="rev-doc-sign">Admin Signature Present</label>
           <input id="rev-doc-sign" placeholder="Present / Signed">
 
-          <label for="rev-doctor-notes">Physician Clinical Notes</label>
-          <textarea id="rev-doctor-notes" rows="3" placeholder="Verified and endorsed by attending camp doctor…"></textarea>
+          <label for="rev-doctor-notes">Admin Verification Notes</label>
+          <textarea id="rev-doctor-notes" rows="3" placeholder="Verified and approved by camp admin…"></textarea>
 
-          <!-- Attending Physician Signature Pad -->
-          <div class="signature-card">
+          <!-- Admin Verification Signature Pad -->
+          <div class="signature-card admin-only-section">
             <div style="display:flex;justify-content:space-between;align-items:center;">
-              <b style="font-size:13px;color:var(--ink);">Attending Physician Signature</b>
+              <b style="font-size:13px;color:var(--ink);">Admin Signature</b>
               <button class="btn ghost" style="width:auto;padding:2px 8px;font-size:11px;" type="button" onclick="window.app.clearSignature()">Clear</button>
             </div>
             <div class="signature-pad-wrapper">
               <canvas id="doctor-sig-canvas"></canvas>
             </div>
-            <small style="color:var(--mute);font-size:11px;">Sign with finger or stylus to confirm clinical review under human oversight.</small>
+            <small style="color:var(--mute);font-size:11px;">Sign with finger or stylus to confirm verification under human oversight.</small>
           </div>
 
-          <div class="samd-banner">
-            <b>SaMD Compliance:</b> Automated OCR extraction is assistive and requires physician verification before export or prescription dispatch.
+          <div class="samd-banner admin-only-section">
+            <b>SaMD Compliance:</b> Automated OCR extraction is assistive and requires admin verification before export or dispatch.
           </div>
         </div>
 
@@ -1610,7 +1864,7 @@
             <svg viewBox="0 0 24 24" style="width:16px;height:16px;"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/></svg>
             Save Draft Edits (Do Not Approve Yet)
           </button>
-          <button class="btn ghost" style="color:var(--err);border:1.5px solid #F8D7DA;margin-top:10px;" onclick="window.app.eraseActiveRecord()">
+          <button class="btn ghost admin-only-section" id="review-erase-btn" style="color:var(--err);border:1.5px solid #F8D7DA;margin-top:10px;" onclick="window.app.eraseActiveRecord()">
             <svg viewBox="0 0 24 24" style="width:16px;height:16px;"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>
             Erase Patient Record (DPDP Act Compliance)
           </button>
@@ -1624,8 +1878,8 @@
         <button class="back" aria-label="Back" onclick="window.app.goBack()">
           <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
         </button>
-        <b>Organization Patient Records</b>
-        <button class="btn btn-excel" style="width:auto;padding:6px 12px;font-size:12px;" onclick="window.app.downloadActiveOrgExcel()">
+        <b id="records-screen-title">Organization Patient Records</b>
+        <button class="btn btn-excel" id="records-top-excel-btn" style="width:auto;padding:6px 12px;font-size:12px;" onclick="window.app.downloadActiveOrgExcel()">
           Download Excel
         </button>
       </div>
@@ -1635,7 +1889,7 @@
         <div class="clinical-card" style="padding:12px 14px;margin:10px 0 12px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
             <label for="records-org-filter" style="font-size:11.5px;font-weight:700;color:var(--mute);text-transform:uppercase;letter-spacing:0.5px;margin:0;">
-              Active Club / Organization:
+              Active Camp / Organization:
             </label>
             <span id="records-org-count" style="font-size:12px;font-weight:700;color:var(--teal);"></span>
           </div>
@@ -1790,50 +2044,70 @@
         <b>Camp Analytics & Epidemiology</b>
       </div>
 
-      <div class="body">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 6px;">
-          <div>
+      <div class="body" style="padding-bottom:96px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin:14px 0 10px;flex-wrap:wrap;">
+          <div style="min-width:140px;flex:1;">
             <h2 style="font-size:20px;margin:0;color:var(--ink);">Clinical Telemetry</h2>
-            <small style="color:var(--mute);font-size:12px;">Aggregated physiological vitals &amp; prevalence indicators</small>
+            <small style="color:var(--mute);font-size:12px;">Vitals, screening &amp; review progress</small>
           </div>
           <!-- Camp Filter Dropdown -->
-          <select id="analytics-camp-select" onchange="window.app.onAnalyticsCampChanged()" style="max-width:180px;height:36px;font-size:12px;padding:0 8px;border-radius:10px;border:1.5px solid #CBD5E1;background:#fff;font-weight:600;">
+          <select id="analytics-camp-select" onchange="window.app.onAnalyticsCampChanged()" style="max-width:200px;height:36px;font-size:12px;padding:0 10px;border-radius:10px;border:1.5px solid #CBD5E1;background:#fff;font-weight:600;">
             <option value="">All Outreach Camps</option>
           </select>
         </div>
 
+        <!-- Review Progress KPI Row -->
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px;">
+          <div class="clinical-card" style="padding:11px;margin:0;text-align:center;">
+            <small style="color:var(--mute);font-size:10px;font-weight:700;text-transform:uppercase;">Screened</small>
+            <b id="analytics-total-kpi" style="font:800 20px 'Bricolage Grotesque';display:block;color:var(--ink);margin-top:2px;">0</b>
+          </div>
+          <div class="clinical-card" style="padding:11px;margin:0;text-align:center;">
+            <small style="color:#059669;font-size:10px;font-weight:700;text-transform:uppercase;">Approved</small>
+            <b id="analytics-reviewed-kpi" style="font:800 20px 'Bricolage Grotesque';display:block;color:#059669;margin-top:2px;">0</b>
+          </div>
+          <div class="clinical-card" style="padding:11px;margin:0;text-align:center;">
+            <small style="color:#D97706;font-size:10px;font-weight:700;text-transform:uppercase;">To Check</small>
+            <b id="analytics-pending-kpi" style="font:800 20px 'Bricolage Grotesque';display:block;color:#D97706;margin-top:2px;">0</b>
+          </div>
+        </div>
+
         <!-- Blood Pressure Classification -->
+        <div id="analytics-empty-banner" style="display:none;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:12px 14px;margin-bottom:12px;font-size:12.5px;color:var(--mute);text-align:center;">
+          No scanned records found for this selection yet. Scan or select another camp to view live telemetry.
+        </div>
+
         <div class="clinical-card">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <b style="font-size:14px;color:var(--ink);">Blood Pressure Triage</b>
-            <span class="tag" id="analytics-patient-count" style="background:var(--primary-light);color:var(--primary);font-size:10.5px;">128 Patients</span>
+            <span class="tag" id="analytics-patient-count" style="background:var(--primary-light);color:var(--primary);font-size:10.5px;">0 Patients</span>
           </div>
           <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
             <div>
               <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;color:var(--ink);">
-                <span>Normal (&lt;120/80)</span>
-                <b id="analytics-bp-normal-pct">62%</b>
+                <span>Normal (&lt;120/80 or &lt;90th %ile)</span>
+                <b id="analytics-bp-normal-pct">0%</b>
               </div>
               <div style="height:6px;background:var(--mist);border-radius:4px;overflow:hidden;">
-                <div id="analytics-bp-normal-bar" style="width:62%;height:100%;background:#059669;border-radius:4px;transition:width 0.4s ease;"></div>
+                <div id="analytics-bp-normal-bar" style="width:0%;height:100%;background:#059669;border-radius:4px;transition:width 0.4s ease;"></div>
               </div>
             </div>
             <div>
               <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;color:var(--ink);">
-                <span>Pre-Hypertension (120-139/80-89)</span>
-                <b id="analytics-bp-prehtn-pct">24%</b>
+                <span>Elevated / Pre-HTN</span>
+                <b id="analytics-bp-prehtn-pct">0%</b>
               </div>
               <div style="height:6px;background:var(--mist);border-radius:4px;overflow:hidden;">
-                <div id="analytics-bp-prehtn-bar" style="width:24%;height:100%;background:#D97706;border-radius:4px;transition:width 0.4s ease;"></div>
+                <div id="analytics-bp-prehtn-bar" style="width:0%;height:100%;background:#D97706;border-radius:4px;transition:width 0.4s ease;"></div>
               </div>
             </div>
             <div>
               <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;color:var(--ink);">
-                <span>Stage 1 & 2 HTN (≥140/90)</span>
-                <b id="analytics-bp-htn-pct" style="color:var(--err);">14%</b>
+                <span>Stage 1 &amp; 2 HTN</span>
+                <b id="analytics-bp-htn-pct" style="color:var(--err);">0%</b>
               </div>
               <div style="height:6px;background:var(--mist);border-radius:4px;overflow:hidden;">
-                <div id="analytics-bp-htn-bar" style="width:14%;height:100%;background:var(--err);border-radius:4px;transition:width 0.4s ease;"></div>
+                <div id="analytics-bp-htn-bar" style="width:0%;height:100%;background:var(--err);border-radius:4px;transition:width 0.4s ease;"></div>
               </div>
             </div>
           </div>
@@ -1842,56 +2116,91 @@
         <!-- BMI Staging -->
         <div class="clinical-card">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <b style="font-size:14px;color:var(--ink);">BMI Distribution</b>
+            <b style="font-size:14px;color:var(--ink);">BMI Distribution (IAP / WHO)</b>
             <span class="tag" style="background:var(--primary-light);color:var(--primary);font-size:10.5px;">Calculated</span>
           </div>
           <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
             <div>
               <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;color:var(--ink);">
-                <span>Underweight (&lt;18.5)</span>
-                <b id="analytics-bmi-under-pct">14%</b>
+                <span>Underweight / Thin (&lt;15th %ile)</span>
+                <b id="analytics-bmi-under-pct">0%</b>
               </div>
               <div style="height:6px;background:var(--mist);border-radius:4px;overflow:hidden;">
-                <div id="analytics-bmi-under-bar" style="width:14%;height:100%;background:#38BDF8;border-radius:4px;transition:width 0.4s ease;"></div>
+                <div id="analytics-bmi-under-bar" style="width:0%;height:100%;background:#38BDF8;border-radius:4px;transition:width 0.4s ease;"></div>
               </div>
             </div>
             <div>
               <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;color:var(--ink);">
-                <span>Normal Weight (18.5 - 24.9)</span>
-                <b id="analytics-bmi-normal-pct">58%</b>
+                <span>Normal Weight (15th–85th %ile)</span>
+                <b id="analytics-bmi-normal-pct">0%</b>
               </div>
               <div style="height:6px;background:var(--mist);border-radius:4px;overflow:hidden;">
-                <div id="analytics-bmi-normal-bar" style="width:58%;height:100%;background:#059669;border-radius:4px;transition:width 0.4s ease;"></div>
+                <div id="analytics-bmi-normal-bar" style="width:0%;height:100%;background:#059669;border-radius:4px;transition:width 0.4s ease;"></div>
               </div>
             </div>
             <div>
               <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;color:var(--ink);">
-                <span>Overweight & Obese (≥25)</span>
-                <b id="analytics-bmi-over-pct">28%</b>
+                <span>Overweight &amp; Obese (≥85th %ile)</span>
+                <b id="analytics-bmi-over-pct">0%</b>
               </div>
               <div style="height:6px;background:var(--mist);border-radius:4px;overflow:hidden;">
-                <div id="analytics-bmi-over-bar" style="width:28%;height:100%;background:#D81B60;border-radius:4px;transition:width 0.4s ease;"></div>
+                <div id="analytics-bmi-over-bar" style="width:0%;height:100%;background:#D81B60;border-radius:4px;transition:width 0.4s ease;"></div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- Systemic Findings -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px;">
+        <!-- Systemic Findings (2x2 Grid) -->
+        <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:12px;">
           <div class="clinical-card" style="padding:12px;margin:0;">
             <small style="color:var(--mute);text-transform:uppercase;font-size:10px;font-weight:700;">Dental Health</small>
-            <b id="analytics-dental-pct" style="font:800 20px 'Bricolage Grotesque';display:block;margin-top:4px;color:var(--primary);">34%</b>
-            <span style="font-size:11px;color:var(--mute);">Caries / Cavities Advised</span>
+            <b id="analytics-dental-pct" style="font:800 20px 'Bricolage Grotesque';display:block;margin-top:4px;color:var(--primary);">0%</b>
+            <span style="font-size:11px;color:var(--mute);">Caries / Abnormalities</span>
           </div>
           <div class="clinical-card" style="padding:12px;margin:0;">
             <small style="color:var(--mute);text-transform:uppercase;font-size:10px;font-weight:700;">Vision Deficit</small>
-            <b id="analytics-vision-pct" style="font:800 20px 'Bricolage Grotesque';display:block;margin-top:4px;color:var(--primary);">18%</b>
-            <span style="font-size:11px;color:var(--mute);">Refractive Error &lt;6/6</span>
+            <b id="analytics-vision-pct" style="font:800 20px 'Bricolage Grotesque';display:block;margin-top:4px;color:var(--primary);">0%</b>
+            <span style="font-size:11px;color:var(--mute);">Acuity &lt;6/6</span>
+          </div>
+          <div class="clinical-card" style="padding:12px;margin:0;">
+            <small style="color:var(--mute);text-transform:uppercase;font-size:10px;font-weight:700;">ATR ≥ 5°</small>
+            <b id="analytics-atr-pct" style="font:800 20px 'Bricolage Grotesque';display:block;margin-top:4px;color:#C2410C;">0%</b>
+            <span id="analytics-atr-sub" style="font-size:11px;color:var(--mute);">Scoliosis Flag</span>
+          </div>
+          <div class="clinical-card" style="padding:12px;margin:0;">
+            <small style="color:var(--mute);text-transform:uppercase;font-size:10px;font-weight:700;">Pallor / Anemia</small>
+            <b id="analytics-pallor-pct" style="font:800 20px 'Bricolage Grotesque';display:block;margin-top:4px;color:#B45309;">0%</b>
+            <span id="analytics-pallor-sub" style="font-size:11px;color:var(--mute);">Clinical Pallor</span>
+          </div>
+        </div>
+
+        <!-- Demographics & Daily Volume -->
+        <div class="clinical-card" style="padding:12px 14px;margin-bottom:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <b style="font-size:13px;color:var(--ink);">Demographics &amp; Age Mix</b>
+            <span id="analytics-avg-age" style="font-size:11px;font-weight:700;color:var(--teal);">Avg Age: --</span>
+          </div>
+          <div id="analytics-demographics-chips" style="display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);">
+            No demographic data yet.
+          </div>
+        </div>
+
+        <div class="clinical-card" id="analytics-referrals-card" style="padding:12px 14px;margin-bottom:12px;">
+          <b style="font-size:13px;color:var(--ink);display:block;margin-bottom:6px;">Referral Breakdown</b>
+          <div id="analytics-referrals-summary" style="display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);">
+            No referrals recorded yet.
+          </div>
+        </div>
+
+        <div class="clinical-card" id="analytics-daily-card" style="padding:12px 14px;margin-bottom:12px;">
+          <b style="font-size:13px;color:var(--ink);display:block;margin-bottom:6px;">Daily Intake Volume</b>
+          <div id="analytics-daily-volume" style="display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);">
+            No daily volume recorded yet.
           </div>
         </div>
 
         <div class="samd-banner">
-          <b>Epidemiological Notice:</b> Automated camp summaries are derived from physician-verified intake forms under human clinical oversight.
+          <b>Epidemiological Notice:</b> Automated camp summaries are derived from admin-verified intake forms under human oversight.
         </div>
       </div>
 
@@ -1925,25 +2234,26 @@
         <button class="back" aria-label="Back" onclick="window.app.goBack()">
           <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
         </button>
-        <b>Physician Profile & System</b>
+        <b id="settings-screen-title">Admin Profile &amp; System</b>
       </div>
 
       <div class="body">
-        <!-- Doctor Profile Card -->
+        <!-- Admin / Worker Profile Card -->
         <div class="clinical-card" style="padding:18px;margin:14px 0 12px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;">
-            <div style="display:flex;align-items:center;gap:14px;">
-              <div class="av" id="settings-doctor-av" style="width:54px;height:54px;font-size:20px;background:linear-gradient(135deg, #D81B60 0%, #AD1457 100%);">D</div>
-              <div>
-                <b id="settings-doctor-name" style="font-size:17px;color:var(--ink);">Attending Physician</b>
-                <p id="settings-doctor-email" style="color:var(--mute);font-size:12.5px;margin-top:2px;">physician@hospital.org</p>
-                <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
-                  <span class="tag" id="settings-doctor-spec" style="background:#F0FDF4;color:#16A34A;font-size:11px;font-weight:700;">General Physician</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;">
+              <div class="av" id="settings-doctor-av" style="width:52px;height:52px;min-width:52px;flex-shrink:0;font-size:20px;background:linear-gradient(135deg, #D81B60 0%, #AD1457 100%);">A</div>
+              <div style="min-width:0;flex:1;overflow-wrap:anywhere;">
+                <b id="settings-doctor-name" style="font-size:16.5px;color:var(--ink);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Camp Admin</b>
+                <p id="settings-doctor-email" style="color:var(--mute);font-size:12px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">admin@organization.org</p>
+                <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
+                  <span class="tag" id="settings-doctor-role" style="background:#EFF6FF;color:#1D4ED8;font-size:10.5px;font-weight:700;">Admin</span>
+                  <span class="tag admin-only-section" id="settings-doctor-spec" style="background:#F0FDF4;color:#16A34A;font-size:11px;font-weight:700;">Camp Administrator</span>
                   <span class="tag" id="settings-community-name" style="background:var(--primary-light);color:var(--primary);font-size:10.5px;">Primary Healthcare Outreach</span>
                 </div>
               </div>
             </div>
-            <button class="btn ghost" style="width:auto;padding:6px 12px;font-size:12px;border:1px solid #CBD5E1;" onclick="window.app.toggleEditDoctorProfile()">
+            <button class="btn ghost admin-only-section" id="settings-edit-profile-btn" style="width:auto;flex-shrink:0;white-space:nowrap;padding:6px 12px;font-size:12px;border:1px solid #CBD5E1;" onclick="window.app.toggleEditDoctorProfile()">
               ✏️ Edit
             </button>
           </div>
@@ -1954,7 +2264,7 @@
               <small style="color:#64748B;font-size:11px;display:block;">Documents Scanned</small>
               <b id="settings-doctor-scans" style="font-size:15px;color:#0F172A;">0</b>
             </div>
-            <div>
+            <div class="admin-only-section">
               <small style="color:#64748B;font-size:11px;display:block;">Verified &amp; Approved</small>
               <b id="settings-doctor-reviews" style="font-size:15px;color:#16A34A;">0</b>
             </div>
@@ -1964,17 +2274,17 @@
             </div>
           </div>
 
-          <!-- Doctor Profile Edit Drawer (Collapsible) -->
+          <!-- Admin Profile Edit Drawer (Collapsible) -->
           <div id="settings-profile-edit-box" style="display:none;margin-top:14px;border-top:1px solid #E2E8F0;padding-top:12px;">
-            <b style="font-size:13px;color:#0F172A;display:block;margin-bottom:8px;">Update Physician Credentials</b>
+            <b style="font-size:13px;color:#0F172A;display:block;margin-bottom:8px;">Update Admin Profile</b>
             <div style="display:flex;flex-direction:column;gap:8px;">
               <div>
-                <label style="font-size:11px;font-weight:700;color:#64748B;">Full Physician Name:</label>
-                <input id="settings-input-name" style="font-size:13px;padding:8px 10px;height:36px;border-radius:8px;border:1px solid #CBD5E1;width:100%;margin-top:3px;" placeholder="Dr. First Last">
+                <label style="font-size:11px;font-weight:700;color:#64748B;">Full Admin Name:</label>
+                <input id="settings-input-name" style="font-size:13px;padding:8px 10px;height:36px;border-radius:8px;border:1px solid #CBD5E1;width:100%;margin-top:3px;" placeholder="First Last">
               </div>
               <div>
-                <label style="font-size:11px;font-weight:700;color:#64748B;">Specialization / Role:</label>
-                <input id="settings-input-spec" style="font-size:13px;padding:8px 10px;height:36px;border-radius:8px;border:1px solid #CBD5E1;width:100%;margin-top:3px;" placeholder="e.g. Lead Camp Physician, Paediatrician">
+                <label style="font-size:11px;font-weight:700;color:#64748B;">Role / Title:</label>
+                <input id="settings-input-spec" style="font-size:13px;padding:8px 10px;height:36px;border-radius:8px;border:1px solid #CBD5E1;width:100%;margin-top:3px;" placeholder="e.g. Lead Camp Admin, Coordinator">
               </div>
               <div style="display:flex;gap:8px;margin-top:6px;">
                 <button class="btn" style="flex:1;height:36px;font-size:12.5px;padding:0;" onclick="window.app.saveDoctorProfile()">
@@ -1988,51 +2298,78 @@
           </div>
         </div>
 
-        <!-- Community Workspace Card -->
-        <div class="clinical-card-alt" style="border:1.5px solid var(--line);margin-bottom:12px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <small style="color:var(--primary);text-transform:uppercase;font-size:10.5px;font-weight:700;">Clinical Workspace &amp; Team</small>
-            <span class="tag" style="background:var(--ok);color:var(--ok-text);font-size:10.5px;">Active Workspace</span>
-          </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+        <!-- Worker Joined Camp Card (Worker Only) -->
+        <div class="clinical-card" id="settings-worker-camp-card" style="display:none;padding:16px;margin-bottom:12px;border:1.5px solid #99F6E4;background:#F0FDFA;">
+          <small style="color:#0F766E;text-transform:uppercase;font-size:10.5px;font-weight:700;">Active Screening Camp</small>
+          <div style="margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
             <div>
-              <b id="settings-hub-title" style="font-size:15px;color:var(--ink);">Mobile Health Camp Unit</b>
-              <small id="settings-hub-code-sub" style="display:block;color:var(--mute);font-size:11.5px;margin-top:2px;">Camp Code: CAMP-2026</small>
+              <b id="settings-worker-camp-name" style="font-size:15px;color:var(--ink);display:block;">No Camp Joined</b>
+              <small id="settings-worker-camp-code" style="font-size:12px;color:var(--mute);">Enter a Camp Code from your Admin</small>
             </div>
-            <div style="display:flex;gap:8px;">
-              <button class="btn" style="width:auto;padding:6px 12px;font-size:12px;background:#D81B60;" onclick="window.app.openCommunityModal()">
-                🏢 Community Workspace
-              </button>
-              <button class="btn" style="width:auto;padding:6px 14px;font-size:12px;background:#0284C7;" onclick="window.app.openTeamManagementModal()">
-                👥 Team &amp; Doctors
-              </button>
-            </div>
+            <button type="button" id="settings-worker-join-btn" class="btn" style="width:auto;padding:7px 14px;font-size:12px;background:#0D9488;color:#fff;display:inline-flex;align-items:center;gap:6px;" onclick="window.app.openWorkerJoinCampModal()">
+              <svg viewBox="0 0 24 24" style="width:14px;height:14px;stroke:#fff;fill:none;stroke-width:2.5;stroke-linecap:round;"><path d="M12 5v14M5 12h14"/></svg>
+              <span id="settings-worker-join-btn-label">Switch Camp</span>
+            </button>
           </div>
         </div>
 
-        <h3 style="font-size:16px;margin:16px 0 8px;color:var(--ink);">System Diagnostics & Cloud Sync</h3>
+        <!-- Apple-Style Organization & Team Section -->
+        <div class="admin-only-section" id="settings-admin-community">
+          <div class="ios-section-hdr">
+            <span>Organization &amp; Access</span>
+            <span class="tag" style="background:#ECFDF5;color:#059669;font-size:10.5px;text-transform:none;letter-spacing:0;">Active</span>
+          </div>
+          <div class="ios-group">
+            <button type="button" class="ios-row" onclick="window.app.openCommunityModal()">
+              <div class="ios-glyph" style="background:#FDF2F8;color:#D81B60;">
+                <svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;"><path d="M3 21h18M5 21V7l7-4 7 4v14M9 9h1M14 9h1M9 13h1M14 13h1"/></svg>
+              </div>
+              <div class="ios-row-body">
+                <span class="ios-row-title" id="settings-hub-title">Apollo Rural Outreach Mission</span>
+                <span class="ios-row-sub" id="settings-hub-code-sub">Workspace Code: HEALTH-2026</span>
+              </div>
+              <svg class="ios-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
 
-        <div class="clinical-card" style="padding:14px;margin-bottom:10px;">
-          <small style="color:var(--mute);text-transform:uppercase;font-size:10.5px;font-weight:700;">Vision AI Engine</small>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-            <b id="settings-ai-provider" style="color:var(--ink);">Anthropic Claude</b>
+            <button type="button" class="ios-row" onclick="window.app.openTeamManagementModal()">
+              <div class="ios-glyph" style="background:#EFF6FF;color:#007AFF;">
+                <svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/></svg>
+              </div>
+              <div class="ios-row-body">
+                <span class="ios-row-title">Camp Codes &amp; Team</span>
+                <span class="ios-row-sub" id="settings-team-sub">Generate camp codes &amp; manage field workers</span>
+              </div>
+              <svg class="ios-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="admin-only-section" id="settings-admin-billing">
+        <div class="ios-section-hdr">
+          <span>System &amp; Cloud Sync</span>
+        </div>
+
+        <div class="ios-group">
+          <div class="ios-row" style="cursor:default;">
+            <div class="ios-glyph" style="background:#F5F3FF;color:#7C3AED;">
+              <svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8l-6.2 4.5 2.4-7.4L2 9.4h7.6z"/></svg>
+            </div>
+            <div class="ios-row-body">
+              <span class="ios-row-title" id="settings-ai-provider">Anthropic Claude</span>
+              <span class="ios-row-sub">Vision OCR Extraction Engine</span>
+            </div>
             <span class="tag" id="settings-ai-status">Active API</span>
           </div>
-        </div>
 
-        <div class="clinical-card" style="padding:14px;margin-bottom:10px;">
-          <small style="color:var(--mute);text-transform:uppercase;font-size:10.5px;font-weight:700;">Cloud Database (PostgreSQL)</small>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-            <b style="color:var(--ink);">Supabase Cloud DB</b>
+          <div class="ios-row" style="cursor:default;">
+            <div class="ios-glyph" style="background:#ECFDF5;color:#059669;">
+              <svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            </div>
+            <div class="ios-row-body">
+              <span class="ios-row-title">Supabase Cloud DB</span>
+              <span class="ios-row-sub">PostgreSQL Real-Time Mirror</span>
+            </div>
             <span class="tag" id="settings-supabase-status">Connected</span>
-          </div>
-        </div>
-
-        <div class="clinical-card" style="padding:14px;margin-bottom:12px;">
-          <small style="color:var(--mute);text-transform:uppercase;font-size:10.5px;font-weight:700;">Local Offline Cache</small>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-            <b style="color:var(--ink);">SQLite Local Mirror</b>
-            <span class="tag" id="settings-sqlite-status">Synced</span>
           </div>
         </div>
 
@@ -2045,120 +2382,19 @@
           </div>
         </div>
 
-        <button class="btn ghost" style="margin-bottom:12px;border-color:var(--line);" onclick="window.app.syncSupabaseCloud()">
+        <button id="settings-sync-supabase-btn" class="btn ghost" style="margin-bottom:12px;border-color:rgba(15,23,42,0.12);border-radius:14px;background:#fff;" onclick="window.app.syncSupabaseCloud()">
           <svg viewBox="0 0 24 24" style="width:16px;height:16px;"><path d="M19 11a4 4 0 00-7.8-1.5A5 5 0 003 14a5 5 0 005 5h11a4 4 0 000-8zM12 12v5m-3-3l3-3 3 3"/></svg>
-          Sync Offline DB to Supabase Cloud
+          Sync Records to Supabase Cloud
         </button>
+        </div><!-- /#settings-admin-billing -->
 
         <div class="sec" style="margin-top:16px;">
-          <h3 style="color:var(--ink);">Usage & Plan Quota</h3>
+          <h3>Account</h3>
         </div>
-
-        <!-- Plan & Quota Card -->
-        <div class="clinical-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <b id="billing-plan-name" style="font-size:15px;color:var(--ink);">Standard Monthly Plan</b>
-            <span class="tag ok" id="billing-plan-status">Active</span>
-          </div>
-          <p id="billing-renews-on" style="color:var(--mute);font-size:12px;margin:4px 0 12px;">Renews on: Loading...</p>
-
-          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center;background:var(--mist);border:1px solid var(--line);border-radius:12px;padding:12px 6px;margin-bottom:12px;">
-            <div>
-              <small style="display:block;color:var(--mute);font-size:11px;">Included</small>
-              <b id="billing-papers-included" style="font-size:16px;color:var(--ink);">-</b>
-            </div>
-            <div>
-              <small style="display:block;color:var(--mute);font-size:11px;">Used</small>
-              <b id="billing-papers-used" style="font-size:16px;color:#D81B60;">-</b>
-            </div>
-            <div>
-              <small style="display:block;color:var(--mute);font-size:11px;">Remaining</small>
-              <b id="billing-papers-remaining" style="font-size:16px;color:#059669;">-</b>
-            </div>
-          </div>
-
-          <!-- Progress Bar -->
-          <div style="margin-bottom:8px;">
-            <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--mute);margin-bottom:4px;">
-              <span>Usage Telemetry</span>
-              <span id="billing-usage-pct">0%</span>
-            </div>
-            <div style="width:100%;height:8px;background:var(--mist);border-radius:4px;overflow:hidden;">
-              <div id="billing-progress-bar" style="width:0%;height:100%;background:linear-gradient(90deg, #0E7C6B, #D81B60);transition:width 0.4s ease;"></div>
-            </div>
-          </div>
-
-          <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--mute);margin-top:6px;">
-            <span id="billing-rollover-info">Rollover: 0</span>
-            <span id="billing-daily-cap-info">Daily Cap: 2,000 / day</span>
-          </div>
-        </div>
-
-        <!-- AI Token & Cost Breakdown Ledger Card -->
-        <div class="sec" style="margin-top:16px;display:flex;align-items:center;justify-content:space-between;">
-          <h3 style="color:var(--ink);margin:0;">AI Token &amp; Cost Ledger</h3>
-          <span class="tag ok" style="font-size:10.5px;">Live Metering</span>
-        </div>
-        <div class="clinical-card" style="padding:14px;margin-bottom:12px;">
-          <p style="font-size:12px;color:var(--mute);margin-bottom:10px;">
-            Per-document audit trail of vision extraction tokens, latency, and estimated billing.
-          </p>
-          <div id="billing-ledger-list" style="display:flex;flex-direction:column;gap:8px;max-height:280px;overflow-y:auto;">
-            <p style="color:var(--mute);font-size:12px;text-align:center;padding:12px 0;">Loading token telemetry...</p>
-          </div>
-        </div>
-
-        <!-- Held Extractions Pending Reconciliation (Admin Only) -->
-        <div id="admin-held-reservations-card" class="clinical-card" style="padding:14px;margin-bottom:12px;display:none;">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-            <b style="color:var(--ink);font-size:13.5px;">Held Extractions (Pending Reconciliation)</b>
-            <span class="tag warn" style="font-size:10.5px;">Admin Action</span>
-          </div>
-          <p style="font-size:12px;color:var(--mute);margin-bottom:10px;">
-            Scans with uncertain provider outcomes are held safely until an administrator confirms whether they were processed.
-          </p>
-          <div id="held-reservations-list" style="display:flex;flex-direction:column;gap:8px;"></div>
-        </div>
-
-        <div class="sec" style="margin-top:16px;">
-          <h3>Flow A: Start & Account Screens</h3>
-        </div>
-
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;">
-          <button class="btn ghost" style="font-size:12px;padding:10px 8px;border-color:var(--line);" onclick="window.app.go('landing')">
-            <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><path d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>
-            1. Welcome Screen
-          </button>
-          <button class="btn ghost" style="font-size:12px;padding:10px 8px;border-color:var(--line);" onclick="window.app.go('login')">
-            <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>
-            2. Login (Email)
-          </button>
-          <button class="btn ghost" style="font-size:12px;padding:10px 8px;border-color:var(--line);" onclick="window.app.openCommunityModal()">
-            <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/></svg>
-            3. Community Modal
-          </button>
-          <button class="btn ghost" style="font-size:12px;padding:10px 8px;border-color:var(--line);" onclick="window.app.triggerSessionTimeout()">
-            <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            4. Lock Station (PIN)
-          </button>
-          <button class="btn ghost" style="font-size:12px;padding:10px 8px;grid-column:span 2;border-color:var(--line);" onclick="window.app.openCameraPermissionModal(true)">
-            <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
-            5. Camera Permission Guidance
-          </button>
-        </div>
-
-        <div class="sec" style="margin-top:16px;">
-          <h3>Account & Data Management</h3>
-        </div>
-
-        <button class="btn ghost" style="color:var(--ink);border:1.5px solid var(--line);margin-bottom:10px;" onclick="window.app.clearClinicCache()">
-          <svg viewBox="0 0 24 24" style="width:18px;height:18px;"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>
-          Clear Local Cache & Refresh
-        </button>
 
         <button class="btn ghost" style="color:var(--err);border:1.5px solid #F8D7DA;margin-bottom:20px;" onclick="window.app.logout()">
           <svg viewBox="0 0 24 24" style="width:18px;height:18px;"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/></svg>
-          Sign Out of Clinic Account
+          Sign Out
         </button>
       </div>
 
@@ -2239,157 +2475,143 @@
       </div>
     </div>
 
-    <!-- PAGE 4: AUTHENTICATED COMMUNITY WORKSPACE MODAL -->
+    <!-- PAGE 4: APPLE-STYLE ORGANIZATION WORKSPACE SHEET -->
     <div class="ov" id="community-modal">
-      <div style="max-height:90vh;display:flex;flex-direction:column;width:100%;max-width:440px;">
+      <div style="max-height:88vh;display:flex;flex-direction:column;width:100%;max-width:440px;background:#F8FAFC;border-radius:24px 24px 0 0;overflow:hidden;">
         <div class="modal-handle-bar"></div>
-        <div class="modal-header-row" style="padding-bottom:12px;border-bottom:1px solid #F1F5F9;">
-          <div style="display:flex;align-items:center;gap:10px;">
-            <div style="width:36px;height:36px;border-radius:10px;background:#FDF2F8;display:flex;align-items:center;justify-content:center;color:#D81B60;">
-              <svg viewBox="0 0 24 24" style="width:20px;height:20px;stroke:#D81B60;fill:none;stroke-width:2;"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/></svg>
-            </div>
-            <div>
-              <h3 style="margin:0;font-size:16px;color:var(--ink);">Community Workspace</h3>
-              <small style="color:var(--mute);font-size:11.5px;">Manage memberships, join teams &amp; workspaces</small>
-            </div>
+        <div style="padding:14px 18px 12px;background:#ffffff;border-bottom:1px solid #F1F5F9;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+          <div>
+            <h3 style="margin:0;font-size:17px;font-weight:700;color:#0F172A;letter-spacing:-0.015em;">Organization Workspace</h3>
+            <small style="color:#64748B;font-size:12px;">Switch active organization or create a new one</small>
           </div>
-          <button type="button" class="modal-close-icon-btn" onclick="window.app.closeCommunityModal()" aria-label="Close">
-            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
-          </button>
+          <button type="button" class="ios-modal-close" onclick="window.app.closeCommunityModal()" aria-label="Close">✕</button>
         </div>
 
-        <div style="overflow-y:auto;padding:16px 18px;flex:1;">
-          <!-- Auth Gate View (Shown if unauthenticated) -->
+        <div style="overflow-y:auto;padding:16px 16px 24px;flex:1;">
+          <!-- Auth Gate View -->
           <div id="comm-auth-gate" style="display:none;text-align:center;padding:24px 12px;">
-            <div style="width:52px;height:52px;border-radius:50%;background:#FEE2E2;color:#DC2626;display:inline-flex;align-items:center;justify-content:center;margin-bottom:12px;">
-              <svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#DC2626;fill:none;stroke-width:2;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
-            </div>
             <h4 style="font-size:16px;margin:0 0 6px;color:var(--ink);">Authentication Required</h4>
-            <p style="color:var(--mute);font-size:12.5px;line-height:1.45;margin:0 0 16px;">
-              You must be signed in with a verified account to access clinical community workspaces.
-            </p>
-            <button class="btn btn-primary" onclick="window.app.closeCommunityModal(); window.app.go('login');" style="width:auto;padding:8px 24px;margin:0 auto;">
-              Sign In to Continue
-            </button>
+            <p style="color:var(--mute);font-size:12.5px;line-height:1.45;margin:0 0 16px;">Please sign in to manage workspaces.</p>
+            <button class="btn btn-primary" onclick="window.app.closeCommunityModal(); window.app.go('login');" style="width:auto;padding:8px 24px;margin:0 auto;">Sign In</button>
           </div>
 
-          <!-- Email Verification Gate View (Shown if unverified) -->
+          <!-- Email Verification Gate View -->
           <div id="comm-verify-gate" style="display:none;text-align:center;padding:24px 12px;">
-            <div style="width:52px;height:52px;border-radius:50%;background:#FEF3C7;color:#D97706;display:inline-flex;align-items:center;justify-content:center;margin-bottom:12px;">
-              <svg viewBox="0 0 24 24" style="width:24px;height:24px;stroke:#D97706;fill:none;stroke-width:2;"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-            </div>
-            <h4 style="font-size:16px;margin:0 0 6px;color:var(--ink);">Email Verification Required</h4>
-            <p style="color:var(--mute);font-size:12.5px;line-height:1.45;margin:0 0 16px;">
-              Please verify your email address to perform community operations and join outreach teams.
-            </p>
+            <h4 style="font-size:16px;margin:0 0 6px;color:var(--ink);">Verification Required</h4>
+            <p style="color:var(--mute);font-size:12.5px;line-height:1.45;margin:0 0 16px;">Verify your account email to manage workspaces.</p>
           </div>
 
-          <!-- Authenticated Community Workspace Body -->
+          <!-- Authenticated Workspace Body -->
           <div id="comm-workspace-body">
-            <!-- Active Community Card -->
-            <div style="background:#F8FAFC;border:1.5px solid #E2E8F0;border-radius:14px;padding:12px 14px;margin-bottom:16px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <small style="color:var(--mute);text-transform:uppercase;font-size:10.5px;font-weight:700;">Current Active Workspace</small>
-                <span class="tag" style="background:#DCFCE7;color:#15803D;font-size:10.5px;font-weight:700;">Active</span>
+            <!-- Current Active Organization Summary -->
+            <div class="ios-group" style="padding:14px 16px;margin-bottom:14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                <span style="font-size:11px;font-weight:600;color:#64748B;text-transform:uppercase;letter-spacing:0.05em;">Current Workspace</span>
+                <span style="background:#ECFDF5;color:#059669;font-size:11px;font-weight:700;padding:3px 9px;border-radius:99px;">Active</span>
               </div>
-              <div style="margin-top:6px;">
-                <b id="comm-active-name" style="font-size:15px;color:var(--ink);display:block;">Rotary Community Health Outreach</b>
-                <div style="display:flex;gap:14px;margin-top:4px;font-size:12px;color:var(--mute);">
-                  <span>Code: <code id="comm-active-code" style="font-weight:700;color:var(--primary);">CAMP-2026</code></span>
-                  <span>Role: <b id="comm-active-role" style="color:var(--ink);">Doctor</b></span>
+              <b id="comm-active-name" style="font-size:16px;font-weight:700;color:#0F172A;display:block;margin-top:6px;">Apollo Rural Outreach Mission</b>
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;gap:8px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:#64748B;">
+                  <span>Code: <code id="comm-active-code" style="font-weight:700;color:#0F172A;background:#F1F5F9;padding:2px 7px;border-radius:6px;">HEALTH-2026</code></span>
+                  <span>Role: <b id="comm-active-role" style="color:#0F172A;">Admin</b></span>
                 </div>
-              </div>
-            </div>
-
-            <!-- Joined Workspaces List & Switcher -->
-            <div id="comm-memberships-section" style="margin-bottom:16px;">
-              <small style="color:var(--mute);text-transform:uppercase;font-size:10.5px;font-weight:700;display:block;margin-bottom:8px;">Your Community Memberships</small>
-              <div id="comm-memberships-list" style="display:flex;flex-direction:column;gap:8px;">
-                <!-- Populated dynamically -->
-              </div>
-            </div>
-
-            <!-- Segmented Action Switcher -->
-            <div class="signin-tabs" style="margin-bottom:14px;">
-              <button type="button" class="signin-tab-btn active" id="comm-tab-btn-join" onclick="window.app.switchCommunityTab('join')">
-                <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>
-                Join with Invite Code
-              </button>
-              <button type="button" class="signin-tab-btn" id="comm-tab-btn-create" onclick="window.app.switchCommunityTab('create')">
-                <svg viewBox="0 0 24 24" style="width:14px;height:14px;"><path d="M12 5v14M5 12h14"/></svg>
-                Create Community
-              </button>
-            </div>
-
-            <!-- Tab 1: Join with Invite Code -->
-            <div id="comm-panel-join">
-              <label class="signin-label" for="comm-join-code">Enter Invitation Code</label>
-              <div class="signin-otp-split">
-                <input id="comm-join-code" placeholder="e.g. INV-DOC-1234 or CAMP-2026" style="text-transform:uppercase;font-weight:700;letter-spacing:0.05em;" />
-                <button type="button" class="signin-otp-btn" id="comm-verify-btn" onclick="window.app.verifyCommunityCode()">
-                  Verify Code
+                <button type="button" class="ios-chip-btn" onclick="window.app.copyTextValue(document.getElementById('comm-active-code')?.textContent, 'Workspace code')">
+                  Copy Code
                 </button>
               </div>
+            </div>
 
-              <p class="err" id="comm-join-error" style="margin-top:6px;font-size:12.5px;"></p>
+            <!-- Apple Segmented Switcher -->
+            <div class="ios-seg">
+              <button type="button" class="ios-seg-btn active" id="comm-tab-btn-workspaces" onclick="window.app.switchCommunityTab('workspaces')">
+                My Workspaces
+              </button>
+              <button type="button" class="ios-seg-btn" id="comm-tab-btn-create" onclick="window.app.switchCommunityTab('create')">
+                + New Workspace
+              </button>
+            </div>
 
-              <!-- Real-Time Verified Preview Card with Accept / Decline -->
-              <div class="comm-preview-card" id="comm-preview-box">
-                <div style="display:flex;justify-content:space-between;align-items:flex-start;">
-                  <div>
-                    <small style="text-transform:uppercase;font-size:10px;font-weight:700;color:#15803D;">Invitation Verified</small>
-                    <b id="comm-preview-name" style="font-size:15px;margin-top:2px;">Community Name</b>
+            <!-- Tab 1: My Workspaces + Optional Invite Join Drawer -->
+            <div id="comm-panel-workspaces">
+              <div class="ios-section-hdr" style="margin-top:4px;">
+                <span>Your Organizations</span>
+              </div>
+              <div id="comm-memberships-list" class="ios-group" style="margin-bottom:14px;">
+                <!-- Populated dynamically -->
+              </div>
+
+              <!-- Subtle Collapsible Invite Code Drawer -->
+              <button type="button" class="btn ghost" id="comm-toggle-join-btn" style="font-size:12.5px;color:#007AFF;border-color:rgba(15,23,42,0.08);background:#fff;border-radius:14px;" onclick="window.app.toggleWorkspaceJoinDrawer()">
+                Join another workspace with invite code ›
+              </button>
+
+              <div id="comm-panel-join" style="display:none;margin-top:12px;" class="ios-group">
+                <div style="padding:14px;">
+                  <label class="signin-label" for="comm-join-code" style="margin-bottom:6px;display:block;">Workspace Invite Code</label>
+                  <div class="signin-otp-split">
+                    <input id="comm-join-code" placeholder="INV-XXXX-XXXX" style="text-transform:uppercase;font-weight:700;letter-spacing:0.05em;" />
+                    <button type="button" class="signin-otp-btn" id="comm-verify-btn" onclick="window.app.verifyCommunityCode()">
+                      Verify
+                    </button>
                   </div>
-                  <span class="tag" id="comm-preview-badge" style="background:#DCFCE7;color:#15803D;font-size:10.5px;">Valid</span>
-                </div>
-                <div id="comm-preview-details" style="font-size:12px;color:#166534;margin:6px 0 10px;line-height:1.4;">
-                  Role: <b id="comm-preview-role">Doctor</b> · Organizer: <span id="comm-preview-organizer">Organizer</span>
-                </div>
-                <div id="comm-preview-approval-note" style="font-size:11.5px;color:#15803D;background:rgba(255,255,255,0.7);padding:6px 10px;border-radius:8px;margin-bottom:10px;">
-                  Click Accept to activate your workspace membership.
-                </div>
-                <div style="display:flex;gap:8px;">
-                  <button type="button" class="btn" id="comm-accept-invite-btn" style="flex:2;padding:8px;font-size:13px;background:#15803D;" onclick="window.app.acceptCommunityInvite()">
-                    Accept Invitation
-                  </button>
-                  <button type="button" class="btn ghost" id="comm-decline-invite-btn" style="flex:1;padding:8px;font-size:13px;border-color:#86EFAC;color:#166534;background:#fff;" onclick="window.app.declineCommunityInvite()">
-                    Decline
-                  </button>
+                  <p class="err" id="comm-join-error" style="margin-top:6px;font-size:12px;"></p>
+
+                  <div class="comm-preview-card" id="comm-preview-box" style="margin-top:10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;">
+                      <div>
+                        <small style="text-transform:uppercase;font-size:10px;font-weight:700;color:#15803D;">Invitation Verified</small>
+                        <b id="comm-preview-name" style="font-size:15px;margin-top:2px;">Community Name</b>
+                      </div>
+                      <span class="tag" id="comm-preview-badge" style="background:#DCFCE7;color:#15803D;font-size:10.5px;">Valid</span>
+                    </div>
+                    <div id="comm-preview-details" style="font-size:12px;color:#166534;margin:6px 0 10px;line-height:1.4;">
+                      Role: <b id="comm-preview-role">Admin</b> · Organizer: <span id="comm-preview-organizer">Organizer</span>
+                    </div>
+                    <div id="comm-preview-approval-note" style="font-size:11.5px;color:#15803D;background:rgba(255,255,255,0.7);padding:6px 10px;border-radius:8px;margin-bottom:10px;">
+                      Click Accept to activate your workspace membership.
+                    </div>
+                    <div style="display:flex;gap:8px;">
+                      <button type="button" class="btn" id="comm-accept-invite-btn" style="flex:2;padding:8px;font-size:13px;background:#15803D;" onclick="window.app.acceptCommunityInvite()">
+                        Accept
+                      </button>
+                      <button type="button" class="btn ghost" id="comm-decline-invite-btn" style="flex:1;padding:8px;font-size:13px;border-color:#86EFAC;color:#166534;background:#fff;" onclick="window.app.declineCommunityInvite()">
+                        Decline
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
 
-            <!-- Tab 2: Create Community (Available only to verified Doctors) -->
+            <!-- Tab 2: Create Organization -->
             <div id="comm-panel-create" style="display:none;">
-              <!-- Non-Doctor Restriction Warning -->
-              <div id="comm-create-restricted" style="display:none;background:#FEF2F2;border:1px solid #FECACA;border-radius:12px;padding:12px 14px;color:#991B1B;font-size:12.5px;line-height:1.4;">
-                <b>Doctor Access Only:</b> Community creation is restricted to verified Doctors. Users may join existing communities using an invitation code.
+              <div id="comm-create-restricted" style="display:none;background:#FEF2F2;border:1px solid #FECACA;border-radius:14px;padding:12px 14px;color:#991B1B;font-size:12.5px;line-height:1.4;">
+                <b>Admin Access Only:</b> Workspace creation is restricted to Admins.
               </div>
 
-              <!-- Doctor Creation Form -->
-              <div id="comm-create-form-wrap">
-                <div class="signin-form-group">
-                  <label class="signin-label" for="comm-create-name">Community / Clinic Name *</label>
+              <div id="comm-create-form-wrap" class="ios-group" style="padding:14px;">
+                <div class="signin-form-group" style="margin-bottom:12px;">
+                  <label class="signin-label" for="comm-create-name">Organization Name *</label>
                   <div class="signin-input-wrap">
-                    <input id="comm-create-name" type="text" placeholder="e.g. Apollo Rural Health Camp" required />
+                    <input id="comm-create-name" type="text" placeholder="e.g. Chennai East Outreach" required />
                   </div>
                 </div>
 
-                <div class="signin-form-group">
-                  <label class="signin-label" for="comm-create-location">Location / Region (Optional)</label>
+                <div class="signin-form-group" style="margin-bottom:12px;">
+                  <label class="signin-label" for="comm-create-location">City / Region (Optional)</label>
                   <div class="signin-input-wrap">
-                    <input id="comm-create-location" type="text" placeholder="e.g. Bangalore Rural, Karnataka" />
+                    <input id="comm-create-location" type="text" placeholder="e.g. Chennai, Tamil Nadu" />
                   </div>
                 </div>
 
-                <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:10px;padding:10px 12px;margin:10px 0;font-size:12px;color:#166534;">
-                  <b>Administrator Profile:</b> You will become Community Admin. Creator details will automatically use your verified account (<span id="comm-create-doc-info">Dr. Physician</span>).
+                <div style="background:#F8FAFC;border-radius:10px;padding:9px 12px;margin-bottom:10px;font-size:12px;color:#64748B;">
+                  Managed by <b id="comm-create-doc-info" style="color:#0F172A;">Camp Admin</b>
                 </div>
 
-                <p class="err" id="comm-create-error" style="margin-top:6px;font-size:12.5px;"></p>
+                <p class="err" id="comm-create-error" style="margin-top:4px;font-size:12px;"></p>
 
-                <button type="button" class="signin-submit-btn" id="comm-create-submit-btn" style="margin-top:10px;" onclick="window.app.createCommunity()">
-                  Create Community Workspace
+                <button type="button" class="btn" id="comm-create-submit-btn" style="background:#0F172A;color:#fff;border-radius:12px;padding:12px;font-weight:600;margin-top:6px;" onclick="window.app.createCommunity()">
+                  Create Organization Workspace
                 </button>
               </div>
             </div>
@@ -2411,10 +2633,10 @@
           Patient health intake records are protected under the DPDP Act 2023. Enter your 4-digit PIN to immediately resume your camp station.
         </p>
 
-        <!-- Active Physician Pill -->
+        <!-- Active Admin Pill -->
         <div style="display:inline-flex;align-items:center;gap:8px;background:#F1F5F9;padding:6px 14px;border-radius:99px;margin-bottom:14px;">
-          <div class="av" style="width:24px;height:24px;font-size:11px;background:#D81B60;">D</div>
-          <b id="session-doctor-label" style="font-size:13px;color:var(--ink);">Attending Physician</b>
+          <div class="av" style="width:24px;height:24px;font-size:11px;background:#D81B60;">A</div>
+          <b id="session-doctor-label" style="font-size:13px;color:var(--ink);">Camp Admin</b>
         </div>
 
         <!-- PIN Entry Row -->
@@ -2542,7 +2764,7 @@
         </div>
         <h3 style="margin:0 0 8px;font-size:18px;font-weight:800;color:var(--text,#0f172a);">Confirm Clinical Bill &amp; Quota</h3>
         <p style="font-size:13px;color:#475569;margin:0 0 16px;line-height:1.5;">
-          Attributes confirmed by physician. Proceeding will bill this document to your camp quota and return directly to the scanner to scan the next patient.
+          Attributes confirmed by admin. Proceeding will bill this document to your camp quota and return directly to the scanner to scan the next patient.
         </p>
         <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;padding:12px 14px;margin-bottom:18px;text-align:left;font-size:12.5px;">
           <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
@@ -2554,7 +2776,7 @@
             <span id="bill-confirm-camp-name" style="color:#0F172A;font-weight:600;">-</span>
           </div>
           <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-            <span style="color:#64748B;">Attending Doctor:</span>
+            <span style="color:#64748B;">Reviewed By Admin:</span>
             <span id="bill-confirm-doctor" style="color:#059669;font-weight:700;">-</span>
           </div>
           <div style="border-top:1px dashed #CBD5E1;margin:8px 0;padding-top:8px;display:flex;justify-content:space-between;align-items:center;">
@@ -2574,89 +2796,79 @@
       </div>
     </div>
 
-    <!-- 3. COMMUNITY & TEAM DOCTORS MANAGEMENT MODAL -->
-    <div class="modal" id="team-management-modal" style="display:none;align-items:center;justify-content:center;position:fixed;inset:0;background:rgba(15,23,42,0.8);backdrop-filter:blur(6px);z-index:99999;padding:16px;">
-      <div style="background:var(--bg,#ffffff);border:1.5px solid #0284C7;border-radius:20px;width:100%;max-width:620px;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 25px 50px -12px rgba(0,0,0,0.4);color:var(--text,#0f172a);overflow:hidden;">
-        <!-- Modal Top Bar -->
-        <div style="padding:16px 20px;border-bottom:1px solid #E2E8F0;display:flex;align-items:center;justify-content:space-between;background:#F8FAFC;">
-          <div style="display:flex;align-items:center;gap:10px;">
-            <div style="width:36px;height:36px;border-radius:10px;background:#F0F9FF;color:#0284C7;display:flex;align-items:center;justify-content:center;font-size:18px;">
-              👥
-            </div>
-            <div>
-              <b style="font-size:16px;display:block;">Community Team &amp; Doctors</b>
-              <small id="team-modal-hub-sub" style="color:#64748B;font-size:12px;">Manage attending physicians &amp; field staff</small>
-            </div>
+    <!-- ADMIN NOTIFICATIONS & MONITORING MODAL -->
+    <div class="ov" id="admin-notifications-modal" style="display:none;z-index:99998;">
+      <div class="sheet" style="max-width:460px;max-height:85vh;display:flex;flex-direction:column;padding:0;border-radius:20px;overflow:hidden;">
+        <div style="padding:16px 18px;border-bottom:1px solid #E2E8F0;display:flex;align-items:center;justify-content:space-between;background:#F8FAFC;">
+          <div>
+            <h3 style="margin:0;font-size:17px;color:#0F172A;">🔔 Notifications &amp; Monitoring</h3>
+            <small style="color:#64748B;font-size:11.5px;">Pending approvals, quality alerts &amp; review triage</small>
           </div>
-          <button type="button" class="modal-close-icon-btn" style="background:none;border:none;font-size:20px;cursor:pointer;color:#64748B;padding:4px 8px;" onclick="window.app.closeTeamManagementModal()">
-            ✕
+          <button class="btn ghost" style="width:auto;padding:4px 10px;font-size:14px;" onclick="window.app.closeNotificationsModal()">✕</button>
+        </div>
+        <div id="admin-notifications-body" style="padding:14px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+          <div style="text-align:center;padding:16px;color:#64748B;font-size:12.5px;">Loading alerts…</div>
+        </div>
+        <div style="padding:12px 18px;border-top:1px solid #E2E8F0;display:flex;justify-content:space-between;align-items:center;background:#F8FAFC;">
+          <button class="btn ghost" style="width:auto;padding:6px 14px;font-size:12px;border:1px solid #CBD5E1;" onclick="window.app.closeNotificationsModal();window.app.go('records');">
+            Open Triage Queue ↗
+          </button>
+          <button class="btn" style="width:auto;padding:6px 16px;font-size:12px;" onclick="window.app.closeNotificationsModal()">
+            Close
           </button>
         </div>
+      </div>
+    </div>
 
-        <!-- Modal Body Content -->
-        <div style="padding:18px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:16px;">
-          <!-- Active Join Code Pill & Rotate -->
-          <div style="background:#F0FDF4;border:1px solid #86EFAC;border-radius:14px;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;">
-            <div>
-              <small style="color:#166534;font-size:11px;font-weight:700;text-transform:uppercase;display:block;">Current Workspace Join Code</small>
-              <b id="team-modal-active-code" style="font-size:18px;color:#14532D;letter-spacing:1px;font-family:monospace;">CAMP-2026</b>
-            </div>
-            <button class="btn ghost" style="width:auto;padding:5px 12px;font-size:11.5px;color:#166534;border:1px solid #86EFAC;background:#fff;" onclick="window.app.rotateTeamWorkspaceCode()">
-              🔄 Rotate Code
+    <!-- 3. APPLE-STYLE CAMP CODES & FIELD TEAM MODAL -->
+    <div class="modal" id="team-management-modal" style="display:none;align-items:flex-end;justify-content:center;position:fixed;inset:0;background:rgba(15,23,42,0.55);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:99999;">
+      <div style="background:#F8FAFC;border-radius:24px 24px 0 0;width:100%;max-width:480px;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 -12px 40px rgba(15,23,42,0.22);color:#0F172A;overflow:hidden;">
+        <div class="modal-handle-bar"></div>
+        <!-- Clean Apple Header -->
+        <div style="padding:14px 18px 12px;background:#ffffff;border-bottom:1px solid #F1F5F9;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+          <div style="min-width:0;flex:1;">
+            <b style="font-size:17px;font-weight:700;display:block;letter-spacing:-0.015em;color:#0F172A;">Camp Codes &amp; Team</b>
+            <small id="team-modal-hub-sub" style="color:#64748B;font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Share camp join codes &amp; view field workers</small>
+          </div>
+          <button type="button" class="ios-modal-close" onclick="window.app.closeTeamManagementModal()" aria-label="Close">✕</button>
+        </div>
+
+        <!-- Scrollable Content -->
+        <div style="padding:16px 16px 24px;overflow-y:auto;flex:1;">
+          <!-- Camp Join Codes Section (Replaces Email Invite) -->
+          <div class="ios-section-hdr" style="margin-top:2px;">
+            <span>Camp Join Codes (<span id="team-camps-count">0</span>)</span>
+            <button type="button" class="ios-chip-btn primary" onclick="window.app.closeTeamManagementModal(); window.app.openNewCampModal();">
+              + New Camp
             </button>
           </div>
-
-          <!-- Invite Staff or Physician Form -->
-          <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:14px;padding:14px;">
-            <b style="font-size:13.5px;color:#0F172A;display:block;margin-bottom:8px;">➕ Invite Staff or Physician</b>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <input id="team-invite-email" type="email" placeholder="doctor.email@hospital.org" style="flex:2;min-width:180px;height:38px;padding:0 12px;border-radius:10px;border:1px solid #CBD5E1;font-size:13px;background:#fff;">
-              <select id="team-invite-role" style="flex:1;min-width:120px;height:38px;padding:0 10px;border-radius:10px;border:1px solid #CBD5E1;font-size:12.5px;background:#fff;">
-                <option value="doctor">Physician</option>
-                <option value="field_worker">User</option>
-              </select>
-              <button class="btn" style="width:auto;height:38px;padding:0 16px;font-size:12.5px;background:#0284C7;" onclick="window.app.sendTeamInvite()">
-                Generate Invite
-              </button>
-            </div>
-            <div id="team-invite-created-box" style="display:none;margin-top:10px;padding:8px 12px;border-radius:8px;background:#EFF6FF;border:1px solid #BFDBFE;font-size:12px;color:#1E40AF;">
-            </div>
+          <div id="team-camps-codes-list" class="ios-group" style="margin-bottom:6px;">
+            <div style="padding:14px;text-align:center;color:#64748B;font-size:12.5px;">Loading camp codes…</div>
           </div>
+          <small style="display:block;color:#64748B;font-size:11.5px;padding:0 4px 14px;">
+            Field Workers sign in using only their name and any Camp Code above.
+          </small>
 
-          <!-- Pending Membership Requests (Visible to Community Admin) -->
+          <!-- Pending Membership Approvals (Shown only when > 0 pending) -->
           <div id="team-pending-memberships-wrap" style="display:none;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <b style="font-size:14px;color:#B45309;">⏳ Pending Membership Requests (<span id="team-pending-count">0</span>)</b>
+            <div class="ios-section-hdr">
+              <span style="color:#B45309;">Pending Approvals (<span id="team-pending-count">0</span>)</span>
             </div>
-            <div id="team-pending-list" style="display:flex;flex-direction:column;gap:8px;">
-              <!-- Populated via JS -->
-            </div>
+            <div id="team-pending-list" class="ios-group"></div>
           </div>
 
-          <!-- Active Workspace Invitations -->
-          <div id="team-invitations-wrap" style="display:none;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <b style="font-size:14px;color:#0F172A;">🎟️ Active Invitations (<span id="team-invites-count">0</span>)</b>
-            </div>
-            <div id="team-invites-list" style="display:flex;flex-direction:column;gap:8px;">
-              <!-- Populated via JS -->
-            </div>
+          <!-- Team Members & Activity Section (Merged Admins + Joined Field Workers) -->
+          <div class="ios-section-hdr">
+            <span>Team &amp; Joined Workers (<span id="team-members-count">0</span>)</span>
           </div>
-
-          <!-- Team Members List -->
-          <div>
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <b style="font-size:14px;color:#0F172A;">Attending Staff &amp; Doctors (<span id="team-members-count">0</span>)</b>
-            </div>
-            <div id="team-members-list" style="display:flex;flex-direction:column;gap:8px;">
-              <!-- Populated via JS -->
-            </div>
+          <div id="team-members-list" class="ios-group">
+            <div style="padding:14px;text-align:center;color:#64748B;font-size:12.5px;">Loading team…</div>
           </div>
         </div>
 
-        <!-- Modal Footer -->
-        <div style="padding:12px 18px;border-top:1px solid #E2E8F0;display:flex;justify-content:flex-end;background:#F8FAFC;">
-          <button class="btn ghost" style="width:auto;padding:6px 16px;font-size:12.5px;border:1px solid #CBD5E1;" onclick="window.app.closeTeamManagementModal()">
+        <!-- Bottom Done Bar -->
+        <div style="padding:12px 18px;border-top:1px solid #E2E8F0;display:flex;justify-content:flex-end;background:#ffffff;">
+          <button type="button" class="btn" style="width:auto;padding:8px 22px;font-size:13px;border-radius:99px;background:#0F172A;color:#fff;" onclick="window.app.closeTeamManagementModal()">
             Done
           </button>
         </div>
@@ -2684,6 +2896,6 @@
   </div>
 
   <!-- Main Application Logic Module (Cache-Busted) -->
-  <script type="module" src="js/app.js?v=20261119_v17_class_section_fix"></script>
+  <script type="module" src="js/app.js?v=20261128_v28_apple_ui"></script>
 </body>
 </html>

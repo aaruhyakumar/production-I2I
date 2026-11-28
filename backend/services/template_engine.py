@@ -66,6 +66,9 @@ class TemplateEngine:
                     footer = tpl_data.get("footer_code", "").strip()
                     if footer:
                         self.footer_index[footer.lower()] = tpl_id
+                    for alias in tpl_data.get("footer_aliases", []):
+                        if alias and str(alias).strip():
+                            self.footer_index[str(alias).strip().lower()] = tpl_id
                         
                     loaded_count += 1
                 except Exception as e:
@@ -181,7 +184,7 @@ class TemplateEngine:
                         "method": "footer_fuzzy",
                         "warning": None
                     }
-            elif "pcs97" in clean_norm or "pcs9.7" in footer:
+            elif "pcs97" in clean_norm or "pcs9.7" in footer or "pcs11" in clean_norm or "pcs11.0" in footer or "11.0/11/26" in footer:
                 tpl_id = "tpl_paediatric_examination_v9_7"
                 if tpl_id in self.templates:
                     return {
@@ -230,7 +233,7 @@ class TemplateEngine:
         header = (header_text_detected or "").lower()
         if header:
             # Paediatric Examination cues (Health assessment, otoscope, spinal caliper, office use only)
-            if any(k in header for k in ["otoscope", "spinal caliper", "caliper atr", "for office use only", "office use only"]):
+            if any(k in header for k in ["otoscope", "spinal caliper", "caliper atr", "for office use only", "office use only", "health assessment", "shine parivar"]):
                 tpl_id = "tpl_paediatric_examination_v9_7"
                 if tpl_id in self.templates:
                     return {
@@ -312,6 +315,8 @@ class TemplateEngine:
 
         if "asfdapcs93" in t_clean or "pcs93" in t_clean:
             detected_footer = "ASF-D&A-PCS-9.3/07/25"
+        elif "asfdapcs11" in t_clean or "pcs11" in t_clean or "pcs110" in t_clean:
+            detected_footer = "ASF-D&A-PCS-11.0/11/26"
         elif "asfdapcs97" in t_clean or "pcs97" in t_clean:
             detected_footer = "ASF-D&A-PCS-9.7/07/26"
         elif "asfdaacs91" in t_clean or "acs91" in t_clean:

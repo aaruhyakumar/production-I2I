@@ -103,7 +103,7 @@ def test_get_paediatric_form_structure(client):
     assert data["family"] == "paediatric"
     assert len(data["pages"]) == 2
     assert data["pages"][0]["footer_code"] == "ASF-D&A-PCS-9.3/07/25"
-    assert data["pages"][1]["footer_code"] == "ASF-D&A-PCS-9.7/07/26"
+    assert data["pages"][1]["footer_code"] in ("ASF-D&A-PCS-11.0/11/26", "ASF-D&A-PCS-9.7/07/26")
 
 
 def test_form_attributes_dictionary(client):

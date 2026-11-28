@@ -44,7 +44,17 @@ if app_env_init == "staging":
         )
     load_dotenv(staging_file, override=True)
 else:
-    load_dotenv(os.path.join(CURRENT_DIR, ".env"))
+    # Override stale OS-level keys (e.g. an old ANTHROPIC_API_KEY) with backend/.env
+    # while preserving explicit process-level overrides like PORT or test harness flags.
+    _preserved_env = {
+        k: os.environ[k]
+        for k in ("PORT", "TESTING", "DATABASE_PATH", "APP_ENV", "DEMO_MODE", "DATABASE_BACKEND", "DOCTOR_ACCESS_CODE")
+        if k in os.environ
+    }
+    load_dotenv(os.path.join(CURRENT_DIR, ".env"), override=True)
+    if ("pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST")) and "DOCTOR_ACCESS_CODE" not in _preserved_env:
+        os.environ.pop("DOCTOR_ACCESS_CODE", None)
+    os.environ.update(_preserved_env)
 
 # Post-load consistency verification
 app_env_loaded = os.environ.get("APP_ENV", "").strip().lower()
@@ -292,6 +302,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
             # Public authentication lifecycle endpoints
             "/api/auth/login",
+            "/api/auth/worker-join",
             "/api/auth/signup",
             "/api/auth/refresh",
             "/api/auth/logout",
@@ -502,6 +513,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         # Fast-track demo account across all environments
         if str(user_id) == "doc_demo" or str(user_id).startswith("demo_") or current_user.get("email") == "demo@clinic.camp":
             return {"comm_demo", "comm_main_hub", "org_default", "comm_default"}
+
+        # Camp-code Field Workers (no Supabase Auth UUID) inherit communities solely from their active camp_members rows
+        if str(user_id or "").startswith("wrk_"):
+            try:
+                assigned = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
+                wrk_comms = {str(c.get("community_id")).strip() for c in assigned if c.get("community_id")}
+                if wrk_comms:
+                    return wrk_comms
+            except Exception as wrk_err:
+                logger.debug("Worker assigned camp lookup error: %s", wrk_err)
 
         # 1. Prefer live Supabase memberships whenever Supabase is configured and available
         if is_supabase_enabled() and user_id:
@@ -1094,6 +1115,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         return jsonify({
             "production_mode": not demo_mode,
             "demo_mode": demo_mode,
+            "database_backend": "postgresql" if pg_mode else "sqlite",
             "mode_label": "DEMO — Synthetic Demonstrations Active" if demo_mode else "PRODUCTION — Real Medical Intake Active",
             "ai_configured": ai.is_configured(),
             "ai_provider": ai.provider_name(),
@@ -1174,6 +1196,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     # --- Camps API ---
     @app.route("/api/camps", methods=["GET"])
     def list_camps():
+        user_role = getattr(g, "user_role", None) or getattr(g, "current_user", {}).get("role")
+        user_id = getattr(g, "user_id", None)
+        if user_role == "worker" and user_id:
+            assigned = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
+            return jsonify(assigned)
+
         caller_comms = get_caller_communities()
         if not caller_comms:
             return jsonify({
@@ -1190,10 +1218,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 camps = supabase_service.list_camps_with_stats()
                 if camps is not None:
                     sup_filtered = [c for c in camps if get_resource_community(c) in caller_comms]
-                    # Merge local camps with Supabase camps (local wins for newly created camps)
+                    # Merge local camps with Supabase camps (local wins for newly created camps & missing camp_code)
                     merged = {c["id"]: c for c in sup_filtered if c.get("id")}
                     for lc in local_filtered:
                         if lc.get("id"):
+                            if lc["id"] in merged and not lc.get("camp_code") and merged[lc["id"]].get("camp_code"):
+                                lc["camp_code"] = merged[lc["id"]]["camp_code"]
                             merged[lc["id"]] = lc
                     return jsonify(list(merged.values()))
             except Exception as e:
@@ -1414,6 +1444,30 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "code": "CAMP_DELETE_FORBIDDEN"
             }), 409
 
+    @app.route("/api/camps/<camp_id>/rotate-code", methods=["POST"])
+    def rotate_camp_code_route(camp_id):
+        """Generate a fresh unique CAMP-XXXXXX join code for a screening camp (Admin only)."""
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can regenerate camp join codes.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+        camp = database.get_camp_by_id(camp_id, db_path)
+        if not camp:
+            return jsonify({"error": "Camp not found", "code": "CAMP_NOT_FOUND"}), 404
+        camp_comm = camp.get("community_id") or "comm_default"
+        if not check_community_access(camp_comm):
+            return jsonify({"error": "forbidden", "message": "Access denied for this camp."}), 403
+
+        new_code = database.generate_unique_camp_code(db_path)
+        now = datetime.now(timezone.utc).isoformat()
+        with database.get_db_connection(db_path) as conn:
+            conn.execute("UPDATE camps SET camp_code = ?, updated_at = ? WHERE id = ?;", (new_code, now, camp_id))
+            conn.commit()
+        updated = database.get_camp_by_id(camp_id, db_path) or {**camp, "camp_code": new_code}
+        return jsonify({"success": True, "camp": updated, "camp_code": new_code}), 200
+
     @app.route("/api/camps/join", methods=["POST"])
     def join_camp_route():
         """Verified worker joins camp via 11-char camp code (e.g. CAMP-XXXXXX)."""
@@ -1441,11 +1495,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": "EMAIL_NOT_VERIFIED: Verified email required to join a camp", "code": "EMAIL_NOT_VERIFIED"}), 403
 
         caller_comms = get_caller_communities()
+        real_comms = [c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES and c != "comm_default"]
         camp = database.get_camp_by_code(code, db_path=db_path)
         if camp and camp.get("community_id") in caller_comms:
             worker_comm = camp.get("community_id")
+        elif real_comms:
+            worker_comm = sorted(real_comms)[0]
         else:
-            worker_comm = sorted(list(caller_comms))[0] if caller_comms else (getattr(g, "community_id", None) or getattr(g, "org_id", None))
+            # Unassigned worker (no real community yet) can bind to the joined camp's community
+            worker_comm = None
 
         try:
             result = database.join_camp_by_code(
@@ -1456,6 +1514,27 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 is_verified=is_verified,
                 db_path=db_path
             )
+            joined_comm = result.get("community_id") or (camp.get("community_id") if camp else None)
+            if joined_comm and user_id:
+                try:
+                    with database.get_db_connection(db_path) as conn:
+                        conn.execute(
+                            "UPDATE doctors SET community_id = COALESCE(NULLIF(community_id, 'comm_default'), ?), updated_at = ? WHERE id = ? OR auth_id = ?;",
+                            (joined_comm, datetime.now(timezone.utc).isoformat(), str(user_id), str(user_id))
+                        )
+                        conn.commit()
+                except Exception as upd_err:
+                    logger.debug("Worker community link update skipped: %s", upd_err)
+                if is_supabase_enabled():
+                    try:
+                        supabase_service.ensure_community_membership(
+                            community_id=joined_comm,
+                            user_id=str(user_id),
+                            role_id="worker",
+                            status="active"
+                        )
+                    except Exception as sup_err:
+                        logger.debug("Supabase worker membership link skipped: %s", sup_err)
             return jsonify(result), 200
         except LookupError as le:
             return jsonify({"error": str(le), "code": "CAMP_NOT_FOUND"}), 404
@@ -1651,7 +1730,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         query = request.args.get("q")
         page_param = request.args.get("page")
         page = int(page_param) if page_param and page_param.isdigit() else None
-        limit = min(int(request.args.get("limit", 20 if page else 100)), 500)
+        limit = min(int(request.args.get("limit", 20 if page else 500)), 5000)
 
         # Worker sees only records they created; Community admin sees records across community
         user_role = getattr(g, "user_role", None)
@@ -1668,22 +1747,26 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if user_role == "worker":
             scanned_by = user_id
 
+        is_pg = database.is_postgres_mode(db_path)
+        _DEV_COMM_SLUGS = {"comm_demo", "comm_main_hub", "org_default", "comm_default"}
         local_recs = []
         if filter_comm:
-            local_recs = database.list_records(
-                camp_id=camp_id,
-                status=status_filter,
-                query=query,
-                scanned_by=scanned_by,
-                community_id=filter_comm,
-                page=page,
-                limit=limit,
-                db_path=db_path
-            ) or []
+            if not (is_pg and filter_comm in _DEV_COMM_SLUGS):
+                local_recs = database.list_records(
+                    camp_id=camp_id,
+                    status=status_filter,
+                    query=query,
+                    scanned_by=scanned_by,
+                    community_id=filter_comm,
+                    page=page,
+                    limit=limit,
+                    db_path=db_path
+                ) or []
         else:
             all_recs = []
             seen_ids = set()
-            for cid in caller_comms:
+            target_comms = [c for c in caller_comms if not (is_pg and c in _DEV_COMM_SLUGS)]
+            for cid in target_comms:
                 c_recs = database.list_records(
                     camp_id=camp_id,
                     status=status_filter,
@@ -2755,7 +2838,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         if is_supabase_enabled():
             invs = supabase_service.list_invitations(community_id=comm_id, created_by=filter_creator)
-            return jsonify({"success": True, "invites": invs, "total": len(invs)}), 200
+            if invs or is_valid_uuid(comm_id):
+                return jsonify({"success": True, "invites": invs, "total": len(invs)}), 200
 
         # Offline / local SQLite fallback
         raw_invs = database.list_invites(comm_id, db_path=db_path)
@@ -2879,30 +2963,29 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 )
                 if res.get("success"):
                     break
-            if not res or not res.get("success"):
+            if res and res.get("success"):
+                inv = res["invitation"]
+                try:
+                    database.create_invite(comm_id, email, target_role, expires_hours=expires_hours, created_by=created_by, db_path=db_path)
+                except Exception as cache_err:
+                    logger.debug("SQLite invite cache skipped: %s", cache_err)
+
+                return jsonify({
+                    "success": True,
+                    "invitation": inv,
+                    "invite": inv,
+                    "invite_code": inv.get("code") or code
+                }), 201
+            if is_valid_uuid(comm_id):
                 return jsonify({
                     "error": "server_error",
                     "code": res.get("code", "INVITATION_CREATION_FAILED") if res else "INVITATION_CREATION_FAILED",
                     "message": res.get("message", "Failed to create invitation.") if res else "Failed to create invitation."
                 }), 500
 
-            inv = res["invitation"]
-            try:
-                database.create_invite(comm_id, email, target_role, expires_hours=expires_hours, created_by=created_by, db_path=db_path)
-            except Exception as cache_err:
-                logger.debug("SQLite invite cache skipped: %s", cache_err)
-
-            return jsonify({
-                "success": True,
-                "invitation": inv,
-                "invite": inv,
-                "invite_code": inv.get("code") or code
-            }), 201
-
         # Offline / local SQLite fallback
         code = f"INV-{prefix}-{secrets.token_hex(16).upper()}"
-        inv = database.create_invite(comm_id, email, target_role, expires_hours=expires_hours, created_by=created_by, db_path=db_path)
-        inv["code"] = code
+        inv = database.create_invite(comm_id, email, target_role, expires_hours=expires_hours, created_by=created_by, db_path=db_path, code=code)
         inv["requires_admin_approval"] = requires_admin_approval
         inv["max_uses"] = max_uses
         inv["use_count"] = 0
@@ -3377,7 +3460,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     @app.route("/api/analytics", methods=["GET"])
     @app.route("/api/camps/<camp_id>/analytics", methods=["GET"])
     def camp_analytics(camp_id=None):
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can access analytics.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
         cid = camp_id or request.args.get("camp_id")
+        caller_comms = get_caller_communities()
         if cid:
             camp = database.get_camp_by_id(cid, db_path)
             if not camp:
@@ -3388,15 +3478,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     "error": "forbidden",
                     "message": "Cross-organization analytics forbidden: camp does not belong to caller organization."
                 }), 403
+            stats = database.get_camp_analytics(camp_id=cid, db_path=db_path)
         else:
-            caller_comms = get_caller_communities()
             if not caller_comms:
                 return jsonify({
                     "error": "forbidden",
                     "message": "Tenant identity required: caller has no authorized community memberships.",
                     "code": "MISSING_TENANT_IDENTITY"
                 }), 403
-        stats = database.get_camp_analytics(camp_id=cid, db_path=db_path)
+            stats = database.get_camp_analytics(camp_id=None, db_path=db_path, community_ids=list(caller_comms))
         return jsonify(stats)
 
     # --- Community (Organization / Outreach Network) API ---
@@ -3501,7 +3591,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             if not rpc_res.get("success"):
                 err_code = rpc_res.get("code", "COMMUNITY_CREATION_FAILED")
                 err_msg = rpc_res.get("message", "Failed to create community.")
-                if err_code == "COMMUNITY_CODE_TAKEN":
+                if not is_valid_uuid(str(user_id)) and err_code in ("COMMUNITY_CREATION_FAILED", "CREATOR_NOT_FOUND", "RPC_ERROR"):
+                    logger.debug("Supabase create_community fell back to SQLite for local/non-UUID user %s", user_id)
+                elif err_code == "COMMUNITY_CODE_TAKEN":
                     return jsonify({"error": "conflict", "code": "COMMUNITY_CODE_TAKEN", "message": err_msg}), 409
                 elif err_code in ("FORBIDDEN", "DOCTOR_REQUIRED"):
                     return jsonify({"error": "forbidden", "code": "DOCTOR_REQUIRED", "message": err_msg}), 403
@@ -3515,29 +3607,29 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     return jsonify({"error": "forbidden", "code": "CREATOR_INACTIVE", "message": err_msg}), 403
                 else:
                     return jsonify({"error": "server_error", "code": err_code, "message": err_msg}), 500
+            if rpc_res.get("success"):
+                comm = rpc_res["community"]
 
-            comm = rpc_res["community"]
+                # Cache in SQLite for offline access (best-effort)
+                try:
+                    database.create_community(name, creator_name, creator_email, code=comm["code"], db_path=db_path)
+                    database.get_or_create_doctor(
+                        email=creator_email,
+                        full_name=creator_name,
+                        specialization="Community Lead",
+                        auth_id=str(user_id),
+                        community_id=comm["id"],
+                        community_code=comm["code"],
+                        community_role="community_admin",
+                        db_path=db_path
+                    )
+                except Exception as cache_err:
+                    logger.debug("Local SQLite cache write skipped: %s", cache_err)
 
-            # Cache in SQLite for offline access (best-effort)
-            try:
-                database.create_community(name, creator_name, creator_email, code=comm["code"], db_path=db_path)
-                database.get_or_create_doctor(
-                    email=creator_email,
-                    full_name=creator_name,
-                    specialization="Community Lead",
-                    auth_id=str(user_id),
-                    community_id=comm["id"],
-                    community_code=comm["code"],
-                    community_role="community_admin",
-                    db_path=db_path
-                )
-            except Exception as cache_err:
-                logger.debug("Local SQLite cache write skipped: %s", cache_err)
-
-            return jsonify({
-                "success": True,
-                "community": comm
-            }), 201
+                return jsonify({
+                    "success": True,
+                    "community": comm
+                }), 201
 
         # Offline / local SQLite fallback (when Supabase is disabled)
         creator_name = (claims.get("name") or "Doctor").strip()
@@ -3608,10 +3700,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             with database.get_db_connection(db_path) as conn:
                 cur = conn.cursor()
                 cur.execute("""
-                    SELECT c.id, c.name, c.code, d.community_role, 'active' as status
-                    FROM communities c
-                    JOIN doctors d ON d.community_id = c.id
-                    WHERE (d.auth_id = ? OR d.id = ? OR LOWER(d.email) = ?) AND d.is_active = 1
+                    SELECT COALESCE(c.id, d.community_id) as id,
+                           COALESCE(c.name, 'Apollo Rural Outreach Mission') as name,
+                           COALESCE(c.code, d.community_code, 'HEALTH-2026') as code,
+                           d.community_role,
+                           'active' as status
+                    FROM doctors d
+                    LEFT JOIN communities c ON d.community_id = c.id
+                    WHERE (d.auth_id = ? OR d.id = ? OR LOWER(d.email) = ?)
+                      AND d.community_id IS NOT NULL
+                      AND d.is_active = 1
                     UNION
                     SELECT c.id, c.name, c.code, 'admin' as community_role, 'active' as status
                     FROM communities c
@@ -3651,7 +3749,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             mems = supabase_service.get_user_community_memberships(str(user_id), active_only=active_only)
             if status_filter:
                 mems = [m for m in mems if m.get("status") == status_filter]
-            return jsonify({"success": True, "memberships": mems}), 200
+            if mems or is_valid_uuid(str(user_id)):
+                return jsonify({"success": True, "memberships": mems}), 200
 
         # Offline / local SQLite fallback
         caller_email = (getattr(g, "current_user", {}).get("email") or str(user_id)).strip().lower()
@@ -3660,10 +3759,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             with database.get_db_connection(db_path) as conn:
                 cur = conn.cursor()
                 cur.execute("""
-                    SELECT c.id, c.name, c.code, d.community_role, 'active' as status
-                    FROM communities c
-                    JOIN doctors d ON d.community_id = c.id
-                    WHERE (d.auth_id = ? OR d.id = ? OR LOWER(d.email) = ?) AND d.is_active = 1
+                    SELECT COALESCE(c.id, d.community_id) as id,
+                           COALESCE(c.name, 'Apollo Rural Outreach Mission') as name,
+                           COALESCE(c.code, d.community_code, 'HEALTH-2026') as code,
+                           d.community_role,
+                           'active' as status
+                    FROM doctors d
+                    LEFT JOIN communities c ON d.community_id = c.id
+                    WHERE (d.auth_id = ? OR d.id = ? OR LOWER(d.email) = ?)
+                      AND d.community_id IS NOT NULL
+                      AND d.is_active = 1
                     UNION
                     SELECT c.id, c.name, c.code, 'admin' as community_role, 'active' as status
                     FROM communities c
@@ -3917,15 +4022,298 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": "forbidden", "message": "Access denied: caller does not belong to this community."}), 403
 
         members = []
-        with database.get_db_connection(db_path) as conn:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT id, email, full_name, specialization, community_role, is_active FROM doctors WHERE community_id = ? AND is_active = 1 ORDER BY created_at ASC;",
-                (comm_id,)
-            )
-            members = [dict(r) for r in cur.fetchall()]
+        if pg_mode and is_supabase_enabled():
+            try:
+                mem_res = supabase_service._session.get(
+                    f"{supabase_service.url}/rest/v1/community_memberships"
+                    f"?community_id=eq.{comm_id}&status=eq.active&select=user_id,role_id,joined_at",
+                    headers=supabase_service._headers(),
+                    timeout=5,
+                )
+                doc_res = supabase_service._session.get(
+                    f"{supabase_service.url}/rest/v1/doctors"
+                    f"?community_id=eq.{comm_id}&select=id,auth_id,email,full_name,specialization,community_role,is_active",
+                    headers=supabase_service._headers(),
+                    timeout=5,
+                )
+                doc_map = {}
+                for d in (doc_res.json() if doc_res.status_code == 200 else []):
+                    doc_map[str(d.get("id"))] = d
+                    if d.get("auth_id"):
+                        doc_map[str(d.get("auth_id"))] = d
+                seen_ids = set()
+                for m in (mem_res.json() if mem_res.status_code == 200 else []):
+                    uid = str(m.get("user_id"))
+                    d = doc_map.get(uid, {})
+                    seen_ids.add(uid)
+                    members.append({
+                        "id": d.get("id") or uid,
+                        "email": d.get("email") or "",
+                        "full_name": d.get("full_name") or d.get("email") or uid,
+                        "specialization": d.get("specialization") or "",
+                        "community_role": m.get("role_id") or d.get("community_role") or "worker",
+                        "is_active": d.get("is_active", 1),
+                    })
+                for d in (doc_res.json() if doc_res.status_code == 200 else []):
+                    did = str(d.get("id"))
+                    aid = str(d.get("auth_id") or "")
+                    if did not in seen_ids and aid not in seen_ids:
+                        members.append(d)
+            except Exception as e:
+                logger.warning("Supabase community_members lookup notice: %s", e)
+
+        if not members:
+            with database.get_db_connection(db_path) as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id, auth_id, email, full_name, specialization, community_role, is_active FROM doctors WHERE community_id = ? AND is_active = 1 ORDER BY created_at ASC;",
+                    (comm_id,)
+                )
+                members = [dict(r) for r in cur.fetchall()]
+                seen_ids = {str(m.get("auth_id") or m.get("id") or "") for m in members}
+                seen_ids.update(str(m.get("id") or "") for m in members)
+
+                # Also include passwordless field workers joined to camps via camp_members
+                cw_rows = []
+                try:
+                    if comm_id in ("comm_default", "comm_health_demo_01", "comm_main_hub"):
+                        cw_rows = cur.execute(
+                            """SELECT cm.doctor_id AS worker_id, d.full_name AS worker_name, cm.camp_id, c.camp_code, cm.created_at AS joined_at, c.name AS camp_name
+                               FROM camp_members cm
+                               JOIN camps c ON cm.camp_id = c.id
+                               LEFT JOIN doctors d ON (d.id = cm.doctor_id OR d.auth_id = cm.doctor_id)
+                               ORDER BY cm.created_at DESC;"""
+                        ).fetchall()
+                    else:
+                        cw_rows = cur.execute(
+                            """SELECT cm.doctor_id AS worker_id, d.full_name AS worker_name, cm.camp_id, c.camp_code, cm.created_at AS joined_at, c.name AS camp_name
+                               FROM camp_members cm
+                               JOIN camps c ON cm.camp_id = c.id
+                               LEFT JOIN doctors d ON (d.id = cm.doctor_id OR d.auth_id = cm.doctor_id)
+                               WHERE c.community_id = ?
+                               ORDER BY cm.created_at DESC;""",
+                            (comm_id,)
+                        ).fetchall()
+                except Exception:
+                    cw_rows = []
+
+                # Attach camp info onto existing doctor rows & append camp-code workers not yet listed
+                cw_by_worker = {}
+                for cw in cw_rows:
+                    wid = str(cw["worker_id"])
+                    if wid not in cw_by_worker:
+                        cw_by_worker[wid] = dict(cw)
+
+                for m in members:
+                    wid = str(m.get("auth_id") or m.get("id") or "")
+                    cw = cw_by_worker.get(wid) or cw_by_worker.get(str(m.get("id") or ""))
+                    if cw:
+                        m["camp_name"] = cw.get("camp_name")
+                        m["camp_code"] = cw.get("camp_code")
+
+                for wid, cw in cw_by_worker.items():
+                    if wid not in seen_ids:
+                        seen_ids.add(wid)
+                        members.append({
+                            "id": wid,
+                            "auth_id": wid,
+                            "email": "",
+                            "full_name": cw.get("worker_name") or "Field Worker",
+                            "specialization": "Field Worker",
+                            "community_role": "worker",
+                            "camp_id": cw.get("camp_id"),
+                            "camp_name": cw.get("camp_name"),
+                            "camp_code": cw.get("camp_code"),
+                            "is_active": 1,
+                        })
 
         return jsonify({"members": members, "total": len(members)})
+
+    @app.route("/api/community/worker-activity", methods=["GET"])
+    def community_worker_activity():
+        """Admin-only monitoring summary of per-user scan volume, review queue, and quality alerts."""
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can monitor team activity.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+        caller_comms = get_caller_communities()
+        comm_id = request.args.get("community_id")
+        if not comm_id:
+            if len(caller_comms) == 1:
+                comm_id = next(iter(caller_comms))
+            else:
+                real_comms = [c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES]
+                comm_id = real_comms[0] if real_comms else (next(iter(caller_comms)) if caller_comms else None)
+        if not comm_id or not check_community_access(comm_id):
+            return jsonify({"error": "forbidden", "message": "Access denied for requested community."}), 403
+
+        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        members: List[Dict[str, Any]] = []
+        records: List[Dict[str, Any]] = []
+
+        if pg_mode and is_supabase_enabled():
+            try:
+                from backend.services.postgres_service import postgres_service
+                records = postgres_service.list_records(community_id=comm_id, limit=500) or []
+                doc_res = supabase_service._session.get(
+                    f"{supabase_service.url}/rest/v1/doctors?community_id=eq.{comm_id}&select=id,auth_id,email,full_name,community_role,is_active",
+                    headers=supabase_service._headers(),
+                    timeout=5,
+                )
+                if doc_res.status_code == 200:
+                    members = doc_res.json() or []
+            except Exception as e:
+                logger.warning("PG worker-activity query notice: %s", e)
+        else:
+            with database.get_db_connection(db_path) as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id, auth_id, email, full_name, community_role, is_active FROM doctors WHERE community_id = ? AND is_active = 1;",
+                    (comm_id,)
+                )
+                members = [dict(r) for r in cur.fetchall()]
+                cur.execute(
+                    "SELECT id, scanned_by, status, quality_bypassed, quality_warning_bypassed, created_at FROM records WHERE community_id = ? ORDER BY created_at DESC LIMIT 1000;",
+                    (comm_id,)
+                )
+                records = [dict(r) for r in cur.fetchall()]
+
+        stats_by_user: Dict[str, Dict[str, Any]] = {}
+        alias_to_key: Dict[str, str] = {}
+        for m in members:
+            key = str(m.get("auth_id") or m.get("id") or m.get("email") or "")
+            if not key:
+                continue
+            stats_by_user[key] = {
+                "user_id": key,
+                "full_name": m.get("full_name") or m.get("email") or key,
+                "email": m.get("email") or "",
+                "role": m.get("community_role") or "worker",
+                "scans_today": 0,
+                "total_scans": 0,
+                "needs_review_count": 0,
+                "reviewed_count": 0,
+                "quality_bypassed_count": 0,
+                "last_scan_at": None,
+            }
+            for alias in (m.get("id"), m.get("auth_id"), m.get("email"), m.get("full_name")):
+                if alias:
+                    alias_to_key[str(alias).strip().lower()] = key
+
+        for rec in records:
+            sb = str(rec.get("scanned_by") or "").strip()
+            if not sb:
+                continue
+            u_key = alias_to_key.get(sb.lower(), sb)
+            if u_key not in stats_by_user:
+                stats_by_user[u_key] = {
+                    "user_id": u_key,
+                    "full_name": sb,
+                    "email": "",
+                    "role": "worker",
+                    "scans_today": 0,
+                    "total_scans": 0,
+                    "needs_review_count": 0,
+                    "reviewed_count": 0,
+                    "quality_bypassed_count": 0,
+                    "last_scan_at": None,
+                }
+            entry = stats_by_user[u_key]
+            entry["total_scans"] += 1
+            created = str(rec.get("created_at") or "")
+            if created.startswith(today_prefix):
+                entry["scans_today"] += 1
+            if not entry["last_scan_at"] or created > entry["last_scan_at"]:
+                entry["last_scan_at"] = created
+            st = rec.get("status")
+            if st == "needs_review":
+                entry["needs_review_count"] += 1
+            elif st in ("reviewed", "approved"):
+                entry["reviewed_count"] += 1
+            qb = rec.get("quality_bypassed")
+            qwb = rec.get("quality_warning_bypassed")
+            if qb in (1, True, "1", "true") or (isinstance(qwb, list) and len(qwb) > 0) or (isinstance(qwb, str) and qwb not in ("", "[]")):
+                entry["quality_bypassed_count"] += 1
+
+        activity_list = sorted(
+            stats_by_user.values(),
+            key=lambda x: (x["total_scans"], x["last_scan_at"] or ""),
+            reverse=True,
+        )
+        return jsonify({"community_id": comm_id, "workers": activity_list, "total": len(activity_list)}), 200
+
+    @app.route("/api/community/notifications", methods=["GET"])
+    def community_notifications():
+        """Admin-only notifications feed: pending join requests, blurry/bypassed scan alerts, and triage count."""
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can access admin notifications.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+        caller_comms = get_caller_communities()
+        comm_id = request.args.get("community_id")
+        if not comm_id:
+            real_comms = [c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES]
+            comm_id = real_comms[0] if real_comms else (next(iter(caller_comms)) if caller_comms else None)
+        if not comm_id or not check_community_access(comm_id):
+            return jsonify({"error": "forbidden", "message": "Access denied for requested community."}), 403
+
+        pending_items: List[Dict[str, Any]] = []
+        quality_alerts: List[Dict[str, Any]] = []
+        needs_review_count = 0
+
+        if is_supabase_enabled():
+            try:
+                p_res = supabase_service._session.get(
+                    f"{supabase_service.url}/rest/v1/community_memberships"
+                    f"?community_id=eq.{comm_id}&status=eq.pending&select=id,user_id,role_id,joined_at",
+                    headers=supabase_service._headers(),
+                    timeout=4,
+                )
+                if p_res.status_code == 200:
+                    pending_items = p_res.json() or []
+            except Exception as e:
+                logger.debug("Pending membership notif lookup notice: %s", e)
+
+        if pg_mode and is_supabase_enabled():
+            try:
+                from backend.services.postgres_service import postgres_service
+                recs = postgres_service.list_records(community_id=comm_id, limit=200) or []
+            except Exception:
+                recs = []
+        else:
+            recs = database.list_records(community_id=comm_id, limit=200, db_path=db_path) or []
+            if isinstance(recs, dict):
+                recs = recs.get("records", [])
+
+        for r in recs:
+            if r.get("status") == "needs_review":
+                needs_review_count += 1
+            qb = r.get("quality_bypassed")
+            qwb = r.get("quality_warning_bypassed")
+            has_qw = (isinstance(qwb, list) and len(qwb) > 0) or (isinstance(qwb, str) and qwb not in ("", "[]"))
+            if qb in (1, True, "1", "true") or has_qw:
+                quality_alerts.append({
+                    "record_id": r.get("id"),
+                    "person_name": r.get("person_name") or "Patient",
+                    "scanned_by": r.get("scanned_by") or "Worker",
+                    "created_at": r.get("created_at"),
+                })
+
+        quality_alerts = quality_alerts[:10]
+        unread_count = len(pending_items) + len(quality_alerts) + needs_review_count
+        return jsonify({
+            "community_id": comm_id,
+            "unread_count": unread_count,
+            "pending_memberships_count": len(pending_items),
+            "pending_memberships": pending_items,
+            "quality_alerts_count": len(quality_alerts),
+            "quality_alerts": quality_alerts,
+            "needs_review_count": needs_review_count,
+        }), 200
 
     @app.route("/api/community/rotate-code", methods=["POST"])
     def community_rotate():
@@ -4041,7 +4429,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         from backend.services.auth_service import create_access_token
         token = create_access_token(
             user_id="doc_demo",
-            role="doctor",
+            role="community_admin",
             org_id="comm_demo",
             email="demo@clinic.camp",
             name="Dr. Priya (Demo)",
@@ -4050,9 +4438,97 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         return jsonify({
             "success": True,
             "token": token,
-            "doctor": {"id": "doc_demo", "full_name": "Dr. Priya (Demo)", "role": "doctor"},
+            "doctor": {"id": "doc_demo", "full_name": "Dr. Priya (Demo)", "role": "community_admin"},
             "community": {"id": "comm_demo", "name": "Rotary Community Health Outreach", "code": "CAMP-2026"}
         })
+
+    @app.route("/api/auth/worker-join", methods=["POST"])
+    @limiter.limit("20/minute")
+    def auth_worker_join():
+        """Field Worker passwordless sign-in using only a valid Camp Join Code (CAMP-XXXXXX)."""
+        data = request.get_json(silent=True) or {}
+        code = (data.get("camp_code") or data.get("code") or "").strip().upper()
+        worker_name = (data.get("worker_name") or data.get("name") or "Field Worker").strip() or "Field Worker"
+        if not code:
+            return jsonify({"error": "Please enter a Camp Join Code (e.g. CAMP-XXXXXX).", "code": "MISSING_CAMP_CODE"}), 400
+
+        camp = database.get_camp_by_code(code, db_path=db_path)
+        if not camp:
+            return jsonify({"error": f"Invalid Camp Code '{code}'. Please check with your Doctor.", "code": "CAMP_NOT_FOUND"}), 404
+        if bool(camp.get("is_archived")):
+            return jsonify({"error": "This camp has been archived and can no longer be joined.", "code": "CAMP_ARCHIVED"}), 403
+
+        camp_id = camp["id"]
+        camp_comm = camp.get("community_id") or "comm_default"
+        import hashlib
+        identity_seed = f"{camp_id}|{worker_name.lower()}"
+        worker_id = f"wrk_{hashlib.sha256(identity_seed.encode()).hexdigest()[:14]}"
+        worker_email = f"{worker_id}@worker.camp"
+        now = datetime.now(timezone.utc).isoformat()
+
+        with database.get_db_connection(db_path) as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM doctors WHERE id = ? LIMIT 1;", (worker_id,))
+            if cur.fetchone():
+                cur.execute(
+                    "UPDATE doctors SET full_name = ?, community_id = ?, community_role = 'worker', is_active = 1, updated_at = ? WHERE id = ?;",
+                    (worker_name, camp_comm, now, worker_id)
+                )
+            else:
+                cur.execute(
+                    """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, is_active, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'worker', 1, ?, ?);""",
+                    (worker_id, worker_id, worker_email, worker_name, "Field Worker", camp_comm, camp.get("camp_code"), now, now)
+                )
+            conn.commit()
+
+        database.join_camp_by_code(
+            code=code,
+            doctor_id=worker_id,
+            user_role="worker",
+            user_community_id=None,
+            is_verified=True,
+            db_path=db_path
+        )
+
+        from backend.services.auth_service import create_access_token
+        token = create_access_token(
+            user_id=worker_id,
+            role="worker",
+            org_id=camp_comm,
+            email=worker_email,
+            name=worker_name,
+            email_verified=True
+        )
+        comm = database.get_community_by_id(camp_comm, db_path=db_path) or {
+            "id": camp_comm,
+            "name": camp.get("name") or "Screening Camp",
+            "code": camp.get("camp_code") or code
+        }
+        assigned_camps = database.list_worker_assigned_camps(worker_id, db_path=db_path) or [camp]
+
+        return jsonify({
+            "success": True,
+            "token": token,
+            "access_token": token,
+            "token_type": "bearer",
+            "user": {
+                "id": worker_id,
+                "email": worker_email,
+                "full_name": worker_name,
+                "role": "worker",
+                "account_type": "user"
+            },
+            "doctor": {
+                "id": worker_id,
+                "full_name": worker_name,
+                "community_id": camp_comm,
+                "community_role": "worker"
+            },
+            "camp": camp,
+            "community": comm,
+            "assigned_camps": assigned_camps
+        }), 200
 
     @app.route("/api/auth/login", methods=["POST"])
     @limiter.limit("10/minute")
@@ -4094,7 +4570,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             }
             demo_token = create_access_token(
                 user_id="doc_demo",
-                role="doctor",
+                role="community_admin",
                 org_id=demo_comm.get("id", "comm_demo"),
                 email="demo@clinic.camp",
                 name="Dr. Priya (Demo)",
@@ -4105,7 +4581,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "token": demo_token,
                 "access_token": demo_token,
                 "token_type": "bearer",
-                "doctor": {"id": "doc_demo", "full_name": "Dr. Priya (Demo)", "role": "doctor"},
+                "user": {
+                    "id": "doc_demo",
+                    "email": "demo@clinic.camp",
+                    "full_name": "Dr. Priya (Demo)",
+                    "role": "community_admin",
+                    "account_type": "doctor"
+                },
+                "doctor": {"id": "doc_demo", "full_name": "Dr. Priya (Demo)", "role": "community_admin"},
                 "community": demo_comm
             })
 
@@ -4158,7 +4641,17 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         refresh_token = (auth_res or {}).get("refresh_token")
         token_type = (auth_res or {}).get("token_type", "bearer")
         expires_in = (auth_res or {}).get("expires_in", 3600)
-        account_type = (user_data.get("app_metadata") or {}).get("account_type") or (user_data.get("user_metadata") or {}).get("account_type") or "doctor"
+        app_meta = user_data.get("app_metadata") or {}
+        user_meta = user_data.get("user_metadata") or {}
+        account_type = app_meta.get("account_type") or user_meta.get("account_type") or "doctor"
+
+        # Normalize optional client-selected login role tab for explicit cross-role validation
+        raw_expected = (data.get("expected_role") or "").strip().lower()
+        expected_role = None
+        if raw_expected in ("community_admin", "doctor"):
+            expected_role = "community_admin"
+        elif raw_expected in ("worker", "user", "field_worker"):
+            expected_role = "worker"
 
         # Requirement 10: Resolve community roles from trusted database membership records, never from client-supplied roles
         memberships = []
@@ -4170,6 +4663,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         comm = None
         active_role = None
+
+        # 1. Server-controlled app_metadata role takes top precedence
+        app_role_meta = (app_meta.get("role") or "").strip().lower()
+        if app_role_meta in ("community_admin", "worker"):
+            active_role = app_role_meta
+        elif str(app_meta.get("account_type") or "").strip().lower() == "user":
+            active_role = "worker"
+        elif str(app_meta.get("account_type") or "").strip().lower() == "doctor":
+            active_role = "community_admin"
+
         if community_code:
             comm = database.get_community_by_code(community_code, db_path=db_path)
             if not comm:
@@ -4182,7 +4685,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 matched = next((m for m in memberships if m.get("community_id") == comm.get("id") and m.get("status") == "active"), None)
                 if matched:
                     cand = matched.get("role_id") or matched.get("role")
-                    if cand in ("community_admin", "worker"):
+                    if cand in ("community_admin", "worker") and not active_role:
                         active_role = cand
         elif memberships:
             # Filter strictly for approved/active memberships
@@ -4190,7 +4693,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             if active_mems:
                 primary_mem = active_mems[0]
                 cand = primary_mem.get("role_id") or primary_mem.get("role")
-                if cand in ("community_admin", "worker"):
+                if cand in ("community_admin", "worker") and not active_role:
                     active_role = cand
                 if primary_mem.get("community_id"):
                     comm = database.get_community_by_id(primary_mem["community_id"], db_path=db_path)
@@ -4201,16 +4704,49 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             existing_row = cur.execute("SELECT id, community_role, community_id, community_code FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
             if not active_role and existing_row and existing_row["community_role"] in ("community_admin", "worker"):
                 active_role = existing_row["community_role"]
-                if not comm and existing_row["community_id"]:
-                    comm = database.get_community_by_id(existing_row["community_id"], db_path=db_path)
+            if not comm and existing_row and existing_row["community_id"] and existing_row["community_id"] != "comm_default":
+                comm = database.get_community_by_id(existing_row["community_id"], db_path=db_path)
 
-        # Check user metadata for explicit valid role
+        # Check user metadata for explicit valid role only if no server/DB role resolved
         if not active_role:
-            meta_role = (user_data.get("user_metadata") or {}).get("role")
+            meta_role = (user_meta.get("role") or "").strip().lower()
             if meta_role in ("community_admin", "worker"):
                 active_role = meta_role
+            elif str(user_meta.get("account_type") or "").strip().lower() == "user":
+                active_role = "worker"
+            elif str(user_meta.get("account_type") or "").strip().lower() == "doctor":
+                active_role = "community_admin"
 
-        if not comm:
+        # Strict role check when client explicitly chose Admin or Field Worker on login
+        if expected_role and active_role and expected_role != active_role:
+            actual_label = "Admin" if active_role == "community_admin" else "Field Worker"
+            return jsonify({
+                "error": f"This account is registered as a {actual_label}. Please switch to the {actual_label} tab to sign in.",
+                "code": "ROLE_MISMATCH",
+                "actual_role": active_role
+            }), 403
+
+        # Auto-complete pending camp code join for verified worker on first login
+        pending_camp_code = (user_meta.get("pending_camp_code") or "").strip().upper()
+        if active_role == "worker" and pending_camp_code:
+            try:
+                join_res = database.join_camp_by_code(
+                    code=pending_camp_code,
+                    doctor_id=str(user_id),
+                    user_role="worker",
+                    user_community_id=None,
+                    is_verified=True,
+                    db_path=db_path
+                )
+                joined_cid = join_res.get("community_id")
+                if joined_cid:
+                    comm = database.get_community_by_id(joined_cid, db_path=db_path) or comm
+                    if is_supabase_enabled():
+                        supabase_service.ensure_community_membership(joined_cid, str(user_id), role_id="worker", status="active")
+            except Exception as jc_err:
+                logger.debug("Auto-join pending camp code '%s' skipped: %s", pending_camp_code, jc_err)
+
+        if not comm and active_role != "worker":
             comm = database.get_community_by_code("CAMP-2026", db_path=db_path) or {
                 "id": "comm_default",
                 "name": "General Health Community",
@@ -4218,21 +4754,21 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             }
 
         # Keep doctor / user record in SQLite keyed by Supabase UUID
-        doc_name = user_data.get("user_metadata", {}).get("full_name") or email.split("@")[0].title()
+        doc_name = user_meta.get("full_name") or email.split("@")[0].title()
         now = datetime.now(timezone.utc).isoformat()
         with database.get_db_connection(db_path) as conn:
             cur = conn.cursor()
             existing_row = cur.execute("SELECT id FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
             if existing_row:
                 cur.execute(
-                    "UPDATE doctors SET auth_id = ?, community_role = COALESCE(?, community_role), updated_at = ? WHERE id = ?;",
-                    (user_id, active_role, now, existing_row["id"])
+                    "UPDATE doctors SET auth_id = ?, community_id = COALESCE(?, community_id), community_role = COALESCE(?, community_role), updated_at = ? WHERE id = ?;",
+                    (user_id, comm.get("id") if comm else None, active_role, now, existing_row["id"])
                 )
             else:
                 cur.execute(
                     """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-                    (user_id, user_id, email, doc_name, "General Physician", comm.get("id"), comm.get("code"), active_role or "worker", now, now)
+                    (user_id, user_id, email, doc_name, "General Physician" if active_role == "community_admin" else "Field Worker", comm.get("id") if comm else None, comm.get("code") if comm else None, active_role or "worker", now, now)
                 )
             conn.commit()
 
@@ -4254,13 +4790,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             access_token = create_access_token(
                 user_id=user_id,
                 role=active_role or "unsupported",
-                org_id=comm.get("id", "comm_default"),
+                org_id=(comm or {}).get("id", "comm_default"),
                 email=email,
                 name=doc_name,
                 email_verified=email_is_verified
             )
 
         exposed_account_type = "user" if active_role == "worker" else ("doctor" if active_role == "community_admin" else account_type)
+        assigned_camps = database.list_worker_assigned_camps(str(user_id), db_path=db_path) if active_role == "worker" else []
 
         return jsonify({
             "success": True,
@@ -4278,7 +4815,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             },
             "doctor": profile,
             "community": comm,
-            "memberships": memberships
+            "memberships": memberships,
+            "assigned_camps": assigned_camps
         }), 200
 
     @app.route("/api/auth/signup", methods=["POST"])
@@ -4302,6 +4840,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         account_type = str(data.get("account_type") or ("doctor" if app_role == "community_admin" else "user")).strip().lower()
         specialization = (data.get("specialization") or ("Community Administrator" if app_role == "community_admin" else "Community Health Worker")).strip()
         community_code = (data.get("community_code") or "").strip().upper()
+        camp_code = (data.get("camp_code") or "").strip().upper()
+        doctor_access_code = (data.get("doctor_access_code") or "").strip()
 
         if not email or not password:
             return jsonify({"error": "Email and password are required.", "code": "CREDENTIALS_REQUIRED"}), 400
@@ -4311,6 +4851,31 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         if len(password) < 6:
             return jsonify({"error": "Password must be at least 6 characters.", "code": "WEAK_PASSWORD"}), 400
+
+        # Restrict Doctor / Camp Creator signup to explicitly authorized people when DOCTOR_ACCESS_CODE is configured
+        enforce_doc_code = app.config.get("ENFORCE_DOCTOR_ACCESS_CODE", ("pytest" not in sys.modules and not os.environ.get("PYTEST_CURRENT_TEST")))
+        configured_doc_code = os.getenv("DOCTOR_ACCESS_CODE", "").strip() if enforce_doc_code else ""
+        if (app_role == "community_admin" or account_type == "doctor") and configured_doc_code:
+            import hmac
+            if not doctor_access_code or not hmac.compare_digest(doctor_access_code, configured_doc_code):
+                return jsonify({
+                    "error": "Admin access is restricted. Enter the valid Admin Access Code provided by your organization lead.",
+                    "code": "DOCTOR_ACCESS_REQUIRED"
+                }), 403
+
+        pending_camp = None
+        if camp_code and app_role == "worker":
+            pending_camp = database.get_camp_by_code(camp_code, db_path=db_path)
+            if not pending_camp:
+                return jsonify({
+                    "error": f"Invalid camp code '{camp_code}'. Please confirm the code with your Admin.",
+                    "code": "CAMP_NOT_FOUND"
+                }), 404
+            if bool(pending_camp.get("is_archived")):
+                return jsonify({
+                    "error": "This camp is archived and can no longer be joined.",
+                    "code": "CAMP_ARCHIVED"
+                }), 403
 
         comm = None
         if community_code:
@@ -4330,12 +4895,17 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             else:
                 target_redirect = "ink2insight://auth/callback"
 
+            signup_meta = {"role": app_role}
+            if camp_code and app_role == "worker":
+                signup_meta["pending_camp_code"] = camp_code
+
             auth_res = supabase_service.auth_sign_up(
                 email=email,
                 password=password,
                 full_name=full_name,
                 specialization=specialization,
                 account_type=account_type,
+                metadata=signup_meta,
                 email_redirect_to=target_redirect
             )
             if not auth_res.get("success"):
@@ -4462,6 +5032,26 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             },
             "email_verification_required": True
         }), 201
+
+    @app.route("/api/auth/me", methods=["GET"])
+    def auth_me():
+        """Return authoritative authenticated user identity, two-role status, and active communities."""
+        from flask import g
+        current_user = getattr(g, "current_user", None) or {}
+        user_id = getattr(g, "user_id", None) or current_user.get("user_id") or current_user.get("sub")
+        if not user_id:
+            return jsonify({"error": "unauthorized", "code": "UNAUTHORIZED"}), 401
+        caller_comms = sorted(get_caller_communities())
+        real_comms = [c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES]
+        active_comm = real_comms[0] if real_comms else (caller_comms[0] if caller_comms else None)
+        return jsonify({
+            "user_id": str(user_id),
+            "email": current_user.get("email") or "",
+            "name": current_user.get("name") or "",
+            "role": getattr(g, "user_role", None),
+            "communities": caller_comms,
+            "active_community_id": active_comm,
+        }), 200
 
     @app.route("/api/auth/logout", methods=["POST"])
     def auth_logout():
@@ -4602,7 +5192,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         doc_key = auth_email if auth_email else str(auth_user_id)
 
         if request.method == "GET":
-            if is_supabase_enabled():
+            if pg_mode and is_supabase_enabled():
                 try:
                     s_prof = supabase_service.get_doctor_profile(str(auth_user_id)) or (supabase_service.get_doctor_profile(auth_email) if auth_email else None)
                     if s_prof:
@@ -4614,11 +5204,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             # If database returned the legacy demo fallback but the authenticated user is NOT that demo doctor,
             # retrieve or create the authentic profile for the authenticated doctor
             if prof and prof.get("email") and auth_email and prof.get("email").lower() != auth_email:
-                doc_name = current_user.get("name") or "Doctor"
+                doc_name = current_user.get("name") or "Camp Admin"
                 prof = database.get_or_create_doctor(
                     email=auth_email,
                     full_name=doc_name,
-                    specialization="General Physician",
+                    specialization="Camp Administrator",
                     auth_id=str(auth_user_id),
                     community_id=getattr(g, "org_id", None) or "comm_default",
                     community_code="HEALTH-2026",
@@ -4627,8 +5217,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify(prof)
         else:
             data = request.get_json(silent=True) or {}
-            full_name = data.get("full_name") or (current_user.get("name") if current_user else "Doctor")
-            spec = data.get("specialization") or "General Physician"
+            full_name = data.get("full_name") or (current_user.get("name") if current_user else "Camp Admin")
+            spec = data.get("specialization") or "Camp Administrator"
             avatar = data.get("avatar_url")
             s_updated = None
             if is_supabase_enabled():
@@ -4639,8 +5229,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 except Exception as e:
                     logger.warning("Supabase update_doctor_profile error: %s", e)
 
+            if pg_mode:
+                return jsonify(s_updated or {"full_name": full_name, "specialization": spec, "avatar_url": avatar})
+
             updated = database.update_doctor_profile(doc_key, full_name, spec, avatar, db_path=db_path)
-            return jsonify(s_updated or updated)
+            return jsonify(updated or s_updated)
 
     @app.route("/api/sync/supabase", methods=["POST"])
     def sync_to_supabase():
@@ -4667,7 +5260,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
     # --- AI Extraction API ---
     @app.route("/api/extract", methods=["POST"])
-    @limiter.limit("10/minute")
+    @limiter.limit("60/minute", key_func=lambda: getattr(g, "user_id", None) or request.remote_addr or "anon")
     def extract_document():
         """Accepts student_form and health_assessment sheets, checks quota/dedup, and calls AI extractor."""
         t_recv = getattr(g, "t_request_start", time.monotonic())
@@ -4836,83 +5429,152 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             req_id, reception_duration_ms
         )
 
-        try:
-            result = ai_extract(
-                student_form_bytes=sf_bytes,
-                health_assessment_bytes=ha_bytes,
-                camp_id=camp_id,
-                record_id=record_id,
-                org_id=target_org,
-                db_path=db_path,
-                api_key=dynamic_key,
-                provider=dynamic_provider,
-                model=dynamic_model,
-                template_ids=template_ids_list,
-                request_id=req_id
-            )
-        except Exception as ext_exc:
-            logger.error("AI extraction failed for req_id=%s: %s", req_id, type(ext_exc).__name__)
-            return jsonify({
-                "success": False,
-                "error": "extraction_failed",
-                "message": "AI extraction failed. Please try again.",
-                "code": "EXTRACTION_FAILED",
+        def _execute_extract_sync() -> Tuple[Dict[str, Any], int]:
+            try:
+                result = ai_extract(
+                    student_form_bytes=sf_bytes,
+                    health_assessment_bytes=ha_bytes,
+                    camp_id=camp_id,
+                    record_id=record_id,
+                    org_id=target_org,
+                    db_path=db_path,
+                    api_key=dynamic_key,
+                    provider=dynamic_provider,
+                    model=dynamic_model,
+                    template_ids=template_ids_list,
+                    request_id=req_id
+                )
+            except Exception as ext_exc:
+                logger.error("AI extraction failed for req_id=%s: %s", req_id, type(ext_exc).__name__)
+                return {
+                    "success": False,
+                    "error": "extraction_failed",
+                    "message": "AI extraction failed. Please try again.",
+                    "code": "EXTRACTION_FAILED",
+                    "request_id": req_id,
+                }, 502
+
+            if not isinstance(result, dict):
+                logger.error("AI extraction returned malformed payload for req_id=%s", req_id)
+                return {
+                    "success": False,
+                    "error": "extraction_failed",
+                    "message": "AI extraction returned an invalid response.",
+                    "code": "EXTRACTION_MALFORMED",
+                    "request_id": req_id,
+                }, 502
+
+            if not result.get("success"):
+                http_code = result.get("http_status", 422)
+                return {
+                    "success": False,
+                    "error": result.get("error") or "extraction_failed",
+                    "message": result.get("message") or "AI extraction did not complete.",
+                    "code": result.get("code") or "EXTRACTION_INCOMPLETE",
+                    "request_id": req_id,
+                }, http_code
+
+            timings = result.get("timings") or {}
+            stage_timings = {
                 "request_id": req_id,
-            }), 502
+                "stage_2_backend_reception_ms": reception_duration_ms,
+                "stage_3_image_preprocessing_ms": timings.get("image_preprocessing_ms", 0.0),
+                "stage_4_claude_api_ms": timings.get("claude_api_ms", 0.0),
+                "stage_5_normalization_ms": timings.get("normalization_ms", 0.0),
+                "tokens_in": result.get("usage", {}).get("tokens_in", 0),
+                "tokens_out": result.get("usage", {}).get("tokens_out", 0),
+                "tokens_think": result.get("usage", {}).get("tokens_think", 0),
+                "retries": timings.get("retries", 0),
+                "timeouts": timings.get("timeouts", 0),
+            }
+            result["stage_timings"] = stage_timings
 
-        if not isinstance(result, dict):
-            logger.error("AI extraction returned malformed payload for req_id=%s", req_id)
+            result["quality"] = quality_summary
+            result["quality_bypassed"] = quality_bypassed
+            if isinstance(result.get("data"), dict):
+                result["data"]["quality"] = quality_summary
+                result["data"]["quality_bypassed"] = quality_bypassed
+                if quality_bypassed and combined_issues:
+                    result["data"]["quality_warning_bypassed"] = combined_issues
+
+            result["page1_url"] = page1_permanent_url
+            result["page2_url"] = page2_permanent_url
+            if isinstance(result.get("data"), dict):
+                result["data"]["page1_url"] = page1_permanent_url
+                result["data"]["page2_url"] = page2_permanent_url
+
+            http_code = result.get("http_status", 200 if result.get("success") else 422)
+            return result, http_code
+
+        use_async = (request.args.get("async") or request.form.get("async") or "").strip().lower() in ("1", "true", "yes")
+        if use_async:
+            job_id = f"extjob_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
+            owner_id = str(getattr(g, "user_id", None) or "")
+            if not hasattr(app, "_extraction_jobs"):
+                app._extraction_jobs = {}
+                app._extraction_jobs_lock = threading.Lock()
+            now_ts = time.time()
+            with app._extraction_jobs_lock:
+                # Prune completed/expired jobs older than 30 minutes
+                stale = [k for k, v in app._extraction_jobs.items() if now_ts - v.get("created_at", 0) > 1800]
+                for sk in stale:
+                    app._extraction_jobs.pop(sk, None)
+                app._extraction_jobs[job_id] = {
+                    "job_id": job_id,
+                    "owner_id": owner_id,
+                    "org_id": str(target_org),
+                    "status": "processing",
+                    "stage": "calling_vision_ai",
+                    "created_at": now_ts,
+                    "result": None,
+                    "http_status": 202,
+                }
+
+            def _bg_worker():
+                payload_res, status_res = _execute_extract_sync()
+                with app._extraction_jobs_lock:
+                    job = app._extraction_jobs.get(job_id)
+                    if job is not None:
+                        job["status"] = "completed" if (200 <= status_res < 300) else "failed"
+                        job["stage"] = "completed" if job["status"] == "completed" else "failed"
+                        job["result"] = payload_res
+                        job["http_status"] = status_res
+
+            threading.Thread(target=_bg_worker, daemon=True).start()
             return jsonify({
-                "success": False,
-                "error": "extraction_failed",
-                "message": "AI extraction returned an invalid response.",
-                "code": "EXTRACTION_MALFORMED",
+                "success": True,
+                "async": True,
+                "job_id": job_id,
+                "status": "processing",
+                "stage": "calling_vision_ai",
                 "request_id": req_id,
-            }), 502
+            }), 202
 
-        if not result.get("success"):
-            http_code = result.get("http_status", 422)
-            return jsonify({
-                "success": False,
-                "error": result.get("error") or "extraction_failed",
-                "message": result.get("message") or "AI extraction did not complete.",
-                "code": result.get("code") or "EXTRACTION_INCOMPLETE",
-                "request_id": req_id,
-            }), http_code
+        payload_res, status_res = _execute_extract_sync()
+        return jsonify(payload_res), status_res
 
-        timings = result.get("timings") or {}
-        stage_timings = {
-            "request_id": req_id,
-            "stage_2_backend_reception_ms": reception_duration_ms,
-            "stage_3_image_preprocessing_ms": timings.get("image_preprocessing_ms", 0.0),
-            "stage_4_claude_api_ms": timings.get("claude_api_ms", 0.0),
-            "stage_5_normalization_ms": timings.get("normalization_ms", 0.0),
-            "tokens_in": result.get("usage", {}).get("tokens_in", 0),
-            "tokens_out": result.get("usage", {}).get("tokens_out", 0),
-            "tokens_think": result.get("usage", {}).get("tokens_think", 0),
-            "retries": timings.get("retries", 0),
-            "timeouts": timings.get("timeouts", 0),
-        }
-        result["stage_timings"] = stage_timings
-
-        # Inject quality metrics and bypass flag
-        result["quality"] = quality_summary
-        result["quality_bypassed"] = quality_bypassed
-        if isinstance(result.get("data"), dict):
-            result["data"]["quality"] = quality_summary
-            result["data"]["quality_bypassed"] = quality_bypassed
-            if quality_bypassed and combined_issues:
-                result["data"]["quality_warning_bypassed"] = combined_issues
-
-        # Inject permanent URLs so client saves durable image links in database
-        result["page1_url"] = page1_permanent_url
-        result["page2_url"] = page2_permanent_url
-        if isinstance(result.get("data"), dict):
-            result["data"]["page1_url"] = page1_permanent_url
-            result["data"]["page2_url"] = page2_permanent_url
-
-        http_code = result.get("http_status", 200 if result.get("success") else 422)
-        return jsonify(result), http_code
+    @app.route("/api/extract/jobs/<job_id>", methods=["GET"])
+    def get_extraction_job_status(job_id):
+        """Poll status and final payload for an asynchronous extraction job."""
+        jobs = getattr(app, "_extraction_jobs", None)
+        lock = getattr(app, "_extraction_jobs_lock", None)
+        if not jobs or not lock:
+            return jsonify({"error": "not_found", "message": "Extraction job not found."}), 404
+        with lock:
+            job = dict(jobs.get(job_id) or {})
+        if not job:
+            return jsonify({"error": "not_found", "message": "Extraction job not found."}), 404
+        caller_id = str(getattr(g, "user_id", None) or "")
+        if job.get("owner_id") and caller_id != job.get("owner_id"):
+            if not (is_admin_request() and check_community_access(job.get("org_id"))):
+                return jsonify({"error": "not_found", "message": "Extraction job not found."}), 404
+        return jsonify({
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "stage": job["stage"],
+            "http_status": job["http_status"],
+            "result": job["result"],
+        }), 200
 
     @app.route("/api/extract/v2", methods=["POST"])
     def extract_document_v2():

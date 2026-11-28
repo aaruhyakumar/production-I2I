@@ -1424,9 +1424,11 @@ class RecordService:
 
         elif col_key in ("otoscope_right_ear", "otoscope_left_ear"):
             if any(n in low for n in ("normal", "nad", "wnl", "intact", "clear", "healthy", "tm intact", "intact tm")):
-                if not any(k in low for k in ("wax", "csom", "aom", "dull", "retracted", "perforation", "discharge", "abnormal", "congestion", "infection", "impaction", "cerumen", "fluid")):
+                if not any(k in low for k in ("wax", "csom", "aom", "dull", "retracted", "perforation", "discharge", "abnormal", "congestion", "infection", "impaction", "cerumen", "fluid", "others", "foreign")):
                     return False
-            if any(k in low for k in ("wax", "csom", "aom", "dull", "retracted", "perforation", "discharge", "abnormal", "congestion", "infection", "impaction", "cerumen", "fluid")):
+            if any(k in low for k in ("wax", "csom", "aom", "dull", "retracted", "perforation", "discharge", "abnormal", "congestion", "infection", "impaction", "cerumen", "fluid", "others", "foreign")):
+                return True
+            if low not in ("normal", "nad", "wnl", "intact", "clear", "healthy", "not recorded", "none", "nil", "-", "--"):
                 return True
             return False
 
@@ -1490,16 +1492,23 @@ class RecordService:
             return False
 
         elif col_key == "dental_abnormality":
-            if low in ("none", "nil", "no", "nad", "normal", "healthy"):
+            if low in ("none", "nil", "no", "nad", "normal", "healthy", "not recorded", "-", "--"):
                 return False
-            if any(k in low for k in ("caries", "cavity", "cavities", "malocclusion", "fluorosis", "gingivitis", "tartar", "calculus", "stains", "crowding")):
+            if any(k in low for k in ("caries", "cavity", "cavities", "malocclusion", "fluorosis", "gingivitis", "tartar", "calculus", "stains", "crowding", "mobile", "fractur", "plaque", "others", "abnormal")):
                 return True
-            return False
+            return True
 
         elif col_key == "dental_advice":
             if low in ("none", "nil", "no", "routine hygiene", "brush twice daily", "routine", "healthy"):
                 return False
             if any(k in low for k in ("refer", "dentist", "filling", "extraction", "scaling", "consult", "opd", "treatment", "ortho")):
+                return True
+            return False
+
+        elif col_key == "doctor_advice":
+            if low in ("none", "nil", "no", "routine hygiene", "brush twice daily", "routine", "healthy", "nad", "wnl"):
+                return False
+            if any(k in low for k in ("refer", "specialist", "opd", "consult", "investigate", "sos", "rx", "admit", "medication", "caution")):
                 return True
             return False
 
@@ -1621,6 +1630,7 @@ class RecordService:
             ("dental_status",           "Dental Status",                     14, False),
             ("dental_abnormality",      "Dental Abnormality",                20, False),
             ("dental_advice",           "Dental Advice",                     20, False),
+            ("doctor_advice",           "Doctor's Advice",                   24, False),
             ("specialist_referred_to",  "Specialist Referred To",            20, False),
             ("doctor_name",             "Screening Doctor Name",             22, False),
             ("doctor_signature",        "Doctor Signature",                  16, False),
@@ -1637,6 +1647,11 @@ class RecordService:
 
         def _get_val(rec: Dict[str, Any], *paths: Any) -> str:
             sr = rec.get("structured_record") or {}
+            if isinstance(sr, str):
+                try:
+                    sr = json.loads(sr)
+                except Exception:
+                    sr = {}
             for path in paths:
                 val = None
                 if isinstance(path, (list, tuple)):
@@ -1656,8 +1671,17 @@ class RecordService:
                 if val is not None:
                     if isinstance(val, dict):
                         v = val.get("normalized_value") if val.get("normalized_value") is not None else val.get("value")
-                        if v is not None and str(v).strip():
-                            return str(v).strip()
+                        d = val.get("details") or val.get("relationship") or val.get("specify")
+                        v_str = str(v).strip() if v is not None and str(v).strip() else ""
+                        d_str = str(d).strip() if d is not None and str(d).strip() else ""
+                        if v_str and d_str and d_str.lower() not in v_str.lower():
+                            if v_str.lower() in ("abnormal", "abn", "ab"):
+                                return d_str
+                            return f"{v_str} — {d_str}"
+                        if v_str:
+                            return v_str
+                        if d_str:
+                            return d_str
                     elif isinstance(val, (list, tuple)) and len(val) >= 1:
                         if val[0] is not None and str(val[0]).strip():
                             return str(val[0]).strip()
@@ -1674,9 +1698,9 @@ class RecordService:
             # Build record dictionary mapped to columns
             row_dict = {
                 "record_id": r.get("id") or r.get("record_id") or "",
-                "school_name": _get_val(r, "school_name", ["personal_information", "school_name"], ["personal_information", "institution"], "institution") or (r.get("camp_name") or ""),
+                "school_name": _get_val(r, "school_name", ["personal_information", "school_college_name"], ["personal_information", "school_name"], ["personal_information", "institution"], "institution") or (r.get("camp_name") or ""),
                 "screening_type": _get_val(r, "screening_type", ["personal_information", "screening_type"]) or "School Health Screening",
-                "moc_doc_id": _get_val(r, "moc_doc_id", ["personal_information", "moc_doc_id"]),
+                "moc_doc_id": _get_val(r, "moc_doc_id", ["personal_information", "doc_id"], ["personal_information", "moc_doc_id"]),
                 "admission_id": _get_val(r, "admission_id", ["personal_information", "admission_id"]),
                 "person_name": _get_val(r, "person_name", "full_name", ["personal_information", "person_name"], ["personal_information", "full_name"]),
                 "class_and_section": _get_val(r, "class_and_section", "class_section", ["personal_information", "class_and_section"], ["personal_information", "class_section"]) or f"{_get_val(r, ['personal_information', 'course'], ['personal_information', 'class'])} {_get_val(r, ['personal_information', 'section'])}".strip(),
@@ -1684,50 +1708,51 @@ class RecordService:
                 "age": _get_val(r, "age", "age_years", ["personal_information", "age"]),
                 "gender": _get_val(r, "gender", "sex", ["personal_information", "gender"]),
                 "blood_group": _get_val(r, "blood_group", ["personal_information", "blood_group"]),
-                "parent_name": _get_val(r, "parent_name", "parent_guardian_name", "parent_or_spouse", ["personal_information", "parent_name"], ["personal_information", "parent_or_spouse"]),
+                "parent_name": _get_val(r, "parent_name", "parent_guardian_name", "parent_or_spouse", ["personal_information", "parent_spouse_name"], ["personal_information", "parent_name"], ["personal_information", "parent_or_spouse"]),
                 "mobile_number": _get_val(r, "mobile_number", "mobile", "emergency_contact_phone", ["personal_information", "mobile_number"], ["personal_information", "mobile"]),
                 "email": _get_val(r, "email", ["personal_information", "email"]),
                 "address": _get_val(r, "address", ["personal_information", "address"]),
                 "known_allergies": _get_val(r, "known_allergies", ["medical_history", "known_allergies"], ["medical_history", "allergy"]),
-                "current_medication": _get_val(r, "current_medication", "current_medications", ["medical_history", "current_medication"], ["medical_history", "medications"]),
-                "past_surgery": _get_val(r, "past_surgery", "past_surgeries", ["medical_history", "past_surgery"], ["medical_history", "surgeries"]),
+                "current_medication": _get_val(r, "current_medication", "current_medications", ["medical_history", "current_medication"], ["medical_history", "current_previous_medications"], ["medical_history", "medications"]),
+                "past_surgery": _get_val(r, "past_surgery", "past_surgeries", ["medical_history", "past_surgery"], ["medical_history", "previous_surgery_hospitalization"], ["medical_history", "surgeries"]),
                 "vaccinated_for_age": _get_val(r, "vaccinated_for_age", ["medical_history", "vaccinated_for_age"], "immunization_status"),
                 "behaviour_concerns": _get_val(r, "behaviour_concerns", ["medical_history", "behaviour_concerns"]),
                 "other_medical_issues": _get_val(r, "other_medical_issues", ["medical_history", "other_medical_issues"]),
                 "family_adults_count": _get_val(r, "family_adults_count", ["family_history", "family_adults_count"]),
                 "family_minors_count": _get_val(r, "family_minors_count", ["family_history", "family_minors_count"]),
-                "pediatrician_name": _get_val(r, "pediatrician_name", ["personal_information", "pediatrician_name"], "personal_physician"),
-                "consent_screening": _get_val(r, "consent_screening", ["consent", "consent_screening"]) or ("Yes" if r.get("consent_given") is True else ""),
-                "consent_first_aid": _get_val(r, "consent_first_aid", ["consent", "consent_first_aid"]),
-                "parent_signature": _get_val(r, "parent_signature", ["consent", "parent_signature"]) or ("Present" if r.get("consent_signature") else ""),
-                "exam_date": _get_val(r, "exam_date", "examination_date", ["health_assessment", "exam_date"]),
+                "pediatrician_name": _get_val(r, "pediatrician_name", ["family_history", "pediatrician_name"], ["personal_information", "pediatrician_name"], ["medical_history", "personal_physician"], "personal_physician"),
+                "consent_screening": _get_val(r, "consent_screening", ["consent", "consent_screening"], ["personal_information", "consent_screening"]) or ("Yes" if r.get("consent_given") is True else ""),
+                "consent_first_aid": _get_val(r, "consent_first_aid", ["consent", "consent_first_aid"], ["personal_information", "consent_first_aid"]),
+                "parent_signature": _get_val(r, "parent_signature", ["consent", "parent_signature"], ["personal_information", "signature_present"]) or ("Present" if r.get("consent_signature") else ""),
+                "exam_date": _get_val(r, "exam_date", "examination_date", ["health_assessment", "examination_date"], ["health_assessment", "exam_date"]),
                 "height": _get_val(r, "height", "height_cm", ["vitals", "height_cm"], ["health_assessment", "height_cm"]),
                 "weight": _get_val(r, "weight", "weight_kg", ["vitals", "weight_kg"], ["health_assessment", "weight_kg"]),
-                "waist_circumference": _get_val(r, "waist_circumference", "waist", ["vitals", "waist_circumference"], ["health_assessment", "waist_circumference"]),
-                "bmi": _get_val(r, "bmi", ["paediatric_growth", "bmi"], ["vitals", "bmi"], ["health_assessment", "bmi"]),
+                "waist_circumference": _get_val(r, "waist_circumference", "waist", ["vitals", "waist_circumference"], ["health_assessment", "waist_circumference_cm"], ["health_assessment", "waist_circumference"]),
+                "bmi": _get_val(r, "bmi", ["health_assessment", "bmi"], ["paediatric_growth", "bmi"], ["vitals", "bmi"]),
                 "blood_pressure": _get_val(r, "blood_pressure", "bp", ["vitals", "bp"], ["health_assessment", "blood_pressure_mmhg"]),
-                "pulse": _get_val(r, "pulse", "pulse_bpm", ["vitals", "pulse"], ["health_assessment", "pulse"]),
-                "spinal_caliper_atr": _get_val(r, "spinal_caliper_atr", "atr", ["paediatric_growth", "spinal_caliper_atr"], ["vitals", "spinal_caliper_atr"]),
-                "vital_signs_status": _get_val(r, "vital_signs_status", ["vitals", "vital_signs_status"]),
-                "vital_signs_details": _get_val(r, "vital_signs_details", ["vitals", "vital_signs_details"]),
-                "gait_status": _get_val(r, "gait_status", ["systemic_examination", "gait_status"]),
-                "gait_details": _get_val(r, "gait_details", ["systemic_examination", "gait_details"]),
-                "otoscope_right_ear": _get_val(r, "otoscope_right_ear", "otoscopy_right_ear", ["systemic_examination", "otoscope_right_ear"]),
-                "otoscope_left_ear": _get_val(r, "otoscope_left_ear", "otoscopy_left_ear", ["systemic_examination", "otoscope_left_ear"]),
-                "sys_nose": _get_val(r, "sys_nose", "nose", ["systemic_examination", "sys_nose"], ["systemic_examination", "nose"]),
-                "sys_throat": _get_val(r, "sys_throat", "throat", ["systemic_examination", "sys_throat"], ["systemic_examination", "throat"]),
-                "sys_skin": _get_val(r, "sys_skin", "skin", ["systemic_examination", "sys_skin"], ["systemic_examination", "skin"]),
-                "sys_hair": _get_val(r, "sys_hair", "hair", ["systemic_examination", "sys_hair"], ["systemic_examination", "hair"]),
-                "sys_other_systems": _get_val(r, "sys_other_systems", "other_systems", ["systemic_examination", "sys_other_systems"], "systemic_findings"),
-                "vision_aid_status": _get_val(r, "vision_aid_status", ["vision_assessment", "vision_aid_status"], "vision_category"),
-                "vision_distant_right": _get_val(r, "vision_distant_right", "distant_vision_right", ["vision_assessment", "right_eye"], ["vision", "right_eye"]),
-                "vision_distant_left": _get_val(r, "vision_distant_left", "distant_vision_left", ["vision_assessment", "left_eye"], ["vision", "left_eye"]),
-                "dental_status": _get_val(r, "dental_status", ["dental_assessment", "dental_status"], ["dental", "status"]),
+                "pulse": _get_val(r, "pulse", "pulse_bpm", ["vitals", "pulse"], ["health_assessment", "pulse_bpm"], ["health_assessment", "pulse"]),
+                "spinal_caliper_atr": _get_val(r, "spinal_caliper_atr", "atr", ["paediatric_growth", "spinal_caliper_atr"], ["paediatric_growth", "atr_degrees"], ["health_assessment", "spinal_caliper_atr"], ["health_assessment", "atr_degrees"], ["vitals", "spinal_caliper_atr"]),
+                "vital_signs_status": _get_val(r, "vital_signs_status", ["vitals", "vital_signs_status"], ["health_assessment", "vital_signs_status"]),
+                "vital_signs_details": _get_val(r, "vital_signs_details", ["vitals", "vital_signs_details"], ["health_assessment", "vital_signs_details"]),
+                "gait_status": _get_val(r, "gait_status", ["system_examination", "gait_status"], ["systemic_examination", "gait_status"], ["health_assessment", "gait_status"]),
+                "gait_details": _get_val(r, "gait_details", ["system_examination", "gait_details"], ["systemic_examination", "gait_details"], ["health_assessment", "gait_details"]),
+                "otoscope_right_ear": _get_val(r, "otoscope_right_ear", "otoscopy_right_ear", ["system_examination", "otoscope_right_ear"], ["systemic_examination", "otoscope_right_ear"], ["system_examination", "ear_right"], ["systemic_examination", "ear_right"]),
+                "otoscope_left_ear": _get_val(r, "otoscope_left_ear", "otoscopy_left_ear", ["system_examination", "otoscope_left_ear"], ["systemic_examination", "otoscope_left_ear"], ["system_examination", "ear_left"], ["systemic_examination", "ear_left"]),
+                "sys_nose": _get_val(r, "sys_nose", "nose", ["system_examination", "sys_nose"], ["systemic_examination", "sys_nose"], ["system_examination", "nose"], ["systemic_examination", "nose"]),
+                "sys_throat": _get_val(r, "sys_throat", "throat", ["system_examination", "sys_throat"], ["systemic_examination", "sys_throat"], ["system_examination", "throat"], ["systemic_examination", "throat"]),
+                "sys_skin": _get_val(r, "sys_skin", "skin", ["system_examination", "sys_skin"], ["systemic_examination", "sys_skin"], ["system_examination", "skin"], ["systemic_examination", "skin"]),
+                "sys_hair": _get_val(r, "sys_hair", "hair", ["system_examination", "sys_hair"], ["systemic_examination", "sys_hair"], ["system_examination", "hair"], ["systemic_examination", "hair"]),
+                "sys_other_systems": _get_val(r, "sys_other_systems", "other_systems", ["system_examination", "sys_other_systems"], ["systemic_examination", "sys_other_systems"], ["system_examination", "others"], ["systemic_examination", "others"], "systemic_findings"),
+                "vision_aid_status": _get_val(r, "vision_aid_status", ["vision_assessment", "vision_aid_status"], ["vision", "vision_category"], "vision_category"),
+                "vision_distant_right": _get_val(r, "vision_distant_right", "distant_vision_right", ["vision_assessment", "right_eye"], ["vision", "distant_vision_right"], ["vision", "right_eye"]),
+                "vision_distant_left": _get_val(r, "vision_distant_left", "distant_vision_left", ["vision_assessment", "left_eye"], ["vision", "distant_vision_left"], ["vision", "left_eye"]),
+                "dental_status": _get_val(r, "dental_status", ["dental_assessment", "dental_status"], ["dental", "normal"], ["dental", "status"]),
                 "dental_abnormality": _get_val(r, "dental_abnormality", ["dental_assessment", "dental_abnormality"], ["dental", "abnormality"]),
                 "dental_advice": _get_val(r, "dental_advice", ["dental_assessment", "dental_advice"], ["dental", "advice"]),
-                "specialist_referred_to": _get_val(r, "specialist_referred_to", "referral_specialist", ["referral", "specialist"]),
+                "doctor_advice": _get_val(r, "doctor_advice", ["referral", "doctor_advice"], ["health_assessment", "doctor_advice"]),
+                "specialist_referred_to": _get_val(r, "specialist_referred_to", "referral_specialist", ["referral", "specialist_referred_to"], ["referral", "specialist"], "referral_details"),
                 "doctor_name": _get_val(r, "doctor_name", "screening_doctor", ["health_assessment", "doctor_name"]) or (r.get("scanned_by") or ""),
-                "doctor_signature": _get_val(r, "doctor_signature", ["health_assessment", "doctor_signature"]) or ("Present" if r.get("doctor_signature") else ""),
+                "doctor_signature": _get_val(r, "doctor_signature", ["health_assessment", "doctor_signature"], ["referral", "doctor_signature_present"]) or ("Present" if r.get("doctor_signature") else ""),
                 "status": r.get("status") or "needs_review",
                 "reviewer_notes": r.get("reviewer_notes") or "",
                 "reviewed_by": r.get("reviewed_by") or "",
@@ -1770,8 +1795,8 @@ class RecordService:
             row_dict["sys_throat"] = _clean_ent_val(row_dict.get("sys_throat"))
 
             # 3. Systemic examination: ensure Abdomen & CNS are preserved in sys_other_systems if entered
-            abd_val = _get_val(r, "abdomen", "sys_abdomen", ["systemic_examination", "abdomen"])
-            cns_val = _get_val(r, "cns", "sys_cns", ["systemic_examination", "central_nervous_system"])
+            abd_val = _get_val(r, "abdomen", "sys_abdomen", ["system_examination", "abdomen"], ["systemic_examination", "abdomen"])
+            cns_val = _get_val(r, "cns", "sys_cns", ["system_examination", "central_nervous_system"], ["systemic_examination", "central_nervous_system"])
             if (abd_val or cns_val) and (not row_dict["sys_other_systems"] or row_dict["sys_other_systems"] in ("Normal", "NAD")):
                 sys_parts = []
                 if row_dict["sys_other_systems"]:

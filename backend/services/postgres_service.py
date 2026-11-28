@@ -89,7 +89,7 @@ TABLE_COLUMNS = {
         'vision_distant_right', 'vision_distant_left', 'color_vision',
         'squint_strabismus', 'dental_caries', 'malocclusion', 'oral_hygiene',
         'examination_details', 'referral_specialist', 'referral_reason',
-        'referral_details', 'paediatric_alerts', 'consent_given', 'consent_signature',
+        'referral_details', 'doctor_advice', 'paediatric_alerts', 'consent_given', 'consent_signature',
         'status', 'missing_fields', 'uncertain_fields', 'extraction_notes',
         'structured_record', 'page1_preview', 'page2_preview', 'reviewer_notes',
         'reviewed_by', 'reviewed_at', 'approved_by', 'approved_at', 'scanned_by',
@@ -596,27 +596,72 @@ class PostgresService:
 
     def list_camps_with_stats(self, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
         camps = self.list_camps(community_id)
-        # Fetch records summary to compute live statistics
-        url = f"{self.supabase_url}/rest/v1/records?select=id,camp_id,status"
-        if community_id:
-            url += f"&community_id=eq.{community_id}"
-        r_rec = self._session.get(url, headers=self._headers(), timeout=5)
-        records = r_rec.json() if r_rec.status_code == 200 else []
+        if not camps:
+            return []
 
-        # Count per camp
         counts: Dict[str, Dict[str, int]] = {}
-        for rec in records:
-            cid = rec.get("camp_id")
-            if not cid:
-                continue
-            if cid not in counts:
-                counts[cid] = {"total": 0, "to_check": 0, "reviewed": 0}
-            counts[cid]["total"] += 1
-            st = str(rec.get("status", "")).lower()
-            if st == "needs_review":
-                counts[cid]["to_check"] += 1
-            elif st in ("reviewed", "approved"):
-                counts[cid]["reviewed"] += 1
+        # Fast path: use direct pooled PostgreSQL GROUP BY aggregation if DATABASE_URL pool is active
+        if self._pg_pool is not None:
+            conn = None
+            try:
+                conn = self._pg_pool.getconn()
+                with conn.cursor() as cur:
+                    if community_id:
+                        cur.execute(
+                            """
+                            SELECT camp_id,
+                                   COUNT(*) AS total,
+                                   SUM(CASE WHEN LOWER(status) = 'needs_review' THEN 1 ELSE 0 END) AS to_check,
+                                   SUM(CASE WHEN LOWER(status) IN ('reviewed', 'approved') THEN 1 ELSE 0 END) AS reviewed
+                            FROM records
+                            WHERE community_id = %s
+                            GROUP BY camp_id;
+                            """,
+                            (community_id,),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT camp_id,
+                                   COUNT(*) AS total,
+                                   SUM(CASE WHEN LOWER(status) = 'needs_review' THEN 1 ELSE 0 END) AS to_check,
+                                   SUM(CASE WHEN LOWER(status) IN ('reviewed', 'approved') THEN 1 ELSE 0 END) AS reviewed
+                            FROM records
+                            GROUP BY camp_id;
+                            """
+                        )
+                    for cid, tot, tc, rev in cur.fetchall():
+                        if cid:
+                            counts[str(cid)] = {"total": int(tot or 0), "to_check": int(tc or 0), "reviewed": int(rev or 0)}
+            except Exception as pg_err:
+                logger.debug("PG pool camp stats fallback to PostgREST: %s", pg_err)
+                counts = {}
+            finally:
+                if conn is not None:
+                    self._pg_pool.putconn(conn)
+
+        if not counts:
+            # PostgREST fallback scoped strictly to camp_id + status
+            camp_ids = [str(c.get("id")) for c in camps if c.get("id")]
+            url = f"{self.supabase_url}/rest/v1/records?select=camp_id,status"
+            if community_id:
+                url += f"&community_id=eq.{community_id}"
+            elif camp_ids and len(camp_ids) <= 100:
+                url += f"&camp_id=in.({','.join(camp_ids)})"
+            r_rec = self._session.get(url, headers=self._headers(), timeout=5)
+            records = r_rec.json() if r_rec.status_code == 200 else []
+            for rec in records:
+                cid = rec.get("camp_id")
+                if not cid:
+                    continue
+                if cid not in counts:
+                    counts[cid] = {"total": 0, "to_check": 0, "reviewed": 0}
+                counts[cid]["total"] += 1
+                st = str(rec.get("status", "")).lower()
+                if st == "needs_review":
+                    counts[cid]["to_check"] += 1
+                elif st in ("reviewed", "approved"):
+                    counts[cid]["reviewed"] += 1
 
         enriched = []
         for c in camps:
@@ -1371,165 +1416,33 @@ class PostgresService:
 
     get_record_audit_logs = get_record_audit_log
 
-    def get_camp_analytics(self, camp_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_camp_analytics(self, camp_id: Optional[str] = None, community_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         """Compute aggregate analytics for clinical dashboard from PostgreSQL records."""
         url = (
             f"{self.supabase_url}/rest/v1/records"
-            "?select=status,gender,age,blood_pressure,examination_details,referral_details,extraction_notes,created_at"
+            "?select=status,gender,age,height,weight,blood_pressure,examination_details,"
+            "referral_details,extraction_notes,structured_record,is_paediatric,target_group,created_at"
         )
         if camp_id:
             url += f"&camp_id=eq.{urllib.parse.quote(str(camp_id), safe='')}"
+        elif community_ids:
+            clean_cids = ",".join(urllib.parse.quote(str(c), safe="") for c in community_ids if c)
+            if clean_cids:
+                url += f"&community_id=in.({clean_cids})"
         r = self._session.get(url, headers=self._headers(), timeout=10)
         if r.status_code != 200:
             raise RuntimeError(f"Failed fetching camp analytics ({r.status_code}): {r.text}")
 
         rows = r.json() or []
-        total = len(rows)
-        reviewed = sum(1 for row in rows if row.get("status") == "reviewed")
-        needs_review = sum(1 for row in rows if row.get("status") == "needs_review")
-        failed = sum(1 for row in rows if row.get("status") == "failed")
-
-        gender_map = {"Male": 0, "Female": 0, "Other": 0}
-        age_groups = {"0-18": 0, "19-35": 0, "36-55": 0, "56+": 0}
-        valid_ages: List[int] = []
-
-        bp_classes = {
-            "Normal (<120/80)": 0,
-            "Elevated (120-129/<80)": 0,
-            "Stage 1 (130-139/80-89)": 0,
-            "Stage 2 (>=140/>=90)": 0,
-            "Unspecified": 0
-        }
-        vision_stats = {"normal": 0, "refraction_deficit": 0, "cataract_suspect": 0}
-        dental_stats = {"healthy": 0, "caries_identified": 0}
-        pallor_stats = {"normal": 0, "pallor_positive": 0}
-        referral_counts = {
-            "Cardiology": 0,
-            "Ophthalmology": 0,
-            "Dental": 0,
-            "General Hospital": 0,
-            "No Referral Required": 0
-        }
-        daily_counts: Dict[str, int] = {}
-
-        for row in rows:
-            # Gender distribution
-            g = str(row.get("gender") or "").strip().capitalize()
-            if "Male" in g or g == "M":
-                gender_map["Male"] += 1
-            elif "Female" in g or g == "F":
-                gender_map["Female"] += 1
-            else:
-                gender_map["Other"] += 1
-
-            # Daily volume
-            created = str(row.get("created_at") or "")
-            d_str = created[:10] if len(created) >= 10 else "Recent"
-            daily_counts[d_str] = daily_counts.get(d_str, 0) + 1
-
-            # Age parsing
-            raw_age = str(row.get("age") or "").strip()
-            num_match = re.search(r"\d+", raw_age)
-            if num_match:
-                age_val = int(num_match.group(0))
-                valid_ages.append(age_val)
-                if age_val <= 18:
-                    age_groups["0-18"] += 1
-                elif age_val <= 35:
-                    age_groups["19-35"] += 1
-                elif age_val <= 55:
-                    age_groups["36-55"] += 1
-                else:
-                    age_groups["56+"] += 1
-
-            # BP classification
-            bp_str = str(row.get("blood_pressure") or "").strip()
-            classified = False
-            if "/" in bp_str:
-                parts = bp_str.split("/")
-                sys_m = re.search(r"\d+", parts[0])
-                dia_m = re.search(r"\d+", parts[1])
-                if sys_m and dia_m:
-                    sys_val = int(sys_m.group(0))
-                    dia_val = int(dia_m.group(0))
-                    if sys_val >= 140 or dia_val >= 90:
-                        bp_classes["Stage 2 (>=140/>=90)"] += 1
-                    elif sys_val >= 130 or dia_val >= 80:
-                        bp_classes["Stage 1 (130-139/80-89)"] += 1
-                    elif sys_val >= 120 and dia_val < 80:
-                        bp_classes["Elevated (120-129/<80)"] += 1
-                    else:
-                        bp_classes["Normal (<120/80)"] += 1
-                    classified = True
-            if not classified:
-                bp_classes["Unspecified"] += 1
-
-            # Vision, Dental, Pallor & Referral indicators
-            exam_text = (str(row.get("examination_details") or "") + " " + str(row.get("extraction_notes") or "")).lower()
-            ref_text = str(row.get("referral_details") or "").lower()
-
-            if "cataract" in exam_text or "cataract" in ref_text:
-                vision_stats["cataract_suspect"] += 1
-            elif any(w in exam_text or w in ref_text for w in ["vision", "eye", "blur", "refraction", "spectacles", "glasses"]):
-                vision_stats["refraction_deficit"] += 1
-            else:
-                vision_stats["normal"] += 1
-
-            if any(w in exam_text or w in ref_text for w in ["dental", "caries", "teeth", "tooth", "cavity", "gum", "periodont"]):
-                dental_stats["caries_identified"] += 1
-            else:
-                dental_stats["healthy"] += 1
-
-            if any(w in exam_text for w in ["pallor", "pale", "anemia", "anemic", "hb low"]):
-                pallor_stats["pallor_positive"] += 1
-            else:
-                pallor_stats["normal"] += 1
-
-            if any(w in ref_text for w in ["cardio", "heart", "ecg"]):
-                referral_counts["Cardiology"] += 1
-            elif any(w in ref_text for w in ["eye", "ophthalm", "vision", "cataract"]):
-                referral_counts["Ophthalmology"] += 1
-            elif any(w in ref_text for w in ["dental", "tooth", "teeth"]):
-                referral_counts["Dental"] += 1
-            elif ref_text and len(ref_text) > 3 and "no referral" not in ref_text:
-                referral_counts["General Hospital"] += 1
-            else:
-                referral_counts["No Referral Required"] += 1
-
-        avg_age = round(sum(valid_ages) / len(valid_ages), 1) if valid_ages else 0.0
-        review_rate = round((reviewed / total * 100), 1) if total > 0 else 0.0
-        abnormal_bp = bp_classes["Stage 1 (130-139/80-89)"] + bp_classes["Stage 2 (>=140/>=90)"]
-        sorted_daily = [{"date": k, "count": v} for k, v in sorted(daily_counts.items())]
-
-        return {
-            "camp_id": camp_id,
-            "total_patients": total,
-            "reviewed": reviewed,
-            "needs_review": needs_review,
-            "failed": failed,
-            "review_rate_pct": review_rate,
-            "avg_age": avg_age,
-            "average_age": avg_age,
-            "abnormal_bp_count": abnormal_bp,
-            "gender_distribution": gender_map,
-            "age_distribution": age_groups,
-            "bp_classification": bp_classes,
-            "bp_distribution": bp_classes,
-            "vision_screening": vision_stats,
-            "vision_stats": vision_stats,
-            "dental_screening": dental_stats,
-            "dental_stats": dental_stats,
-            "pallor_indicators": pallor_stats,
-            "pallor_stats": pallor_stats,
-            "referral_breakdown": referral_counts,
-            "referral_distribution": referral_counts,
-            "triage_distribution": {
-                "reviewed": reviewed,
-                "needs_review": needs_review,
-                "failed": failed
-            },
-            "daily_volume": sorted_daily
-        }
+        from backend.services.analytics_service import compute_camp_analytics_from_rows
+        res = compute_camp_analytics_from_rows(rows, camp_id=camp_id)
+        res["average_age"] = res["avg_age"]
+        res["bp_distribution"] = res["bp_classification"]
+        res["vision_stats"] = res["vision_screening"]
+        res["dental_stats"] = res["dental_screening"]
+        res["pallor_stats"] = res["pallor_indicators"]
+        res["referral_distribution"] = res["referral_breakdown"]
+        return res
 
     def delete_record(self, record_id: str) -> bool:
         existing = self.get_record_by_id(record_id)

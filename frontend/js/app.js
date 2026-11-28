@@ -3,8 +3,8 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl } from './api.js?v=20261119_v11';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK } from './scanner.js?v=20261116_bug07';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261128_v13';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261116_bug07';
 import { realtimeManager } from './realtime.js?v=20261125_rt_fix';
 
 
@@ -33,7 +33,7 @@ const state = {
   recordsFilter: 'all',    // 'all' | 'needs_review' | 'reviewed' | 'high_risk'
   searchQuery: '',
   isExpandedView: false,
-  doctorName: localStorage.getItem('clinic_doctor_name') || 'Attending Physician',
+  doctorName: localStorage.getItem('clinic_doctor_name') || 'Camp Admin',
   lastQuality: null,
   qualityBypassed: false,
   qualityWarningsBypassed: [],
@@ -138,6 +138,18 @@ let scanner = null;
 export function go(screenId, isBack = false) {
   if (!screenId) return;
 
+  if (screenId === 'register') {
+    toast('Admin self-signup is coming soon. Invite-only access for now.');
+    screenId = 'login';
+  }
+
+  // Enforce strict role separation on Admin-only screens
+  const roleNow = getCurrentUserRole();
+  if (roleNow === 'worker' && (screenId === 'analytics' || screenId === 'export')) {
+    toast('Analytics and Excel export are only available to Admins.', true);
+    screenId = 'home';
+  }
+
   // In React Native bare Android, 'scan' screen (webcam) is superseded by native ML Kit scanner
   if (Boolean(window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') && screenId === 'scan') {
     if (state.pageBlobs && (state.pageBlobs[0] || state.pageBlobs[1])) {
@@ -157,6 +169,11 @@ export function go(screenId, isBack = false) {
   }
 
   state.currentScreen = screenId;
+
+  // Apply role-based visibility synchronously before revealing the screen
+  if (screenId === 'home' || screenId === 'records' || screenId === 'review' || screenId === 'settings') {
+    applyRoleBasedUI();
+  }
 
   // Toggle screens strictly
   document.querySelectorAll('.scr').forEach(s => {
@@ -215,7 +232,7 @@ export function goBack() {
     state.reviewDirty = false;
   }
   if ((state.currentScreen === 'review' || state.screen === 'review') && state.activeRecord?.id) {
-    api.unlockRecord(state.activeRecord.id, state.doctorName || 'Attending Physician').catch(() => { });
+    api.unlockRecord(state.activeRecord.id, state.doctorName || 'Camp Admin').catch(() => { });
   }
   if (state.screenHistory && state.screenHistory.length > 0) {
     const prev = state.screenHistory.pop();
@@ -270,6 +287,100 @@ export function toast(message, isError = false) {
 // Flow A: Email Authentication
 // --------------------------------------------------------------------------
 
+let currentLoginRole = 'community_admin';
+
+export function setLoginRole(role) {
+  currentLoginRole = role === 'worker' ? 'worker' : 'community_admin';
+  const docBtn = $('login-role-btn-doctor');
+  const wrkBtn = $('login-role-btn-worker');
+  const emailForm = $('auth-form-email');
+  const workerForm = $('auth-form-worker-code');
+  const docFooter = $('login-doctor-footer');
+  const wrkFooter = $('login-worker-footer');
+  const demoBtn = $('login-demo-btn');
+  const errEl = $('login-error');
+  const wrkErrEl = $('worker-login-error');
+
+  if (docBtn) docBtn.classList.toggle('active', currentLoginRole === 'community_admin');
+  if (wrkBtn) wrkBtn.classList.toggle('active', currentLoginRole === 'worker');
+  if (emailForm) emailForm.style.display = currentLoginRole === 'community_admin' ? 'block' : 'none';
+  if (workerForm) workerForm.style.display = currentLoginRole === 'worker' ? 'block' : 'none';
+  if (docFooter) docFooter.style.display = currentLoginRole === 'community_admin' ? 'block' : 'none';
+  if (wrkFooter) wrkFooter.style.display = currentLoginRole === 'worker' ? 'block' : 'none';
+  if (demoBtn) demoBtn.style.display = (currentLoginRole === 'community_admin' && isDemoMode()) ? 'flex' : 'none';
+  if (errEl) errEl.textContent = '';
+  if (wrkErrEl) wrkErrEl.textContent = '';
+}
+
+export async function workerJoinLogin() {
+  const code = ($('worker-login-code')?.value || '').trim().toUpperCase();
+  const workerName = ($('worker-login-name')?.value || '').trim() || 'Field Worker';
+  const errEl = $('worker-login-error');
+  const submitBtn = $('worker-login-submit-btn');
+
+  if (!code) {
+    if (errEl) errEl.textContent = 'Please enter the Camp Join Code (e.g. CAMP-XXXXXX).';
+    return;
+  }
+  if (errEl) errEl.textContent = '';
+
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Joining Camp...';
+  }
+
+  localStorage.removeItem('auth_token');
+  localStorage.removeItem('supabase_access_token');
+  localStorage.removeItem('refresh_token');
+
+  try {
+    const res = await api.workerJoin(code, workerName);
+    const token = res?.token || res?.access_token;
+    if (!res || !token || res.success === false) {
+      throw new Error(res?.error || 'Could not join camp with that code.');
+    }
+
+    localStorage.setItem('auth_token', token);
+    state.user = res.user || null;
+    state.doctorProfile = res.doctor || null;
+    state.role = 'user';
+    state.userRole = 'worker';
+    state.doctorName = res.user?.full_name || workerName;
+    if (Array.isArray(res.assigned_camps) && res.assigned_camps.length > 0) {
+      state.camps = res.assigned_camps;
+    } else if (res.camp) {
+      state.camps = [res.camp];
+    }
+    if (res.camp?.id) {
+      state.selectedCampId = res.camp.id;
+    }
+
+    localStorage.setItem('clinic_community_role', 'worker');
+    localStorage.setItem('clinic_doctor_name', state.doctorName);
+    localStorage.setItem('clinic_doctor_email', res.user?.email || '');
+    if (res.community?.id) localStorage.setItem('clinic_community_id', res.community.id);
+    if (res.community?.name || res.camp?.name) {
+      localStorage.setItem('clinic_community_name', res.camp?.name || res.community?.name || 'Camp');
+    }
+    if (res.camp?.camp_code || code) {
+      localStorage.setItem('clinic_community_code', res.camp?.camp_code || code);
+    }
+
+    updateDoctorDisplays();
+    go('home');
+    toast(`Joined ${res.camp?.name || 'camp'} as ${state.doctorName}`);
+  } catch (e) {
+    const msg = e?.data?.error || e?.message || 'Invalid Camp Join Code.';
+    if (errEl) errEl.textContent = msg;
+    toast(msg, true);
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Join Camp & Start Scanning';
+    }
+  }
+}
+
 export async function login() {
   const email = $('login-email')?.value.trim() || '';
   const password = $('login-password')?.value || '';
@@ -305,7 +416,7 @@ export async function login() {
   state.role = 'doctor';
 
   try {
-    const res = await api.login({ email, password });
+    const res = await api.login({ email, password, expected_role: currentLoginRole });
     const token = res?.token || res?.access_token;
     if (!res || !token || res.success === false) {
       const failMsg = res?.error || (res?.detail ? (typeof res.detail === 'string' ? res.detail : JSON.stringify(res.detail)) : 'Login failed. No access token received.');
@@ -327,18 +438,33 @@ export async function login() {
     state.user = res.user || null;
     state.doctorProfile = res.doctor || null;
     state.role = rawAccountType;
+    const resolvedRole = (res.user?.role || res.doctor?.community_role || '').toLowerCase();
+    state.userRole = (resolvedRole === 'community_admin' || resolvedRole === 'worker') ? resolvedRole : null;
+    if (state.userRole) {
+      localStorage.setItem('clinic_community_role', state.userRole);
+    } else {
+      localStorage.removeItem('clinic_community_role');
+    }
     state.doctorName = res.user?.full_name || res.doctor?.full_name || res.user?.email || email;
     localStorage.setItem('clinic_doctor_name', state.doctorName);
     localStorage.setItem('clinic_doctor_email', res.user?.email || email);
 
     if (res.community) {
-      localStorage.setItem('clinic_community_code', res.community.code);
-      localStorage.setItem('clinic_community_name', res.community.name || res.community.code);
+      if (res.community.id) localStorage.setItem('clinic_community_id', res.community.id);
+      if (res.community.code) localStorage.setItem('clinic_community_code', res.community.code);
+      localStorage.setItem('clinic_community_name', res.community.name || res.community.code || 'Community');
     }
 
     updateDoctorDisplays();
     go('home');
     toast(`Signed in as ${state.doctorName}`);
+
+    // If a Field Worker has no joined camps yet, prompt immediately for their Camp Code
+    if (state.userRole === 'worker' && Array.isArray(res.assigned_camps) && res.assigned_camps.length === 0) {
+      setTimeout(() => {
+        openWorkerJoinCampModal();
+      }, 350);
+    }
 
     // Resume/retry any queued offline scans using the fresh authenticated token
     try {
@@ -357,12 +483,15 @@ export async function login() {
     localStorage.removeItem('clinic_doctor_email');
     localStorage.removeItem('clinic_community_code');
     localStorage.removeItem('clinic_community_name');
+    localStorage.removeItem('clinic_community_id');
+    localStorage.removeItem('clinic_community_role');
     if (window.supabaseClient?.auth) {
-    try {
+      try {
         window.supabaseClient.auth.signOut().catch(() => { });
       } catch (_) { }
     }
     state.user = null;
+    state.userRole = null;
     state.doctorName = '';
     state.doctorProfile = null;
     state.role = 'doctor';
@@ -502,7 +631,7 @@ export async function handleResetPasswordSubmit(event) {
 }
 
 export function promptSignUp() {
-  toast('Please contact your Clinic Systems Administrator for medical onboarding credentials.');
+  toast('Admin self-signup is coming soon. Invite-only access for now.');
 }
 
 // --------------------------------------------------------------------------
@@ -515,7 +644,8 @@ export function setRegisterAccountType(type) {
   currentRegisterAccountType = type === 'user' ? 'user' : 'doctor';
   const docBtn = $('reg-type-btn-doctor');
   const userBtn = $('reg-type-btn-user');
-  const specGroup = $('reg-group-specialization');
+  const docAccessGroup = $('reg-group-doctor-access');
+  const campCodeGroup = $('reg-group-camp-code');
   const submitBtn = $('reg-submit-btn');
   const errEl = $('reg-error');
 
@@ -524,15 +654,17 @@ export function setRegisterAccountType(type) {
   if (currentRegisterAccountType === 'doctor') {
     if (docBtn) docBtn.classList.add('active');
     if (userBtn) userBtn.classList.remove('active');
-    if (specGroup) specGroup.style.display = 'block';
-    if (submitBtn) submitBtn.textContent = 'Create Doctor Account';
+    if (docAccessGroup) docAccessGroup.style.display = 'block';
+    if (campCodeGroup) campCodeGroup.style.display = 'none';
+    if (submitBtn) submitBtn.textContent = 'Create Admin Account';
     const nameInput = $('reg-full-name');
-    if (nameInput) nameInput.placeholder = 'Dr. Priya Sharma';
+    if (nameInput) nameInput.placeholder = 'Alex Morgan';
   } else {
     if (docBtn) docBtn.classList.remove('active');
     if (userBtn) userBtn.classList.add('active');
-    if (specGroup) specGroup.style.display = 'none';
-    if (submitBtn) submitBtn.textContent = 'Create User Account';
+    if (docAccessGroup) docAccessGroup.style.display = 'none';
+    if (campCodeGroup) campCodeGroup.style.display = 'block';
+    if (submitBtn) submitBtn.textContent = 'Create Field Worker Account';
     const nameInput = $('reg-full-name');
     if (nameInput) nameInput.placeholder = 'Alex Field';
   }
@@ -546,7 +678,8 @@ export async function register() {
   const email = $('reg-email')?.value.trim() || '';
   const password = $('reg-password')?.value || '';
   const confirmPassword = $('reg-confirm-password')?.value || '';
-  const specialization = $('reg-specialization')?.value.trim() || '';
+  const doctorAccessCode = $('reg-doctor-access-code')?.value.trim() || '';
+  const campCode = ($('reg-camp-code')?.value.trim() || '').toUpperCase();
   const accountType = currentRegisterAccountType;
 
   // Validation
@@ -566,8 +699,8 @@ export async function register() {
     if (errEl) errEl.textContent = 'Passwords do not match.';
     return;
   }
-  if (accountType === 'doctor' && !specialization) {
-    if (errEl) errEl.textContent = 'Doctor specialization is required.';
+  if (accountType === 'doctor' && !doctorAccessCode) {
+    if (errEl) errEl.textContent = 'Admin Access Code is required. Ask your organization lead.';
     return;
   }
 
@@ -577,16 +710,19 @@ export async function register() {
     submitBtn.textContent = 'Creating Account...';
   }
 
-  // Construct payload explicitly: no community_code or authorization metadata
   const payload = {
     full_name: fullName,
     email: email.toLowerCase(),
     password: password,
+    role: accountType === 'doctor' ? 'community_admin' : 'worker',
     account_type: accountType
   };
 
   if (accountType === 'doctor') {
-    payload.specialization = specialization || 'General Physician';
+    payload.doctor_access_code = doctorAccessCode;
+    payload.specialization = 'Camp Administrator';
+  } else if (campCode) {
+    payload.camp_code = campCode;
   }
 
   try {
@@ -637,6 +773,10 @@ export async function register() {
       msg = 'Full Name is required.';
     } else if (code === 'WEAK_PASSWORD') {
       msg = 'Password must be at least 6 characters.';
+    } else if (code === 'DOCTOR_ACCESS_REQUIRED') {
+      msg = 'Invalid or missing Admin Access Code. Only authorized administrators can create Admin accounts.';
+    } else if (code === 'CAMP_NOT_FOUND' || code === 'CAMP_ARCHIVED') {
+      msg = backendErr || 'Camp code is invalid or archived.';
     } else if (code === 'INVALID_ACCOUNT_TYPE') {
       msg = 'Invalid account type selected.';
     } else if (code === 'PROFILE_SYNC_FAILED') {
@@ -654,7 +794,7 @@ export async function register() {
   } finally {
     if (submitBtn) {
       submitBtn.disabled = false;
-      submitBtn.textContent = accountType === 'doctor' ? 'Create Doctor Account' : 'Create User Account';
+      submitBtn.textContent = accountType === 'doctor' ? 'Create Admin Account' : 'Create Field Worker Account';
     }
   }
 }
@@ -671,15 +811,17 @@ export function logout() {
   localStorage.removeItem('clinic_community_code');
   localStorage.removeItem('clinic_community_name');
   localStorage.removeItem('clinic_community_id');
+  localStorage.removeItem('clinic_community_role');
   if (window.supabaseClient?.auth) {
     try {
       window.supabaseClient.auth.signOut().catch(() => { });
     } catch (_) { }
   }
   state.user = null;
+  state.userRole = null;
   state.selectedCampId = null;
   state.doctorProfile = null;
-  state.doctorName = 'Physician';
+  state.doctorName = 'Admin';
   state.role = 'doctor';
   updateDoctorDisplays();
   go('login');
@@ -703,15 +845,19 @@ export async function loginDemo() {
     toast('Demo login failed: ' + (e.message || 'Server error'), true);
     return;
   }
-  state.doctorName = 'Dr. Priya (Demo)';
+  state.doctorName = 'Admin Demo';
+  state.userRole = 'community_admin';
+  state.user = { id: 'doc_demo', full_name: state.doctorName, email: 'demo@clinic.camp', role: 'community_admin', account_type: 'doctor' };
   localStorage.setItem('clinic_doctor_name', state.doctorName);
   localStorage.setItem('clinic_doctor_phone', '+91 98765 43210');
   localStorage.setItem('clinic_doctor_pin', '1234');
-  localStorage.setItem('clinic_community_code', 'CAMP-2026');
-  localStorage.setItem('clinic_community_name', 'Rotary Community Health Outreach');
+  localStorage.setItem('clinic_community_id', 'comm_default');
+  localStorage.setItem('clinic_community_code', 'HEALTH-2026');
+  localStorage.setItem('clinic_community_name', 'Apollo Rural Outreach Mission');
+  localStorage.setItem('clinic_community_role', 'community_admin');
   updateDoctorDisplays();
   go('home');
-  toast('Signed in as Dr. Priya (Demo Station)');
+  toast('Signed in as Admin Demo');
 
   // Resume/retry any queued offline scans using the fresh authenticated token
   try {
@@ -756,7 +902,7 @@ export async function loadUserMemberships() {
       state.activeCommunity = activeMem;
       if ($('comm-active-name')) $('comm-active-name').textContent = activeMem.name || activeMem.community_name || 'Community';
       if ($('comm-active-code')) $('comm-active-code').textContent = activeMem.code || activeMem.community_code || '';
-      if ($('comm-active-role')) $('comm-active-role').textContent = (activeMem.role === 'community_admin' || activeMem.role === 'admin') ? 'Community Admin' : (activeMem.role === 'doctor' ? 'Doctor' : 'User');
+      if ($('comm-active-role')) $('comm-active-role').textContent = (activeMem.role === 'community_admin' || activeMem.role === 'admin' || activeMem.role === 'doctor') ? 'Admin' : 'Field Worker';
     } else {
       const firstActive = memberships.find(m => m.status === 'active');
       if (firstActive) {
@@ -766,7 +912,7 @@ export async function loadUserMemberships() {
         state.activeCommunity = firstActive;
         if ($('comm-active-name')) $('comm-active-name').textContent = firstActive.name || firstActive.community_name || 'Community';
         if ($('comm-active-code')) $('comm-active-code').textContent = firstActive.code || firstActive.community_code || '';
-        if ($('comm-active-role')) $('comm-active-role').textContent = (firstActive.role === 'community_admin' || firstActive.role === 'admin') ? 'Community Admin' : (firstActive.role === 'doctor' ? 'Doctor' : 'User');
+        if ($('comm-active-role')) $('comm-active-role').textContent = (firstActive.role === 'community_admin' || firstActive.role === 'admin' || firstActive.role === 'doctor') ? 'Admin' : 'Field Worker';
       } else {
         state.activeCommunity = null;
       }
@@ -788,12 +934,14 @@ export function getSavedMemberships() {
   } catch (_) { }
   const activeCode = localStorage.getItem('clinic_community_code');
   const activeName = localStorage.getItem('clinic_community_name');
-  if (activeCode) {
+  const activeId = localStorage.getItem('clinic_community_id');
+  if (activeCode || activeName) {
     return [{
-      id: activeCode,
+      id: activeId || activeCode,
+      community_id: activeId || activeCode,
       name: activeName || 'Active Community',
-      code: activeCode,
-      role: state.role || 'doctor',
+      code: activeCode || '',
+      role: state.role || getCurrentUserRole() || 'community_admin',
       status: 'active'
     }];
   }
@@ -831,9 +979,14 @@ export async function openCommunityModal() {
     if (verifyGate) verifyGate.style.display = 'none';
     if (body) body.style.display = 'block';
 
-    const activeName = localStorage.getItem('clinic_community_name') || 'No Active Workspace';
-    const activeCode = localStorage.getItem('clinic_community_code') || 'None';
-    const roleLabel = (state.role === 'community_admin' || getCurrentUserRole() === 'community_admin') ? 'Community Admin' : 'Worker';
+    const prof = state.doctorProfile || {};
+    const activeName = prof.community_name || localStorage.getItem('clinic_community_name') || 'Primary Healthcare Outreach';
+    const activeCode = prof.community_code || localStorage.getItem('clinic_community_code') || 'HEALTH-2026';
+    const activeCommId = prof.community_id || localStorage.getItem('clinic_community_id') || '';
+    if (activeCommId) localStorage.setItem('clinic_community_id', activeCommId);
+    if (activeCode) localStorage.setItem('clinic_community_code', activeCode);
+    if (activeName) localStorage.setItem('clinic_community_name', activeName);
+    const roleLabel = (state.role === 'community_admin' || getCurrentUserRole() === 'community_admin') ? 'Admin' : 'Field Worker';
 
     if ($('comm-active-name')) $('comm-active-name').textContent = activeName;
     if ($('comm-active-code')) $('comm-active-code').textContent = activeCode;
@@ -841,12 +994,13 @@ export async function openCommunityModal() {
 
     if ($('comm-create-doc-info')) {
       const email = state.user?.email || localStorage.getItem('clinic_doctor_email') || 'verified account';
-      $('comm-create-doc-info').textContent = `${state.doctorName || 'Doctor'} (${email})`;
+      $('comm-create-doc-info').textContent = `${state.doctorName || 'Admin'} (${email})`;
     }
 
     await loadUserMemberships();
     renderCommunityMemberships();
-    switchCommunityTab('join');
+    toggleWorkspaceJoinDrawer(false);
+    switchCommunityTab('workspaces');
   }
 
   modal.classList.add('on');
@@ -856,17 +1010,46 @@ export function closeCommunityModal() {
   const modal = $('community-modal');
   if (modal) modal.classList.remove('on');
   declineCommunityInvite();
+  if (state.currentScreen === 'settings') {
+    renderSettings().catch(() => { });
+  }
+}
+
+export function copyTextValue(val, label = 'Code') {
+  const txt = String(val || '').trim();
+  if (!txt) {
+    toast('Nothing to copy.', true);
+    return;
+  }
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(txt).then(() => toast(`${label} copied: ${txt}`)).catch(() => toast(`${label}: ${txt}`));
+  } else {
+    toast(`${label}: ${txt}`);
+  }
+}
+
+export function toggleWorkspaceJoinDrawer(forceState) {
+  const panel = $('comm-panel-join');
+  const btn = $('comm-toggle-join-btn');
+  if (!panel) return;
+  const show = forceState !== undefined ? Boolean(forceState) : (panel.style.display === 'none' || !panel.style.display);
+  panel.style.display = show ? 'block' : 'none';
+  if (btn) btn.style.display = show ? 'none' : 'block';
 }
 
 export function switchCommunityTab(tab) {
-  const joinBtn = $('comm-tab-btn-join');
+  if (tab === 'join') {
+    tab = 'workspaces';
+    toggleWorkspaceJoinDrawer(true);
+  }
+  const wsBtn = $('comm-tab-btn-workspaces');
   const createBtn = $('comm-tab-btn-create');
-  const joinPanel = $('comm-panel-join');
+  const wsPanel = $('comm-panel-workspaces');
   const createPanel = $('comm-panel-create');
 
-  if (joinBtn) joinBtn.classList.toggle('active', tab === 'join');
+  if (wsBtn) wsBtn.classList.toggle('active', tab === 'workspaces');
   if (createBtn) createBtn.classList.toggle('active', tab === 'create');
-  if (joinPanel) joinPanel.style.display = (tab === 'join') ? 'block' : 'none';
+  if (wsPanel) wsPanel.style.display = (tab === 'workspaces') ? 'block' : 'none';
   if (createPanel) createPanel.style.display = (tab === 'create') ? 'block' : 'none';
 
   if (tab === 'create') {
@@ -1071,8 +1254,8 @@ export async function createCommunity() {
   }
   if (err) err.textContent = '';
 
-  const creatorName = state.doctorName || 'Doctor';
-  const email = state.user?.email || localStorage.getItem('clinic_doctor_email') || 'doctor@hospital.org';
+  const creatorName = state.doctorName || 'Admin';
+  const email = state.user?.email || localStorage.getItem('clinic_doctor_email') || 'admin@organization.org';
 
   if (submitBtn) {
     submitBtn.disabled = true;
@@ -1111,10 +1294,13 @@ export async function createCommunity() {
 
       if ($('comm-active-name')) $('comm-active-name').textContent = commName;
       if ($('comm-active-code')) $('comm-active-code').textContent = commCode;
-      if ($('comm-active-role')) $('comm-active-role').textContent = 'Community Admin';
+      if ($('comm-active-role')) $('comm-active-role').textContent = 'Admin';
+      if ($('settings-hub-title')) $('settings-hub-title').textContent = commName;
+      if ($('settings-hub-code-sub')) $('settings-hub-code-sub').textContent = `Community Code: ${commCode}`;
+      if ($('settings-community-name')) $('settings-community-name').textContent = commName;
 
       renderCommunityMemberships();
-      switchCommunityTab('join');
+      switchCommunityTab('workspaces');
     } else {
       throw new Error(res?.message || res?.error || 'Failed to create community.');
     }
@@ -1124,7 +1310,7 @@ export async function createCommunity() {
   } finally {
     if (submitBtn) {
       submitBtn.disabled = false;
-      submitBtn.textContent = 'Create Community Workspace';
+      submitBtn.textContent = 'Create Organization Workspace';
     }
   }
 }
@@ -1138,7 +1324,7 @@ export function renderCommunityMemberships() {
   const memberships = getSavedMemberships();
 
   if (memberships.length === 0) {
-    container.innerHTML = '<div style="font-size:12px;color:var(--mute);padding:6px 0;">No joined workspaces yet. Enter an invite code below.</div>';
+    container.innerHTML = '<div style="font-size:12.5px;color:#64748B;padding:14px;text-align:center;">No organizations linked yet. Create one in + New Workspace.</div>';
     return;
   }
 
@@ -1149,27 +1335,30 @@ export function renderCommunityMemberships() {
     const isActive = (currentActiveId && commId === currentActiveId) || (currentActiveCode && commCode === currentActiveCode);
     const isPending = m.status === 'pending';
     const isRejected = m.status === 'rejected';
-    const roleLabel = (m.role === 'community_admin' || m.role === 'admin') ? 'Community Admin' : (m.role === 'doctor' ? 'Doctor' : 'User');
+    const roleLabel = (m.role === 'community_admin' || m.role === 'admin' || m.role === 'doctor') ? 'Admin' : 'Field Worker';
     const escapedName = escapeHtml(commName).replace(/"/g, '&quot;');
     const escapedCode = escapeHtml(commCode).replace(/"/g, '&quot;');
     const escapedId = escapeHtml(commId).replace(/"/g, '&quot;');
 
     let actionBtnHtml = '';
     if (isPending) {
-      actionBtnHtml = `<span class="tag" style="background:#FEF3C7;color:#92400E;font-size:10px;padding:3px 8px;">Pending Review</span>`;
+      actionBtnHtml = `<span style="background:#FEF3C7;color:#92400E;font-size:11px;font-weight:600;padding:3px 9px;border-radius:99px;">Pending</span>`;
     } else if (isRejected) {
-      actionBtnHtml = `<span class="tag" style="background:#FEE2E2;color:#991B1B;font-size:10px;padding:3px 8px;">Rejected</span>`;
+      actionBtnHtml = `<span style="background:#FEE2E2;color:#991B1B;font-size:11px;font-weight:600;padding:3px 9px;border-radius:99px;">Declined</span>`;
     } else if (isActive) {
-      actionBtnHtml = `<span class="tag" style="background:#DCFCE7;color:#15803D;font-size:10px;padding:3px 8px;">Current</span>`;
+      actionBtnHtml = `<span style="background:#ECFDF5;color:#059669;font-size:11px;font-weight:700;padding:3px 9px;border-radius:99px;">✓ Current</span>`;
     } else {
-      actionBtnHtml = `<button type="button" class="btn ghost" style="width:auto;padding:3px 10px;font-size:11px;border-color:#CBD5E1;" onclick="window.app.switchActiveCommunity('${escapedId}', '${escapedName}', '${escapedCode}')">Switch</button>`;
+      actionBtnHtml = `<button type="button" class="ios-chip-btn primary" onclick="window.app.switchActiveCommunity('${escapedId}', '${escapedName}', '${escapedCode}')">Switch</button>`;
     }
 
     return `
-      <div style="background:#fff;border:1px solid #E2E8F0;border-radius:10px;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <div style="min-width:0;flex:1;">
-          <b style="font-size:13px;color:var(--ink);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapedName}</b>
-          <small style="font-size:11px;color:var(--mute);">${commCode ? `Code: <code>${escapedCode}</code> · ` : ''}Role: ${roleLabel}</small>
+      <div class="ios-row" style="cursor:default;padding:12px 14px;">
+        <div class="ios-glyph" style="background:${isActive ? '#FDF2F8' : '#F1F5F9'};color:${isActive ? '#D81B60' : '#64748B'};font-weight:700;font-size:13px;">
+          ${escapeHtml(commName.charAt(0).toUpperCase())}
+        </div>
+        <div class="ios-row-body">
+          <span class="ios-row-title">${escapedName}</span>
+          <span class="ios-row-sub">${commCode ? `${escapedCode} · ` : ''}${roleLabel}</span>
         </div>
         ${actionBtnHtml}
       </div>
@@ -1214,7 +1403,7 @@ export async function switchActiveCommunity(communityId, name, code = null) {
   updateDoctorDisplays();
   if ($('comm-active-name')) $('comm-active-name').textContent = activeName;
   if ($('comm-active-code')) $('comm-active-code').textContent = activeCode;
-  if ($('comm-active-role')) $('comm-active-role').textContent = validMem.role === 'community_admin' || validMem.role === 'admin' ? 'Community Admin' : (validMem.role === 'doctor' ? 'Doctor' : 'User');
+  if ($('comm-active-role')) $('comm-active-role').textContent = (validMem.role === 'community_admin' || validMem.role === 'admin' || validMem.role === 'doctor') ? 'Admin' : 'Field Worker';
 
   renderCommunityMemberships();
   toast(`Switched workspace to ${activeName}`);
@@ -1235,7 +1424,7 @@ let sessionIdleTimer = null;
 export function triggerSessionTimeout() {
   const modal = $('session-expired-modal');
   const docLabel = $('session-doctor-label');
-  if (docLabel) docLabel.textContent = state.doctorName || 'Attending Physician';
+  if (docLabel) docLabel.textContent = state.doctorName || 'Camp Admin';
   if (modal) modal.classList.add('on');
 
   // Clear pin inputs and focus first box
@@ -1365,9 +1554,9 @@ function updateDoctorDisplays() {
   const sEmail = $('settings-doctor-email');
   const sAv = $('settings-doctor-av');
 
-  const doc = state.doctorName || localStorage.getItem('clinic_doctor_name') || 'Physician';
-  const email = localStorage.getItem('clinic_doctor_email') || 'physician@hospital.org';
-  const initial = doc.replace('Dr. ', '').charAt(0) || 'D';
+  const doc = state.doctorName || localStorage.getItem('clinic_doctor_name') || 'Admin';
+  const email = localStorage.getItem('clinic_doctor_email') || 'admin@organization.org';
+  const initial = doc.replace(/^Dr\.?\s*/i, '').charAt(0) || 'A';
 
   if (dName) dName.textContent = doc;
   if (dAv) dAv.textContent = initial;
@@ -1420,15 +1609,52 @@ function renderCalendarStrip() {
 
 export async function renderHome() {
   try {
-    // Render calendar strip with current dates
-    renderCalendarStrip();
+    // Guard: Don't render home without authentication
+    const authToken = localStorage.getItem('auth_token');
+    if (!authToken) {
+      console.warn('[renderHome] No auth token found, redirecting to landing');
+      go('landing');
+      return;
+    }
 
+    // Render calendar strip with current dates and apply role UI immediately
+    renderCalendarStrip();
+    applyRoleBasedUI();
+
+    // Sync authoritative user role & active memberships before loading tenant-scoped data
+    if (!state.userRole && typeof api.getMe === 'function') {
+      try {
+        const me = await api.getMe();
+        if (me && (me.role === 'community_admin' || me.role === 'worker')) {
+          state.userRole = me.role;
+          localStorage.setItem('clinic_community_role', me.role);
+        }
+        if (me && me.active_community_id && !localStorage.getItem('clinic_community_id')) {
+          localStorage.setItem('clinic_community_id', me.active_community_id);
+        }
+      } catch (_) { }
+    }
+
+    let missingTenantIdentity = false;
     const [campsRes, statsRes, statusRes, recordsRes] = await Promise.all([
-      api.getCamps().catch(() => []),
+      api.getCamps().catch((e) => {
+        if (e?.status === 403 && e?.data?.code === 'MISSING_TENANT_IDENTITY') {
+          missingTenantIdentity = true;
+        }
+        return [];
+      }),
       api.getStats().catch(() => ({ total_camps: 0, total_scanned: 0, to_check: 0, reviewed: 0 })),
       api.getStatus().catch(() => null),
       api.getRecords(null, null).catch(() => [])
     ]);
+
+    if (missingTenantIdentity && !state._onboardingPromptShown) {
+      state._onboardingPromptShown = true;
+      toast('Join or create a community workspace to start screening.', true);
+      if (typeof openCommunityModal === 'function') {
+        openCommunityModal();
+      }
+    }
 
     state.camps = Array.isArray(campsRes) ? campsRes : [];
     state.stats = statsRes || {};
@@ -1441,8 +1667,13 @@ export async function renderHome() {
     // Subscribe to live camp updates if community and camp are active
     const activeCommunityId = localStorage.getItem('clinic_community_id');
     if (state.selectedCampId && activeCommunityId) {
-      realtimeManager.subscribeToCamp(state.selectedCampId, activeCommunityId);
+      realtimeManager.subscribeToCamp(state.selectedCampId, activeCommunityId, () => {
+        if (state.currentScreen === 'home') {
+          loadAdminNotifications();
+        }
+      });
     }
+    loadAdminNotifications();
 
     // Update AI Indicator Chip & Telemetry Engine Badge
     const aiChip = $('ai-chip');
@@ -1509,7 +1740,7 @@ export async function renderHome() {
         if (triageDesc) {
           const fieldsStr = (pendingRecord.uncertain_fields && pendingRecord.uncertain_fields.length > 0)
             ? pendingRecord.uncertain_fields.join(', ')
-            : 'Requires physician verification';
+            : 'Requires admin verification';
           triageDesc.innerHTML = `<b>${escapeHtml(pendingRecord.person_name)}</b> flagged: ${escapeHtml(fieldsStr)}. Please verify.`;
         }
       } else {
@@ -1537,13 +1768,22 @@ export function getCurrentUserRole() {
   try {
     const parts = token.split('.');
     if (parts.length === 3) {
-      const payload = JSON.parse(atob(parts[1]));
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+      const payload = JSON.parse(atob(b64 + pad));
       const role = (payload.app_metadata?.role || payload.app_role || (payload.role !== 'authenticated' ? payload.role : '') || '').toLowerCase();
-      if (role === 'worker') return 'worker';
-      if (role === 'community_admin') return 'community_admin';
-      return null;
+      if (role === 'worker' || role === 'community_admin') return role;
     }
   } catch (e) { }
+  const fallback = (
+    state.userRole ||
+    state.user?.role ||
+    state.doctorProfile?.community_role ||
+    state.activeCommunity?.role ||
+    localStorage.getItem('clinic_community_role') ||
+    ''
+  ).toLowerCase().trim();
+  if (fallback === 'worker' || fallback === 'community_admin') return fallback;
   return null;
 }
 
@@ -1560,6 +1800,26 @@ export function applyRoleBasedUI() {
       workerSection.style.display = 'block';
       doctorSection.style.display = 'none';
 
+      const activeWorkerCamp = (state.camps || []).find(c => c.id === state.selectedCampId) || (state.camps || [])[0] || null;
+      const campBadgeEl = $('worker-joined-camp-badge');
+      const scanBtnEl = $('worker-large-scan-btn');
+      const joinCampWrapEl = $('worker-join-camp-wrap');
+      if (campBadgeEl) {
+        if (activeWorkerCamp) {
+          campBadgeEl.textContent = `Camp: ${activeWorkerCamp.name}${activeWorkerCamp.camp_code ? ` (${activeWorkerCamp.camp_code})` : ''}`;
+          campBadgeEl.style.background = 'rgba(255,255,255,0.22)';
+        } else {
+          campBadgeEl.textContent = 'No camp joined — tap Join Camp via Code below';
+          campBadgeEl.style.background = 'rgba(254,243,199,0.25)';
+        }
+      }
+      if (joinCampWrapEl) {
+        joinCampWrapEl.style.display = activeWorkerCamp ? 'none' : 'block';
+      }
+      if (scanBtnEl) {
+        scanBtnEl.onclick = activeWorkerCamp ? () => window.app.startScan() : () => window.app.openWorkerJoinCampModal();
+      }
+
       const todayIso = new Date().toISOString().slice(0, 10);
       const myRecords = (state.records || []);
       const myToday = myRecords.filter(r => (r.created_at || '').slice(0, 10) === todayIso);
@@ -1568,13 +1828,16 @@ export function applyRoleBasedUI() {
       if ($('worker-my-scans-count')) $('worker-my-scans-count').textContent = myToday.length;
       if ($('worker-retake-count')) $('worker-retake-count').textContent = retakes.length;
       if ($('worker-retake-sub')) $('worker-retake-sub').textContent = `${retakes.length} pending`;
+      if ($('worker-total-scans-tile')) $('worker-total-scans-tile').textContent = `${myRecords.length} ${myRecords.length === 1 ? 'Scan' : 'Scans'}`;
+      if ($('worker-camp-tile-name')) $('worker-camp-tile-name').textContent = activeWorkerCamp ? activeWorkerCamp.name : 'No Camp';
+      if ($('worker-camp-tile-sub')) $('worker-camp-tile-sub').textContent = activeWorkerCamp?.camp_code || 'Tap to join';
 
       const retakeList = $('worker-retake-list');
       if (retakeList) {
         if (retakes.length === 0) {
           retakeList.innerHTML = `
-            <div style="padding:16px;text-align:center;color:var(--mute);background:#fff;border-radius:14px;border:1px solid var(--line);font-size:13px;">
-              🎉 All your captured scans are clear! No retakes required.
+            <div style="padding:14px;text-align:center;color:#065F46;background:#ECFDF5;border-radius:14px;border:1px solid #A7F3D0;font-size:13px;font-weight:600;">
+              ✓ All captured scans are clear — no retakes needed
             </div>
           `;
         } else {
@@ -1589,6 +1852,33 @@ export function applyRoleBasedUI() {
           `).join('');
         }
       }
+
+      const recentList = $('worker-recent-scans-list');
+      if (recentList) {
+        if (myRecords.length === 0) {
+          recentList.innerHTML = `
+            <div style="padding:16px;text-align:center;color:var(--mute);background:#fff;border-radius:14px;border:1px dashed var(--line);font-size:13px;">
+              No scans yet in this shift. Tap <b>Scan Patient Document</b> above to start.
+            </div>
+          `;
+        } else {
+          recentList.innerHTML = myRecords.slice(0, 3).map(r => {
+            const isRev = r.status === 'reviewed' || r.status === 'approved';
+            const badgeBg = isRev ? '#ECFDF5' : '#FEF3C7';
+            const badgeFg = isRev ? '#065F46' : '#92400E';
+            const badgeLbl = isRev ? 'Approved' : 'To Check';
+            return `
+              <div onclick="window.app.go('records')" style="padding:12px 14px;background:#fff;border:1px solid var(--line);border-radius:14px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;">
+                <div>
+                  <b style="font-size:13.5px;color:var(--ink);display:block;">${escapeHtml(r.person_name || 'Unnamed Patient')}</b>
+                  <small style="color:var(--mute);font-size:11px;">${escapeHtml((r.created_at || '').slice(0, 10) || 'Today')}</small>
+                </div>
+                <span style="background:${badgeBg};color:${badgeFg};font-size:11px;font-weight:700;padding:4px 9px;border-radius:999px;">${badgeLbl}</span>
+              </div>
+            `;
+          }).join('');
+        }
+      }
     } else {
       workerSection.style.display = 'none';
       doctorSection.style.display = 'block';
@@ -1601,9 +1891,37 @@ export function applyRoleBasedUI() {
     if (el) el.style.display = isWorker ? 'none' : '';
   });
 
-  // Admin settings sections
+  // Home header admin buttons (PIN lock & Admin notifications)
+  document.querySelectorAll('.admin-only-header').forEach(el => {
+    el.style.display = isAdmin ? 'inline-flex' : 'none';
+  });
+
+  // Records screen role labels & Excel/High-Risk gating
+  const excelTopBtn = $('records-top-excel-btn');
+  if (excelTopBtn) excelTopBtn.style.setProperty('display', isWorker ? 'none' : 'inline-flex', 'important');
+  if ($('rf-highrisk')) $('rf-highrisk').style.display = isWorker ? 'none' : '';
+  if ($('records-screen-title')) $('records-screen-title').textContent = isWorker ? 'My Scanned Records' : 'Organization Patient Records';
+  if ($('rf-all')) $('rf-all').textContent = isWorker ? 'My Scans' : 'All Records';
+
+  // Review screen role title
+  if ($('review-title')) $('review-title').textContent = isWorker ? 'Field Intake Verification' : 'Admin Verification';
+
+  // Settings / Profile screen role layout
+  if ($('settings-screen-title')) $('settings-screen-title').textContent = isWorker ? 'Field Worker Profile' : 'Admin Profile & System';
+  const workerCampCard = $('settings-worker-camp-card');
+  if (workerCampCard) {
+    workerCampCard.style.display = isWorker ? 'block' : 'none';
+    if (isWorker) {
+      const wCamp = (state.camps || []).find(c => c.id === state.selectedCampId) || (state.camps || [])[0] || null;
+      if ($('settings-worker-camp-name')) $('settings-worker-camp-name').textContent = wCamp ? wCamp.name : 'No Camp Joined';
+      if ($('settings-worker-camp-code')) $('settings-worker-camp-code').textContent = wCamp?.camp_code ? `Camp Code: ${wCamp.camp_code}` : 'Tap Join Camp via Code to connect';
+      if ($('settings-worker-join-btn-label')) $('settings-worker-join-btn-label').textContent = wCamp ? 'Switch Camp' : 'Join Camp via Code';
+    }
+  }
+
+  // Admin settings & review sections
   document.querySelectorAll('.admin-only-section, #settings-admin-billing, #settings-admin-community').forEach(el => {
-    el.style.display = isAdmin ? 'block' : 'none';
+    el.style.display = isAdmin ? '' : 'none';
   });
 }
 
@@ -1625,12 +1943,17 @@ function renderCampsList() {
   container.innerHTML = state.camps.map(c => {
     const isSelected = c.id === state.selectedCampId;
     const pct = Math.min(100, Math.round(c.progress_pct || 0));
+    const campCode = c.camp_code || '';
+    const codeBadge = campCode
+      ? `<button type="button" onclick="event.stopPropagation();navigator.clipboard?.writeText('${escapeHtml(campCode)}');window.app?.toast?.('Copied camp code ${escapeHtml(campCode)}');" style="font-size:10.5px;font-weight:800;letter-spacing:0.8px;color:#0F766E;background:#CCFBF1;border:1px solid #99F6E4;padding:2px 8px;border-radius:6px;cursor:pointer;" title="Tap to copy Camp Code for Field Workers">Code: ${escapeHtml(campCode)} 📋</button>`
+      : '';
     return `
       <div class="camp ${isSelected ? 'sel' : ''}">
         <div class="r" style="align-items:flex-start;cursor:pointer;" onclick="window.app.openCampRecords('${c.id}')">
           <div style="flex:1;">
-            <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
               <span style="font-size:10.5px;font-weight:700;text-transform:uppercase;color:var(--teal);letter-spacing:0.5px;background:rgba(216,27,96,0.08);padding:3px 8px;border-radius:6px;">Club / Committee</span>
+              ${codeBadge}
               <small>${escapeHtml(c.date_str || 'Today')}</small>
             </div>
             <b style="font-size:16px;color:var(--ink);display:block;">${escapeHtml(c.name)}</b>
@@ -1794,7 +2117,7 @@ export function handleNativeScanMessage(msg) {
       // Single-page retake / replace mode
       // Release existing object URL to prevent memory leaks
       if (state.pageUrls && state.pageUrls[targetIdx]) {
-    try { URL.revokeObjectURL(state.pageUrls[targetIdx]); } catch (_) { }
+        try { URL.revokeObjectURL(state.pageUrls[targetIdx]); } catch (_) { }
       }
 
       const rawBase64 = images[0];
@@ -1988,7 +2311,7 @@ export function handleHardwareBack() {
   // 2. Pop internal screen history or leave scan/pairs/review safely
   const cur = state.currentScreen;
   if ((state.screenHistory && state.screenHistory.length > 0) ||
-      ['scan', 'pairs', 'review', 'camps', 'students', 'records', 'analytics', 'settings', 'export'].includes(cur)) {
+    ['scan', 'pairs', 'review', 'camps', 'students', 'records', 'analytics', 'settings', 'export'].includes(cur)) {
     goBack();
     return true;
   }
@@ -2200,10 +2523,10 @@ export async function startScan(targetPageIndex = null) {
   // Full scan reset: revoke existing object URLs to prevent memory leaks
   if (state.pageUrls) {
     if (state.pageUrls[0]) {
-    try { URL.revokeObjectURL(state.pageUrls[0]); } catch (_) { }
+      try { URL.revokeObjectURL(state.pageUrls[0]); } catch (_) { }
     }
     if (state.pageUrls[1]) {
-    try { URL.revokeObjectURL(state.pageUrls[1]); } catch (_) { }
+      try { URL.revokeObjectURL(state.pageUrls[1]); } catch (_) { }
     }
   }
 
@@ -2439,7 +2762,7 @@ export async function captureCurrentPage() {
   // If no webcam frame, handle demo vs real camera path
   if (!captured) {
     if (isDemoSheetAllowed()) {
-    try {
+      try {
         captured = await generatePageCanvasBlob(state.currentScanPage + 1);
         if (captured) {
           sc.setPageImage(state.currentScanPage, captured.blob, captured.url, `page_${state.currentScanPage + 1}.jpg`);
@@ -2537,7 +2860,7 @@ export async function onFileUploaded(event) {
       const fileToUpload = files[0];
 
       if (state.pageUrls && state.pageUrls[pageIdx]) {
-    try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
+        try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
       }
 
       const res = await sc.handleFileUpload(fileToUpload, pageIdx);
@@ -2597,7 +2920,7 @@ export async function onFileUploaded(event) {
       const pageIdx = state.currentScanPage;
 
       if (state.pageUrls && state.pageUrls[pageIdx]) {
-    try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
+        try { URL.revokeObjectURL(state.pageUrls[pageIdx]); } catch (_) { }
       }
 
       const res = await sc.handleFileUpload(fileToUpload, pageIdx);
@@ -2728,12 +3051,13 @@ export function classifyFooterLocally(code, pageType = 'history') {
   if (norm.includes('pcs93') || clean.includes('ASF-D&A-PCS-9.3') || clean.includes('PCS-9.3') || clean.includes('PCS 9.3')) {
     return { id: 'tpl_paediatric_history_v9_3', name: 'Paediatric History v9.3', family: 'paediatric', matched: true };
   }
-  if (norm.includes('pcs97') || clean.includes('ASF-D&A-PCS-9.7') || clean.includes('PCS-9.7') || clean.includes('PCS 9.7')) {
-    return { id: 'tpl_paediatric_examination_v9_7', name: 'Paediatric Exam v9.7', family: 'paediatric', matched: true };
+  if (norm.includes('pcs97') || clean.includes('ASF-D&A-PCS-9.7') || clean.includes('PCS-9.7') || clean.includes('PCS 9.7') ||
+    norm.includes('pcs11') || clean.includes('ASF-D&A-PCS-11') || clean.includes('PCS-11') || clean.includes('PCS 11') || clean.includes('11.0/11/26')) {
+    return { id: 'tpl_paediatric_examination_v9_7', name: 'Paediatric Exam (v9.7 / v11.0)', family: 'paediatric', matched: true };
   }
   // Adult forms explicitly marked as unsupported under paediatric-only requirement
   if (norm.includes('acs91') || clean.includes('ASF-D&A-ACS-9.1') || clean.includes('ACS-9.1') || clean.includes('ACS 9.1') ||
-      norm.includes('ac91') || clean.includes('ASF-D&A-AC 9.1') || clean.includes('AC 9.1') || clean.includes('AC-9.1')) {
+    norm.includes('ac91') || clean.includes('ASF-D&A-AC 9.1') || clean.includes('AC 9.1') || clean.includes('AC-9.1')) {
     return { id: null, name: 'Unsupported Adult Form', family: 'unsupported_adult', matched: false, unsupported: true };
   }
   return { id: null, name: 'Unknown Form', family: null, matched: false };
@@ -2910,463 +3234,507 @@ function proceedToPairsScreen() {
     if (familyWarn) familyWarn.style.display = 'none';
   }
 
-    // Populate Camp Dropdown & Datalist in Pairs
-    const campSelect = $('pairs-camp-select');
-    const campDatalist = $('pairs-camp-datalist');
-    const campInput = $('pairs-camp-input');
-    const defaultCampName = selectedCamp ? selectedCamp.name : (campsList[0] ? campsList[0].name : '');
+  // Populate Camp Dropdown & Datalist in Pairs
+  const campSelect = $('pairs-camp-select');
+  const campDatalist = $('pairs-camp-datalist');
+  const campInput = $('pairs-camp-input');
+  const defaultCampName = selectedCamp ? selectedCamp.name : (campsList[0] ? campsList[0].name : '');
 
-    if (campDatalist) {
-      campDatalist.innerHTML = campsList.map(c =>
-        `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`
-      ).join('');
-    }
-
-    if (campSelect) {
-      campSelect.innerHTML = campsList.map(c =>
-        `<option value="${c.id}" ${c.id === state.selectedCampId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
-      ).join('');
-    }
-
-    if (campInput) {
-      campInput.value = defaultCampName || '';
-    }
-
-    if ($('pairs-person-name')) $('pairs-person-name').value = '';
-    if ($('pairs-err')) $('pairs-err').textContent = '';
-
-    go('pairs');
+  if (campDatalist) {
+    campDatalist.innerHTML = campsList.map(c =>
+      `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`
+    ).join('');
   }
 
-  // Generate high quality canvas JPEG blob for demo testing
-  function generatePageCanvasBlob(pageNumber) {
-    if (!isDemoMode()) {
-      throw new Error('Synthetic demo generator is disabled outside DEMO_MODE');
-    }
-    return new Promise((resolve) => {
-      const canvas = document.createElement('canvas');
-      canvas.width = 1200;
-      canvas.height = 1600;
-      const ctx = canvas.getContext('2d');
-
-      // Paper background
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      // Header styling
-      ctx.fillStyle = '#0E7C6B';
-      ctx.fillRect(40, 40, canvas.width - 80, 110);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 36px "Figtree", sans-serif';
-      ctx.fillText(`HEALTH CAMP INTAKE FORM — PAGE ${pageNumber}`, 70, 105);
-
-      // Form Lines
-      ctx.strokeStyle = '#D5E0DD';
-      ctx.lineWidth = 2;
-      for (let y = 200; y < canvas.height - 100; y += 70) {
-        ctx.beginPath();
-        ctx.moveTo(70, y);
-        ctx.lineTo(canvas.width - 70, y);
-        ctx.stroke();
-      }
-
-      // Sample handwritten text simulation
-      ctx.fillStyle = '#14233A';
-      ctx.font = '500 30px "Bricolage Grotesque", sans-serif';
-      if (pageNumber === 1) {
-        ctx.fillText('Patient Name: Rahul Sharma            Age: 24   Gender: Male', 70, 255);
-        ctx.fillText('Blood Pressure: 118/76 mmHg           Pulse: 74 bpm', 70, 325);
-        ctx.fillText('Height: 172 cm                        Weight: 65 kg', 70, 395);
-        ctx.fillText('Blood Group: O+                       DOB: 14/08/2000', 70, 465);
-        ctx.fillText('Mobile: 9876543210                    Allergies: No known allergies', 70, 535);
-        ctx.fillText('Previous Surgery: None                Physical Activity: Football, gym', 70, 605);
-        ctx.fillText('Family History: Father has diabetes   Mother has hypertension', 70, 675);
-      } else {
-        ctx.fillText('Examination: Normal respiratory sounds. Dental caries noted.', 70, 255);
-        ctx.fillText('General Signs: Pallor - No            Edema - No', 70, 325);
-        ctx.fillText('Respiratory System: Normal            CVS: Normal S1 S2', 70, 395);
-        ctx.fillText('Vision: Right 6/6                     Left 6/6 (Unaided)', 70, 465);
-        ctx.fillText('Dental Advice: Dental OPD referral for molar restoration', 70, 535);
-        ctx.fillText('Physician Sign: Dr. Priya, MD         Status: Fit with dental follow-up', 70, 605);
-      }
-
-      canvas.toBlob(blob => {
-        const url = URL.createObjectURL(blob);
-        resolve({ blob, url });
-      }, 'image/jpeg', 0.9);
-    });
+  if (campSelect) {
+    campSelect.innerHTML = campsList.map(c =>
+      `<option value="${c.id}" ${c.id === state.selectedCampId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
+    ).join('');
   }
 
-  // ==========================================================================
-  // 5. Vision AI Extraction & Save
-  // ==========================================================================
+  if (campInput) {
+    campInput.value = defaultCampName || '';
+  }
 
-  export async function saveAndExtract() {
-    const p1 = state.pageBlobs[0];
-    const p2 = state.pageBlobs[1];
-    const campInput = $('pairs-camp-input');
-    const campSelect = $('pairs-camp-select');
-    const rawCamp = ((campInput && campInput.value) || (campSelect && campSelect.value) || '').trim();
-    const nameInput = $('pairs-person-name')?.value.trim() || '';
-    const err = $('pairs-err');
-    const runBtn = $('extract-run-btn');
+  if ($('pairs-person-name')) $('pairs-person-name').value = '';
+  if ($('pairs-err')) $('pairs-err').textContent = '';
 
-    const campsList = Array.isArray(state.camps) ? state.camps : [];
-    let campId = null;
+  go('pairs');
+}
 
-    // 1. Try to match typed organization name against existing camps by ID or Name
-    if (rawCamp) {
-      const matched = campsList.find(c =>
-        c.id === rawCamp ||
-        (c.name && c.name.trim().toLowerCase() === rawCamp.toLowerCase())
-      );
-      if (matched) {
-        campId = matched.id;
-        state.selectedCampId = matched.id;
-      }
+// Generate high quality canvas JPEG blob for demo testing
+function generatePageCanvasBlob(pageNumber) {
+  if (!isDemoMode()) {
+    throw new Error('Synthetic demo generator is disabled outside DEMO_MODE');
+  }
+  return new Promise((resolve) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1200;
+    canvas.height = 1600;
+    const ctx = canvas.getContext('2d');
+
+    // Paper background
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Header styling
+    ctx.fillStyle = '#0E7C6B';
+    ctx.fillRect(40, 40, canvas.width - 80, 110);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 36px "Figtree", sans-serif';
+    ctx.fillText(`HEALTH CAMP INTAKE FORM — PAGE ${pageNumber}`, 70, 105);
+
+    // Form Lines
+    ctx.strokeStyle = '#D5E0DD';
+    ctx.lineWidth = 2;
+    for (let y = 200; y < canvas.height - 100; y += 70) {
+      ctx.beginPath();
+      ctx.moveTo(70, y);
+      ctx.lineTo(canvas.width - 70, y);
+      ctx.stroke();
     }
 
-    // 2. If user typed a new custom organization/camp name, auto-create it on the fly
-    if (!campId && rawCamp) {
+    // Sample handwritten text simulation
+    ctx.fillStyle = '#14233A';
+    ctx.font = '500 30px "Bricolage Grotesque", sans-serif';
+    if (pageNumber === 1) {
+      ctx.fillText('Patient Name: Rahul Sharma            Age: 24   Gender: Male', 70, 255);
+      ctx.fillText('Blood Pressure: 118/76 mmHg           Pulse: 74 bpm', 70, 325);
+      ctx.fillText('Height: 172 cm                        Weight: 65 kg', 70, 395);
+      ctx.fillText('Blood Group: O+                       DOB: 14/08/2000', 70, 465);
+      ctx.fillText('Mobile: 9876543210                    Allergies: No known allergies', 70, 535);
+      ctx.fillText('Previous Surgery: None                Physical Activity: Football, gym', 70, 605);
+      ctx.fillText('Family History: Father has diabetes   Mother has hypertension', 70, 675);
+    } else {
+      ctx.fillText('Examination: Normal respiratory sounds. Dental caries noted.', 70, 255);
+      ctx.fillText('General Signs: Pallor - No            Edema - No', 70, 325);
+      ctx.fillText('Respiratory System: Normal            CVS: Normal S1 S2', 70, 395);
+      ctx.fillText('Vision: Right 6/6                     Left 6/6 (Unaided)', 70, 465);
+      ctx.fillText('Dental Advice: Dental OPD referral for molar restoration', 70, 535);
+      ctx.fillText('Physician Sign: Dr. Priya, MD         Status: Fit with dental follow-up', 70, 605);
+    }
+
+    canvas.toBlob(blob => {
+      const url = URL.createObjectURL(blob);
+      resolve({ blob, url });
+    }, 'image/jpeg', 0.9);
+  });
+}
+
+// ==========================================================================
+// 5. Vision AI Extraction & Save
+// ==========================================================================
+
+export async function saveAndExtract() {
+  // Guard: Don't attempt extraction without authentication
+  const authToken = localStorage.getItem('auth_token');
+  if (!authToken) {
+    console.warn('[saveAndExtract] No auth token found, redirecting to login');
+    toast('Please sign in to scan documents', false);
+    go('login');
+    return;
+  }
+
+  const p1 = state.pageBlobs[0];
+  const p2 = state.pageBlobs[1];
+  const campInput = $('pairs-camp-input');
+  const campSelect = $('pairs-camp-select');
+  const rawCamp = ((campInput && campInput.value) || (campSelect && campSelect.value) || '').trim();
+  const nameInput = $('pairs-person-name')?.value.trim() || '';
+  const err = $('pairs-err');
+  const runBtn = $('extract-run-btn');
+
+  const campsList = Array.isArray(state.camps) ? state.camps : [];
+  let campId = null;
+
+  // 1. Try to match typed organization name against existing camps by ID or Name
+  if (rawCamp) {
+    const matched = campsList.find(c =>
+      c.id === rawCamp ||
+      (c.name && c.name.trim().toLowerCase() === rawCamp.toLowerCase())
+    );
+    if (matched) {
+      campId = matched.id;
+      state.selectedCampId = matched.id;
+    }
+  }
+
+  // 2. If user typed a new custom organization/camp name, auto-create it on the fly
+  if (!campId && rawCamp) {
     try {
-        const todayStr = new Date().toISOString().slice(0, 10);
-        const newCamp = await api.createCamp(rawCamp, 100, todayStr);
-        if (newCamp && newCamp.id) {
-          campId = newCamp.id;
-          state.selectedCampId = newCamp.id;
-          state.camps = [newCamp, ...campsList];
-        }
-      } catch (createErr) {
-        console.warn('Failed to auto-create camp, falling back:', createErr);
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const newCamp = await api.createCamp(rawCamp, 100, todayStr);
+      if (newCamp && newCamp.id) {
+        campId = newCamp.id;
+        state.selectedCampId = newCamp.id;
+        state.camps = [newCamp, ...campsList];
       }
+    } catch (createErr) {
+      console.warn('Failed to auto-create camp, falling back:', createErr);
     }
+  }
 
-    // 3. Fallback to existing selected camp or first available camp
-    if (!campId) {
-      campId = state.selectedCampId || (campsList[0] ? campsList[0].id : null);
-    }
+  // 3. Fallback to existing selected camp or first available camp
+  if (!campId) {
+    campId = state.selectedCampId || (campsList[0] ? campsList[0].id : null);
+  }
 
-    // 4. Default fallback if absolutely no camp exists yet
-    if (!campId) {
-      try {
-        const defaultName = rawCamp || 'General Health Screening Camp';
-        const todayStr = new Date().toISOString().slice(0, 10);
-        const newCamp = await api.createCamp(defaultName, 100, todayStr);
-        if (newCamp && newCamp.id) {
-          campId = newCamp.id;
-          state.selectedCampId = newCamp.id;
-          state.camps = [newCamp, ...campsList];
-        }
-      } catch (fallbackErr) {
-        console.warn('Default camp creation error:', fallbackErr);
-        campId = 'camp_default';
+  // 4. Default fallback if absolutely no camp exists yet
+  if (!campId) {
+    try {
+      const defaultName = rawCamp || 'General Health Screening Camp';
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const newCamp = await api.createCamp(defaultName, 100, todayStr);
+      if (newCamp && newCamp.id) {
+        campId = newCamp.id;
+        state.selectedCampId = newCamp.id;
+        state.camps = [newCamp, ...campsList];
       }
+    } catch (fallbackErr) {
+      console.warn('Default camp creation error:', fallbackErr);
+      campId = 'camp_default';
     }
+  }
 
-    if (!p1 || !p2) {
-      if (err) err.textContent = 'Both Page 1 and Page 2 must be captured.';
-      return;
-    }
-    if (err) err.textContent = '';
+  if (!p1 || !p2) {
+    if (err) err.textContent = 'Both Page 1 and Page 2 must be captured.';
+    return;
+  }
+  if (err) err.textContent = '';
 
-    if (runBtn) {
-      runBtn.disabled = true;
-      runBtn.innerHTML = `
+  if (runBtn) {
+    runBtn.disabled = true;
+    runBtn.innerHTML = `
       <svg class="spin" viewBox="0 0 24 24" style="width:18px;height:18px;animation:spin 1s linear infinite;"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" fill="none" stroke-dasharray="30 60"/></svg>
       Vision AI Transcribing Both Pages…
     `;
-    }
+  }
 
-    if (state.formFamily === 'unsupported') {
-      toast('Adult screening forms are no longer supported. Please scan approved paediatric forms (ASF-D&A-PCS-9.3 / 9.7).', true);
+  if (state.formFamily === 'unsupported') {
+    toast('Adult screening forms are no longer supported. Please scan approved paediatric forms (ASF-D&A-PCS-9.3 / 9.7).', true);
+    if (runBtn) {
+      runBtn.disabled = false;
+      runBtn.innerHTML = `Extract & Transcribe Both Pages`;
+    }
+    return;
+  }
+
+  if (!state.detectedTemplateIds || state.detectedTemplateIds.length < 2) {
+    state.detectedTemplateIds = ['tpl_paediatric_history_v9_3', 'tpl_paediatric_examination_v9_7'];
+    state.formFamily = 'paediatric';
+  }
+
+  const tUserClick = performance.now();
+  const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
+
+  if (!state.draftRecordId) {
+    state.draftRecordId = _generateUuidV4();
+  }
+  state.isExtracting = true;
+  try {
+    toast('Transcribing document pages with Vision AI…');
+    const templateIds = state.detectedTemplateIds;
+    // Pass quality bypass flag to prevent redundant 422 round-trip re-uploads
+    state.qualityBypassed = true;
+    const [uploadP1, uploadP2] = await Promise.all([
+      compressImageBlob(p1, 1400, 0.80).catch(() => p1),
+      compressImageBlob(p2, 1400, 0.80).catch(() => p2)
+    ]);
+    const tUploadStart = performance.now();
+    const extractRes = await api.extractPages(uploadP1, uploadP2, campId, true, templateIds, requestId);
+    const tUploadEnd = performance.now();
+    const clientUploadDurationMs = Math.round((tUploadEnd - tUploadStart) * 10) / 10;
+
+    // Debug line comparing client and server blur scores for the same photo
+    const clientBlurP1 = (state.clientPageQualities && state.clientPageQualities[0]) ? state.clientPageQualities[0].blur_score : 'N/A';
+    const clientBlurP2 = (state.clientPageQualities && state.clientPageQualities[1]) ? state.clientPageQualities[1].blur_score : 'N/A';
+    const serverBlurP1 = (extractRes && extractRes.quality && extractRes.quality.page1) ? extractRes.quality.page1.blur_score : 'N/A';
+    const serverBlurP2 = (extractRes && extractRes.quality && extractRes.quality.page2) ? extractRes.quality.page2.blur_score : 'N/A';
+    console.log(`[QualityParity] Blur Scores — Client P1: ${clientBlurP1} | Server P1: ${serverBlurP1}  ──  Client P2: ${clientBlurP2} | Server P2: ${serverBlurP2}`);
+
+    // Show on screen behind ?debug=1
+    updateQualityDebugOnScreen(clientBlurP1, serverBlurP1, clientBlurP2, serverBlurP2);
+
+    // ── Offline Queue sentinel: scan was encrypted + queued ──────────────
+    if (extractRes && extractRes._offline_queued) {
+      toast(extractRes.message || '📵 Scan saved to offline queue.');
+      state.offlineQueueLength = extractRes.queue_length || (state.offlineQueueLength + 1);
+      _updateOfflineBadge(state.offlineQueueLength);
+      // Reset scanner for next patient
+      if (scanner) scanner.resetAllPages();
+      state.pageBlobs = [null, null];
+      state.pageUrls = [null, null];
+      state.draftRecordId = null;
       if (runBtn) {
         runBtn.disabled = false;
-        runBtn.innerHTML = `Extract & Transcribe Both Pages`;
+        runBtn.innerHTML = `✅ Saved Offline — Scan Next Patient`;
       }
+      return;  // Skip normal record save flow
+    }
+    // ── End offline sentinel ──────────────────────────────────────────────
+
+    const ext = (extractRes && extractRes.data) ? extractRes.data : (extractRes || {});
+
+    // Prefer permanent backend image URLs over ephemeral blob URLs
+    const page1Url = (extractRes && (extractRes.page1_url || (extractRes.data && extractRes.data.page1_url))) || state.pageUrls[0];
+    const page2Url = (extractRes && (extractRes.page2_url || (extractRes.data && extractRes.data.page2_url))) || state.pageUrls[1];
+
+    // Build the record payload with extracted structured data
+    const personName = nameInput || ext.person_name || 'Patient';
+    const tplPrimary = (templateIds && templateIds[0]) || 'tpl_paediatric_history_v9_3';
+    const recordPayload = {
+      id: state.draftRecordId,
+      camp_id: campId,
+      person_name: personName,
+      template_id: tplPrimary,
+      template_version: '9.3',
+      form_family: 'paediatric',
+      target_group: 'paediatric',
+      is_paediatric: 1,
+      age: ext.age || '',
+      gender: (ext.gender && ext.gender.toLowerCase().startsWith('f')) ? 'Female' : ((ext.gender && ext.gender.toLowerCase().startsWith('m')) ? 'Male' : (ext.gender || '')),
+      dob: ext.dob || '',
+      blood_group: ext.blood_group || '',
+      class_and_section: ext.class_and_section || '',
+      admission_id: ext.admission_id || '',
+      moc_doc_id: ext.moc_doc_id || '',
+      school_name: ext.school_name || '',
+      parent_guardian_name: ext.parent_guardian_name || '',
+      mobile_number: ext.mobile_number || '',
+      address: ext.address || '',
+      height: ext.height || '',
+      weight: ext.weight || '',
+      bmi: ext.bmi || '',
+      blood_pressure: ext.blood_pressure || '',
+      pulse: ext.pulse || '',
+      waist_circumference: ext.waist_circumference || '',
+      spinal_caliper_atr: ext.spinal_caliper_atr ?? ext.atr_degrees ?? '',
+      exam_date: ext.exam_date || '',
+      vital_signs_status: ext.vital_signs_status || '',
+      vital_signs_details: ext.vital_signs_details || '',
+      gait_status: ext.gait_status || '',
+      gait_details: ext.gait_details || '',
+      vaccinated_for_age: ext.vaccinated_for_age || '',
+      immunization_status: ext.immunization_status || ext.vaccinated_for_age || '',
+      current_medication: ext.current_medication || '',
+      known_allergies: ext.known_allergies || '',
+      family_adults_count: ext.family_adults_count || '',
+      family_minors_count: ext.family_minors_count || '',
+      otoscope_right_ear: ext.otoscope_right_ear || '',
+      otoscope_left_ear: ext.otoscope_left_ear || '',
+      sys_nose: ext.sys_nose || '',
+      sys_throat: ext.sys_throat || '',
+      sys_other_systems: ext.sys_other_systems || '',
+      dental_abnormality: ext.dental_abnormality || '',
+      doctor_advice: ext.doctor_advice || '',
+      examination_details: ext.examination_details || '',
+      referral_details: ext.referral_details || '',
+      missing_fields: ext.missing_fields || [],
+      uncertain_fields: ext.uncertain_fields || [],
+      extraction_notes: ext.extraction_notes || 'Extracted via Vision AI',
+      structured_record: ext.structured_record || {},
+      status: 'needs_review',
+      page1_preview: page1Url,
+      page2_preview: page2Url,
+      quality_bypassed: Boolean(state.qualityBypassed || (ext && ext.quality_bypassed)),
+      quality_warning_bypassed: (state.qualityWarningsBypassed && state.qualityWarningsBypassed.length > 0) ? state.qualityWarningsBypassed : []
+    };
+
+    const tSaveStart = performance.now();
+    const saved = await api.saveRecord(recordPayload, requestId);
+    state.draftRecordId = null;
+    const tSaveEnd = performance.now();
+    const clientSaveDurationMs = Math.round((tSaveEnd - tSaveStart) * 10) / 10;
+    toast('Transcribed! Opening admin verification…');
+
+    // Automatically load into Review Screen
+    const tRenderStart = performance.now();
+    openReview(saved.id);
+    const tRenderEnd = performance.now();
+    const clientRenderDurationMs = Math.round((tRenderEnd - tRenderStart) * 10) / 10;
+    const totalUserPerceivedMs = Math.round((tRenderEnd - tUserClick) * 10) / 10;
+
+    const st = (extractRes && extractRes.stage_timings) || {};
+    console.info(
+      `[LATENCY_REPORT] req_id=${requestId} total_user_perceived=${totalUserPerceivedMs}ms ` +
+      `stage_1_client_upload=${clientUploadDurationMs}ms ` +
+      `stage_2_backend_reception=${st.stage_2_backend_reception_ms || 0}ms ` +
+      `stage_3_preprocessing=${st.stage_3_image_preprocessing_ms || 0}ms ` +
+      `stage_4_claude_api=${st.stage_4_claude_api_ms || 0}ms ` +
+      `stage_5_normalization=${st.stage_5_normalization_ms || 0}ms ` +
+      `stage_6_sqlite_save=${saved.sqlite_persistence_ms || clientSaveDurationMs}ms ` +
+      `stage_9_client_render=${clientRenderDurationMs}ms ` +
+      `tokens_in=${st.tokens_in || 0} tokens_out=${st.tokens_out || 0}`
+    );
+
+  } catch (ex) {
+    console.error('Extraction error:', ex);
+
+    // Server-side quality rejection (HTTP 422 unreadable) -> SKIP ALERT, AUTO PROCEED
+    if (ex.status === 422 && ex.data && ex.data.error === 'unreadable') {
+      console.warn('Server detected quality issue but proceeding anyway (demo mode)');
+      // SKIP the modal - just retry with bypass
+      state.qualityBypassed = true;
+      saveAndExtract();
       return;
     }
 
-    if (!state.detectedTemplateIds || state.detectedTemplateIds.length < 2) {
-      state.detectedTemplateIds = ['tpl_paediatric_history_v9_3', 'tpl_paediatric_examination_v9_7'];
-      state.formFamily = 'paediatric';
-    }
-
-    const tUserClick = performance.now();
-    const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
-
-    if (!state.draftRecordId) {
-      state.draftRecordId = _generateUuidV4();
-    }
-    state.isExtracting = true;
-    try {
-      toast('Transcribing document pages with Vision AI…');
-      const templateIds = state.detectedTemplateIds;
-      // Pass quality bypass flag to prevent redundant 422 round-trip re-uploads
-      state.qualityBypassed = true;
-      const tUploadStart = performance.now();
-      const extractRes = await api.extractPages(p1, p2, campId, true, templateIds, requestId);
-      const tUploadEnd = performance.now();
-      const clientUploadDurationMs = Math.round((tUploadEnd - tUploadStart) * 10) / 10;
-
-      // Debug line comparing client and server blur scores for the same photo
-      const clientBlurP1 = (state.clientPageQualities && state.clientPageQualities[0]) ? state.clientPageQualities[0].blur_score : 'N/A';
-      const clientBlurP2 = (state.clientPageQualities && state.clientPageQualities[1]) ? state.clientPageQualities[1].blur_score : 'N/A';
-      const serverBlurP1 = (extractRes && extractRes.quality && extractRes.quality.page1) ? extractRes.quality.page1.blur_score : 'N/A';
-      const serverBlurP2 = (extractRes && extractRes.quality && extractRes.quality.page2) ? extractRes.quality.page2.blur_score : 'N/A';
-      console.log(`[QualityParity] Blur Scores — Client P1: ${clientBlurP1} | Server P1: ${serverBlurP1}  ──  Client P2: ${clientBlurP2} | Server P2: ${serverBlurP2}`);
-
-      // Show on screen behind ?debug=1
-      updateQualityDebugOnScreen(clientBlurP1, serverBlurP1, clientBlurP2, serverBlurP2);
-
-      // ── Offline Queue sentinel: scan was encrypted + queued ──────────────
-      if (extractRes && extractRes._offline_queued) {
-        toast(extractRes.message || '📵 Scan saved to offline queue.');
-        state.offlineQueueLength = extractRes.queue_length || (state.offlineQueueLength + 1);
-        _updateOfflineBadge(state.offlineQueueLength);
-        // Reset scanner for next patient
-        if (scanner) scanner.resetAllPages();
-        state.pageBlobs = [null, null];
-        state.pageUrls = [null, null];
-        state.draftRecordId = null;
-        if (runBtn) {
-          runBtn.disabled = false;
-          runBtn.innerHTML = `✅ Saved Offline — Scan Next Patient`;
-        }
-        return;  // Skip normal record save flow
-      }
-      // ── End offline sentinel ──────────────────────────────────────────────
-
-      const ext = (extractRes && extractRes.data) ? extractRes.data : (extractRes || {});
-
-      // Prefer permanent backend image URLs over ephemeral blob URLs
-      const page1Url = (extractRes && (extractRes.page1_url || (extractRes.data && extractRes.data.page1_url))) || state.pageUrls[0];
-      const page2Url = (extractRes && (extractRes.page2_url || (extractRes.data && extractRes.data.page2_url))) || state.pageUrls[1];
-
-      // Build the record payload with extracted structured data
-      const personName = nameInput || ext.person_name || 'Patient';
-      const tplPrimary = (templateIds && templateIds[0]) || 'tpl_paediatric_history_v9_3';
-      const recordPayload = {
-        id: state.draftRecordId,
-        camp_id: campId,
-        person_name: personName,
-        template_id: tplPrimary,
-        template_version: '9.3',
-        form_family: 'paediatric',
-        target_group: 'paediatric',
-        is_paediatric: 1,
-        age: ext.age || '',
-        gender: (ext.gender && ext.gender.toLowerCase().startsWith('f')) ? 'Female' : ((ext.gender && ext.gender.toLowerCase().startsWith('m')) ? 'Male' : (ext.gender || '')),
-        height: ext.height || '',
-        weight: ext.weight || '',
-        blood_pressure: ext.blood_pressure || '',
-        examination_details: ext.examination_details || '',
-        referral_details: ext.referral_details || '',
-        missing_fields: ext.missing_fields || [],
-        uncertain_fields: ext.uncertain_fields || [],
-        extraction_notes: ext.extraction_notes || 'Extracted via Vision AI',
-        structured_record: ext.structured_record || {},
-        status: 'needs_review',
-        page1_preview: page1Url,
-        page2_preview: page2Url,
-        quality_bypassed: Boolean(state.qualityBypassed || (ext && ext.quality_bypassed)),
-        quality_warning_bypassed: (state.qualityWarningsBypassed && state.qualityWarningsBypassed.length > 0) ? state.qualityWarningsBypassed : []
-      };
-
-      const tSaveStart = performance.now();
-      const saved = await api.saveRecord(recordPayload, requestId);
-      state.draftRecordId = null;
-      const tSaveEnd = performance.now();
-      const clientSaveDurationMs = Math.round((tSaveEnd - tSaveStart) * 10) / 10;
-      toast('Transcribed! Opening physician review…');
-
-      // Automatically load into Review Screen
-      const tRenderStart = performance.now();
-      openReview(saved.id);
-      const tRenderEnd = performance.now();
-      const clientRenderDurationMs = Math.round((tRenderEnd - tRenderStart) * 10) / 10;
-      const totalUserPerceivedMs = Math.round((tRenderEnd - tUserClick) * 10) / 10;
-
-      const st = (extractRes && extractRes.stage_timings) || {};
-      console.info(
-        `[LATENCY_REPORT] req_id=${requestId} total_user_perceived=${totalUserPerceivedMs}ms ` +
-        `stage_1_client_upload=${clientUploadDurationMs}ms ` +
-        `stage_2_backend_reception=${st.stage_2_backend_reception_ms || 0}ms ` +
-        `stage_3_preprocessing=${st.stage_3_image_preprocessing_ms || 0}ms ` +
-        `stage_4_claude_api=${st.stage_4_claude_api_ms || 0}ms ` +
-        `stage_5_normalization=${st.stage_5_normalization_ms || 0}ms ` +
-        `stage_6_sqlite_save=${saved.sqlite_persistence_ms || clientSaveDurationMs}ms ` +
-        `stage_9_client_render=${clientRenderDurationMs}ms ` +
-        `tokens_in=${st.tokens_in || 0} tokens_out=${st.tokens_out || 0}`
-      );
-
-    } catch (ex) {
-      console.error('Extraction error:', ex);
-
-      // Server-side quality rejection (HTTP 422 unreadable) -> SKIP ALERT, AUTO PROCEED
-      if (ex.status === 422 && ex.data && ex.data.error === 'unreadable') {
-        console.warn('Server detected quality issue but proceeding anyway (demo mode)');
-        // SKIP the modal - just retry with bypass
-        state.qualityBypassed = true;
-        saveAndExtract();
-        return;
-      }
-
-      const errCode = (ex.data && ex.data.code) || '';
-      const errMsg = (errCode === 'EXTRACTION_OUTCOME_UNCERTAIN' || errCode === 'EXTRACTION_PENDING_RECONCILIATION')
-        ? 'AI extraction outcome is uncertain or pending reconciliation. Please do not rescan blindly; ask an administrator to resolve it.'
-        : (ex.message || (ex.data && ex.data.error) || 'AI extraction failed. Please check network connection and retry.');
-      toast(`Extraction failed: ${errMsg}`, true);
-      if (err) err.textContent = `Extraction failed: ${errMsg}`;
-    } finally {
-      state.isExtracting = false;
-      if (runBtn) {
-        runBtn.disabled = false;
-        runBtn.innerHTML = `
+    const errCode = (ex.data && ex.data.code) || '';
+    const errMsg = (errCode === 'EXTRACTION_OUTCOME_UNCERTAIN' || errCode === 'EXTRACTION_PENDING_RECONCILIATION')
+      ? 'AI extraction outcome is uncertain or pending reconciliation. Please do not rescan blindly; ask an administrator to resolve it.'
+      : (ex.message || (ex.data && ex.data.error) || 'AI extraction failed. Please check network connection and retry.');
+    toast(`Extraction failed: ${errMsg}`, true);
+    if (err) err.textContent = `Extraction failed: ${errMsg}`;
+  } finally {
+    state.isExtracting = false;
+    if (runBtn) {
+      runBtn.disabled = false;
+      runBtn.innerHTML = `
         <svg viewBox="0 0 24 24" style="width:18px;height:18px;"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
         Save & Transcribe Document Pages
       `;
-      }
     }
   }
+}
 
-  // ==========================================================================
-  // 6. Clinical Review & Verification Workflow
-  // ==========================================================================
+// ==========================================================================
+// 6. Clinical Review & Verification Workflow
+// ==========================================================================
 
-  export async function openReview(recordId) {
-    try {
-      const record = await api.getRecord(recordId);
-      state.activeRecord = record;
-      state.reviewDirty = false;
-      const revScreen = $('review');
-      if (revScreen && !revScreen._dirtyBound) {
-        const markDirty = () => { if (state.currentScreen === 'review') state.reviewDirty = true; };
-        revScreen.addEventListener('input', markDirty);
-        revScreen.addEventListener('change', markDirty);
-        revScreen._dirtyBound = true;
-      }
+export async function openReview(recordId) {
+  try {
+    const record = await api.getRecord(recordId);
+    state.activeRecord = record;
+    state.reviewDirty = false;
+    const revScreen = $('review');
+    if (revScreen && !revScreen._dirtyBound) {
+      const markDirty = () => { if (state.currentScreen === 'review') state.reviewDirty = true; };
+      revScreen.addEventListener('input', markDirty);
+      revScreen.addEventListener('change', markDirty);
+      revScreen._dirtyBound = true;
+    }
 
-      // Header & Titles
-      if ($('review-patient-heading')) $('review-patient-heading').textContent = record.person_name || 'Patient';
-      if ($('review-camp-label')) $('review-camp-label').textContent = `${record.camp_name || 'Camp'} · ${formatRelativeTime(record.created_at)}`;
+    // Header & Titles
+    if ($('review-patient-heading')) $('review-patient-heading').textContent = record.person_name || 'Patient';
+    if ($('review-camp-label')) $('review-camp-label').textContent = `${record.camp_name || 'Camp'} · ${formatRelativeTime(record.created_at)}`;
 
-      const tag = $('review-status-tag');
-      if (tag) {
-        tag.textContent = record.status === 'reviewed' ? 'Approved' : 'To check';
-        tag.className = record.status === 'reviewed' ? 'tag' : 'tag w';
-      }
+    const tag = $('review-status-tag');
+    if (tag) {
+      tag.textContent = record.status === 'reviewed' ? 'Approved' : 'To check';
+      tag.className = record.status === 'reviewed' ? 'tag' : 'tag w';
+    }
 
-      // Source Document Images (Rule 10.3: Authenticated Blob URLs)
-      const p1Img = $('review-p1-img');
-      const p2Img = $('review-p2-img');
-      if (p1Img && record.page1_preview) {
-        getFileBlobUrl(record.page1_preview).then(src => { if (p1Img) p1Img.src = src; });
-      } else if (p1Img) {
-        p1Img.src = '';
-      }
-      if (p2Img && record.page2_preview) {
-        getFileBlobUrl(record.page2_preview).then(src => { if (p2Img) p2Img.src = src; });
-      } else if (p2Img) {
-        p2Img.src = '';
-      }
+    // Source Document Images (Rule 10.3: Authenticated Blob URLs)
+    const p1Img = $('review-p1-img');
+    const p2Img = $('review-p2-img');
+    if (p1Img && record.page1_preview) {
+      getFileBlobUrl(record.page1_preview).then(src => { if (p1Img) p1Img.src = src; });
+    } else if (p1Img) {
+      p1Img.src = '';
+    }
+    if (p2Img && record.page2_preview) {
+      getFileBlobUrl(record.page2_preview).then(src => { if (p2Img) p2Img.src = src; });
+    } else if (p2Img) {
+      p2Img.src = '';
+    }
 
-      // Optical Quality Bypassed Telemetry
-      const qualAlert = $('review-quality-bypassed-alert');
-      const qualMsg = $('review-quality-bypassed-msg');
-      const bypassed = record.quality_warning_bypassed || [];
-      if (qualAlert) {
-        if (Array.isArray(bypassed) && bypassed.length > 0) {
-          qualAlert.style.display = 'flex';
-          if (qualMsg) qualMsg.textContent = `Pre-flight optical warning was bypassed during intake (${bypassed.join(' · ')}). Verify all transcribed vitals against source document.`;
-        } else {
-          qualAlert.style.display = 'none';
-        }
-      }
-
-      // Concurrency Lock: Try locking record for current reviewing doctor
-      const lockAlert = $('review-lock-alert');
-      const lockMsg = $('review-lock-msg');
-    try {
-        const lockRes = await api.lockRecord(recordId, state.doctorName || 'Attending Physician');
-        if (lockRes && lockRes.locked && lockRes.locked_by && lockRes.locked_by !== (state.doctorName || 'Attending Physician')) {
-          if (lockAlert) lockAlert.style.display = 'flex';
-          if (lockMsg) lockMsg.textContent = `🔒 Concurrency Notice: Record is locked for review by ${lockRes.locked_by}. Concurrent edits may be overwritten.`;
-        } else if (lockAlert) {
-          lockAlert.style.display = 'none';
-        }
-      } catch (e) {
-        console.warn('Could not acquire record lock:', e);
-        if (lockAlert) lockAlert.style.display = 'none';
-      }
-
-      // Phase 5: Dynamic review screen integration gated by USE_TEMPLATE_UI=1
-      if (window.USE_TEMPLATE_UI === 1 && record.template_id) {
-        await renderDynamicTemplateReview(record);
+    // Optical Quality Bypassed Telemetry
+    const qualAlert = $('review-quality-bypassed-alert');
+    const qualMsg = $('review-quality-bypassed-msg');
+    const bypassed = record.quality_warning_bypassed || [];
+    if (qualAlert) {
+      if (Array.isArray(bypassed) && bypassed.length > 0) {
+        qualAlert.style.display = 'flex';
+        if (qualMsg) qualMsg.textContent = `Pre-flight optical warning was bypassed during intake (${bypassed.join(' · ')}). Verify all transcribed vitals against source document.`;
       } else {
-        renderStaticReview(record);
+        qualAlert.style.display = 'none';
       }
-
-      checkDuplicatePatient();
-      go('review');
-
-    } catch (err) {
-      toast('Error loading record: ' + err.message, true);
     }
-  }
 
-  export function switchDynamicReviewTab(tabKey) {
-    const tabs = document.querySelectorAll('#dynamic-review-tabs .review-tab-btn');
-    tabs.forEach(btn => {
-      btn.classList.toggle('active', btn.getAttribute('data-tab') === tabKey);
-    });
-    const secs = document.querySelectorAll('#dynamic-review-content .review-section');
-    secs.forEach(sec => {
-      sec.classList.toggle('active', sec.getAttribute('data-tab') === tabKey);
-    });
-  }
-
-  export async function renderDynamicTemplateReview(record) {
-    const dynTabsContainer = $('dynamic-review-tabs');
-    const dynContentContainer = $('dynamic-review-content');
-    const staticTabs = $('static-review-tabs');
-    const staticSecs = ['personal', 'medical', 'family', 'health', 'system', 'vision', 'referral'];
-
+    // Concurrency Lock: Try locking record for current reviewing doctor
+    const lockAlert = $('review-lock-alert');
+    const lockMsg = $('review-lock-msg');
     try {
-      let tpl = templateCache.get(record.template_id);
-      if (!tpl) {
-        tpl = await api.getTemplate(record.template_id, true);
-        if (tpl) templateCache.set(record.template_id, tpl);
+      const lockRes = await api.lockRecord(recordId, state.doctorName || 'Camp Admin');
+      if (lockRes && lockRes.locked && lockRes.locked_by && lockRes.locked_by !== (state.doctorName || 'Camp Admin')) {
+        if (lockAlert) lockAlert.style.display = 'flex';
+        if (lockMsg) lockMsg.textContent = `🔒 Concurrency Notice: Record is locked for review by ${lockRes.locked_by}. Concurrent edits may be overwritten.`;
+      } else if (lockAlert) {
+        lockAlert.style.display = 'none';
       }
+    } catch (e) {
+      console.warn('Could not acquire record lock:', e);
+      if (lockAlert) lockAlert.style.display = 'none';
+    }
 
-      if (!tpl || (!tpl.tabs && !tpl.sections)) {
-        throw new Error('Template schema not available');
-      }
+    // Phase 5: Dynamic review screen integration gated by USE_TEMPLATE_UI=1
+    if (window.USE_TEMPLATE_UI === 1 && record.template_id) {
+      await renderDynamicTemplateReview(record);
+    } else {
+      renderStaticReview(record);
+    }
 
-      // Hide static review elements
-      if (staticTabs) staticTabs.style.display = 'none';
-      staticSecs.forEach(k => {
-        const s = $(`rsec-${k}`);
-        if (s) s.style.display = 'none';
-      });
+    checkDuplicatePatient();
+    go('review');
 
-      // Show dynamic elements
-      if (dynTabsContainer) dynTabsContainer.style.display = 'flex';
-      if (dynContentContainer) dynContentContainer.style.display = 'block';
+  } catch (err) {
+    toast('Error loading record: ' + err.message, true);
+  }
+}
 
-      const tabs = tpl.tabs || tpl.sections || [];
-      const currentRole = getCurrentUserRole();
-      const isFieldWorker = currentRole === 'field_worker';
-      const identityKeys = new Set([
-        'person_name', 'name', 'full_name', 'age', 'gender', 'dob', 'date_of_birth',
-        'mobile_number', 'mobile', 'phone', 'address', 'admission_id', 'moc_doc_id',
-        'id_num', 'institution_name', 'affiliation_type', 'year_of_study',
-        'course_department', 'section', 'shift', 'guardian_spouse_name', 'marital_status',
-        'father_name', 'mother_name', 'class', 'roll_number'
-      ]);
+export function switchDynamicReviewTab(tabKey) {
+  const tabs = document.querySelectorAll('#dynamic-review-tabs .review-tab-btn');
+  tabs.forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-tab') === tabKey);
+  });
+  const secs = document.querySelectorAll('#dynamic-review-content .review-section');
+  secs.forEach(sec => {
+    sec.classList.toggle('active', sec.getAttribute('data-tab') === tabKey);
+  });
+}
 
-      // Build Tab Buttons
-      if (dynTabsContainer) {
-        dynTabsContainer.innerHTML = tabs.map((tab, idx) => `
+export async function renderDynamicTemplateReview(record) {
+  const dynTabsContainer = $('dynamic-review-tabs');
+  const dynContentContainer = $('dynamic-review-content');
+  const staticTabs = $('static-review-tabs');
+  const staticSecs = ['personal', 'vitals', 'medical', 'family', 'health', 'system', 'vision', 'referral'];
+
+  try {
+    let tpl = templateCache.get(record.template_id);
+    if (!tpl) {
+      tpl = await api.getTemplate(record.template_id, true);
+      if (tpl) templateCache.set(record.template_id, tpl);
+    }
+
+    if (!tpl || (!tpl.tabs && !tpl.sections)) {
+      throw new Error('Template schema not available');
+    }
+
+    // Hide static review elements
+    if (staticTabs) staticTabs.style.display = 'none';
+    staticSecs.forEach(k => {
+      const s = $(`rsec-${k}`);
+      if (s) s.style.display = 'none';
+    });
+
+    // Show dynamic elements
+    if (dynTabsContainer) dynTabsContainer.style.display = 'flex';
+    if (dynContentContainer) dynContentContainer.style.display = 'block';
+
+    const tabs = tpl.tabs || tpl.sections || [];
+    const currentRole = getCurrentUserRole();
+    const isFieldWorker = currentRole === 'worker';
+    const identityKeys = new Set([
+      'person_name', 'name', 'full_name', 'age', 'gender', 'dob', 'date_of_birth',
+      'mobile_number', 'mobile', 'phone', 'address', 'admission_id', 'moc_doc_id',
+      'id_num', 'institution_name', 'affiliation_type', 'year_of_study',
+      'course_department', 'section', 'shift', 'guardian_spouse_name', 'marital_status',
+      'father_name', 'mother_name', 'class', 'roll_number'
+    ]);
+
+    // Build Tab Buttons
+    if (dynTabsContainer) {
+      dynTabsContainer.innerHTML = tabs.map((tab, idx) => `
         <button class="review-tab-btn ${idx === 0 ? 'active' : ''}" 
                 data-tab="${escapeHtml(tab.id)}" 
                 id="dytab-${escapeHtml(tab.id)}" 
@@ -3374,94 +3742,94 @@ function proceedToPairsScreen() {
           ${idx + 1}. ${escapeHtml(tab.title || tab.id)}
         </button>
       `).join('');
-      }
+    }
 
-      // Value helper
-      const getDynVal = (key) => {
-        if (record.attributes && record.attributes[key] !== undefined && record.attributes[key] !== null) {
-          return record.attributes[key];
+    // Value helper
+    const getDynVal = (key) => {
+      if (record.attributes && record.attributes[key] !== undefined && record.attributes[key] !== null) {
+        return record.attributes[key];
+      }
+      if (record[key] !== undefined && record[key] !== null) {
+        return record[key];
+      }
+      const sr = record.structured_record || {};
+      for (const grp of Object.values(sr)) {
+        if (grp && typeof grp === 'object' && grp[key] !== undefined) {
+          const v = grp[key];
+          if (typeof v === 'object' && v !== null && v.value !== undefined) return v.value;
+          return v;
         }
-        if (record[key] !== undefined && record[key] !== null) {
-          return record[key];
-        }
-        const sr = record.structured_record || {};
-        for (const grp of Object.values(sr)) {
-          if (grp && typeof grp === 'object' && grp[key] !== undefined) {
-            const v = grp[key];
-            if (typeof v === 'object' && v !== null && v.value !== undefined) return v.value;
-            return v;
-          }
-        }
-        if (key === 'class_and_section') {
-          for (const ak of ['class_section', 'std_and_sec', 'year_of_study', 'class']) {
-            if (record[ak]) return record[ak];
-            for (const grp of Object.values(sr)) {
-              if (grp && typeof grp === 'object' && grp[ak]) {
-                const v = grp[ak];
-                return (typeof v === 'object' && v !== null && v.value !== undefined) ? v.value : v;
-              }
+      }
+      if (key === 'class_and_section') {
+        for (const ak of ['class_section', 'std_and_sec', 'year_of_study', 'class']) {
+          if (record[ak]) return record[ak];
+          for (const grp of Object.values(sr)) {
+            if (grp && typeof grp === 'object' && grp[ak]) {
+              const v = grp[ak];
+              return (typeof v === 'object' && v !== null && v.value !== undefined) ? v.value : v;
             }
           }
-          const c = record.class || sr.personal_information?.course_dept?.value || sr.personal_information?.course_dept;
-          const s = record.section || sr.personal_information?.section?.value || sr.personal_information?.section;
-          if (c && s) return `${c}-${s}`;
-          if (c) return c;
-          if (s) return s;
         }
-        return '';
-      };
+        const c = record.class || sr.personal_information?.course_dept?.value || sr.personal_information?.course_dept;
+        const s = record.section || sr.personal_information?.section?.value || sr.personal_information?.section;
+        if (c && s) return `${c}-${s}`;
+        if (c) return c;
+        if (s) return s;
+      }
+      return '';
+    };
 
-      const uncertainList = record.uncertain_fields || [];
+    const uncertainList = record.uncertain_fields || [];
 
-      // Build Section Contents
-      if (dynContentContainer) {
-        dynContentContainer.innerHTML = tabs.map((tab, idx) => {
-          const fieldsHtml = (tab.fields || []).map(f => {
-            const rawVal = getDynVal(f.key);
-            const valStr = rawVal !== null && rawVal !== undefined ? String(rawVal) : '';
-            const isUncertain = uncertainList.includes(f.key);
-            const isIdentity = identityKeys.has(f.key);
-            const isReadOnly = isFieldWorker && !isIdentity;
-            const disAttr = isReadOnly ? 'disabled style="opacity:0.6; cursor:not-allowed; background:#f1f5f9;"' : '';
-            const reqAttr = f.required ? 'required' : '';
-            const warnBadge = isUncertain
-              ? `<span class="field-badge-warn" style="display:inline-flex; margin-left:6px;">Check value</span>`
-              : '';
+    // Build Section Contents
+    if (dynContentContainer) {
+      dynContentContainer.innerHTML = tabs.map((tab, idx) => {
+        const fieldsHtml = (tab.fields || []).map(f => {
+          const rawVal = getDynVal(f.key);
+          const valStr = rawVal !== null && rawVal !== undefined ? String(rawVal) : '';
+          const isUncertain = uncertainList.includes(f.key);
+          const isIdentity = identityKeys.has(f.key);
+          const isReadOnly = isFieldWorker && !isIdentity;
+          const disAttr = isReadOnly ? 'disabled style="opacity:0.6; cursor:not-allowed; background:#f1f5f9;"' : '';
+          const reqAttr = f.required ? 'required' : '';
+          const warnBadge = isUncertain
+            ? `<span class="field-badge-warn" style="display:inline-flex; margin-left:6px;">Check value</span>`
+            : '';
 
-            let inputWidget = '';
-            const fType = (f.type || 'text').toLowerCase();
+          let inputWidget = '';
+          const fType = (f.type || 'text').toLowerCase();
 
-            if (['option_list', 'select', 'single_choice'].includes(fType) && Array.isArray(f.options) && f.options.length > 0) {
-              const opts = f.options.map(opt => {
-                const optLow = opt.toLowerCase();
-                const valLow = valStr.toLowerCase();
-                const isGenderMatch = f.key === 'gender' && ((optLow.startsWith('f') && valLow.startsWith('f')) || (optLow.startsWith('m') && valLow.startsWith('m')));
-                const sel = (opt === valStr || optLow === valLow || isGenderMatch) ? 'selected' : '';
-                return `<option value="${escapeHtml(opt)}" ${sel}>${escapeHtml(opt)}</option>`;
-              }).join('');
-              inputWidget = `<select class="form-control" id="dyn-field-${escapeHtml(f.key)}" ${disAttr}>
+          if (['option_list', 'select', 'single_choice'].includes(fType) && Array.isArray(f.options) && f.options.length > 0) {
+            const opts = f.options.map(opt => {
+              const optLow = opt.toLowerCase();
+              const valLow = valStr.toLowerCase();
+              const isGenderMatch = f.key === 'gender' && ((optLow.startsWith('f') && valLow.startsWith('f')) || (optLow.startsWith('m') && valLow.startsWith('m')));
+              const sel = (opt === valStr || optLow === valLow || isGenderMatch) ? 'selected' : '';
+              return `<option value="${escapeHtml(opt)}" ${sel}>${escapeHtml(opt)}</option>`;
+            }).join('');
+            inputWidget = `<select class="form-control" id="dyn-field-${escapeHtml(f.key)}" ${disAttr}>
               <option value="">-- Select --</option>
               ${opts}
             </select>`;
-            } else if (fType === 'boolean' || fType === 'signature_present') {
-              const isChecked = ['yes', 'true', '1', 'present', 'signed'].includes(valStr.toLowerCase());
-              inputWidget = `
+          } else if (fType === 'boolean' || fType === 'signature_present') {
+            const isChecked = ['yes', 'true', '1', 'present', 'signed'].includes(valStr.toLowerCase());
+            inputWidget = `
               <div style="display:flex; align-items:center; gap:8px; margin-top:4px;">
                 <input type="checkbox" id="dyn-field-${escapeHtml(f.key)}" ${isChecked ? 'checked' : ''} ${disAttr} style="width:18px;height:18px;accent-color:#16A34A;cursor:pointer;">
                 <span style="font-size:13px; color:var(--ink);">${escapeHtml(f.label || f.key)}</span>
               </div>
             `;
-            } else if (fType === 'free_text' || fType === 'textarea') {
-              inputWidget = `<textarea class="form-control" id="dyn-field-${escapeHtml(f.key)}" rows="3" ${disAttr} ${reqAttr} placeholder="${escapeHtml(f.label || '')}">${escapeHtml(valStr)}</textarea>`;
-            } else if (fType === 'number') {
-              inputWidget = `<input type="number" class="form-control" id="dyn-field-${escapeHtml(f.key)}" value="${escapeHtml(valStr)}" ${disAttr} ${reqAttr} placeholder="${escapeHtml(f.label || '')}">`;
-            } else if (fType === 'date') {
-              inputWidget = `<input type="text" class="form-control" id="dyn-field-${escapeHtml(f.key)}" value="${escapeHtml(valStr)}" placeholder="DD/MM/YYYY" ${disAttr} ${reqAttr}>`;
-            } else {
-              inputWidget = `<input type="text" class="form-control" id="dyn-field-${escapeHtml(f.key)}" value="${escapeHtml(valStr)}" ${disAttr} ${reqAttr} placeholder="${escapeHtml(f.label || '')}">`;
-            }
+          } else if (fType === 'free_text' || fType === 'textarea') {
+            inputWidget = `<textarea class="form-control" id="dyn-field-${escapeHtml(f.key)}" rows="3" ${disAttr} ${reqAttr} placeholder="${escapeHtml(f.label || '')}">${escapeHtml(valStr)}</textarea>`;
+          } else if (fType === 'number') {
+            inputWidget = `<input type="number" class="form-control" id="dyn-field-${escapeHtml(f.key)}" value="${escapeHtml(valStr)}" ${disAttr} ${reqAttr} placeholder="${escapeHtml(f.label || '')}">`;
+          } else if (fType === 'date') {
+            inputWidget = `<input type="text" class="form-control" id="dyn-field-${escapeHtml(f.key)}" value="${escapeHtml(valStr)}" placeholder="DD/MM/YYYY" ${disAttr} ${reqAttr}>`;
+          } else {
+            inputWidget = `<input type="text" class="form-control" id="dyn-field-${escapeHtml(f.key)}" value="${escapeHtml(valStr)}" ${disAttr} ${reqAttr} placeholder="${escapeHtml(f.label || '')}">`;
+          }
 
-            return `
+          return `
             <div style="margin-bottom:14px;">
               <label for="dyn-field-${escapeHtml(f.key)}" style="display:flex; align-items:center; justify-content:space-between; font-size:12.5px; font-weight:600; color:var(--ink); margin-bottom:4px;">
                 <span>${escapeHtml(f.label || f.key)} ${f.required ? '<span style="color:#DC2626;">*</span>' : ''}</span>
@@ -3470,298 +3838,18 @@ function proceedToPairsScreen() {
               ${inputWidget}
             </div>
           `;
-          }).join('');
+        }).join('');
 
-          return `
+        return `
           <div class="review-section ${idx === 0 ? 'active' : ''}" id="dyn-sec-${escapeHtml(tab.id)}" data-tab="${escapeHtml(tab.id)}">
             <h4 style="margin:0 0 14px; font-size:14px; color:var(--ink);">${escapeHtml(tab.title || tab.id)}</h4>
             ${fieldsHtml}
           </div>
         `;
-        }).join('');
-      }
-
-      // Role adaptation for Approve button
-      const apprBtn = $('approve-btn');
-      if (apprBtn) {
-        apprBtn.style.display = '';
-        if (isFieldWorker) {
-          apprBtn.innerHTML = `
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-          Approve & Complete
-        `;
-        } else {
-          apprBtn.innerHTML = `
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-          Approve & Finalize Record
-        `;
-        }
-      }
-
-      if (tabs.length > 0) {
-        switchDynamicReviewTab(tabs[0].id);
-      }
-      evaluateAndApplyFieldHighlighting(record);
-      attachReviewFieldEventListeners();
-      return true;
-    } catch (err) {
-      console.warn('Dynamic template review rendering failed, falling back to static review tabs:', err);
-      renderStaticReview(record);
-      return false;
-    }
-  }
-
-  export function renderStaticReview(record) {
-    const dynTabsContainer = $('dynamic-review-tabs');
-    const dynContentContainer = $('dynamic-review-content');
-    const staticTabs = $('static-review-tabs');
-    const staticSecs = ['personal', 'medical', 'family', 'health', 'system', 'vision', 'referral'];
-
-    if (dynTabsContainer) dynTabsContainer.style.display = 'none';
-    if (dynContentContainer) dynContentContainer.style.display = 'none';
-    if (staticTabs) staticTabs.style.display = 'flex';
-    staticSecs.forEach(k => {
-      const s = $(`rsec-${k}`);
-      if (s) s.style.display = '';
-    });
-
-    // Populate Fields from structured_record
-    const sr = (record.structured_record && Object.keys(record.structured_record).length > 0)
-      ? record.structured_record
-      : (record.original_ai_extraction || {});
-    const p_info = sr.personal_information || {};
-    const m_hist = sr.medical_history || {};
-    const f_hist = sr.family_history || {};
-    const h_asmt = sr.health_assessment || {};
-    const s_exam = sr.system_examination || sr.systemic_examination || {};
-    const vis = sr.vision || {};
-    const den = sr.dental || {};
-    const ref = sr.referral || {};
-
-    const getVal = (grp, key, fallback = '') => {
-      if (!grp || !grp[key]) return fallback;
-      const v = grp[key];
-      if (typeof v === 'object' && v !== null) return v.value !== undefined && v.value !== null ? v.value : fallback;
-      return v || fallback;
-    };
-
-    const getDetails = (grp, key) => {
-      if (!grp || !grp[key]) return '';
-      const v = grp[key];
-      if (typeof v === 'object' && v !== null) return v.details || v.relationship || v.notes || '';
-      return '';
-    };
-
-    // Tab 1: Personal
-    if ($('rev-name')) $('rev-name').value = getVal(p_info, 'full_name', record.person_name || '');
-    if ($('rev-age')) $('rev-age').value = getVal(p_info, 'age', record.age || '');
-    if ($('rev-age-unknown-banner')) {
-      const pscreen = record.paediatric_screening || {};
-      const ageVal = $('rev-age') ? $('rev-age').value.trim() : '';
-      const isIncomplete = pscreen.screening_status === 'incomplete' || (!ageVal && !record.age);
-      $('rev-age-unknown-banner').style.display = isIncomplete ? 'block' : 'none';
-    }
-    if ($('rev-gender')) {
-      const gRaw = String(getVal(p_info, 'gender', record.gender || '')).trim().toLowerCase();
-      if (gRaw.startsWith('f') || gRaw === 'girl' || gRaw === 'woman') {
-        $('rev-gender').value = 'Female';
-      } else if (gRaw.startsWith('m') || gRaw === 'boy' || gRaw === 'man') {
-        $('rev-gender').value = 'Male';
-      } else if (gRaw.startsWith('o')) {
-        $('rev-gender').value = 'Other';
-      } else {
-        $('rev-gender').value = getVal(p_info, 'gender', record.gender || 'Male');
-      }
-    }
-    if ($('rev-blood-group')) $('rev-blood-group').value = getVal(p_info, 'blood_group', record.blood_group || '');
-    if ($('rev-dob')) $('rev-dob').value = getVal(p_info, 'dob', record.dob || '');
-    if ($('rev-exam-date')) $('rev-exam-date').value = getVal(h_asmt, 'exam_date', getVal(h_asmt, 'examination_date', record.exam_date || record.examination_date || ''));
-    if ($('rev-doc-id')) $('rev-doc-id').value = getVal(p_info, 'doc_id', record.moc_doc_id || '');
-    if ($('rev-adm-id')) $('rev-adm-id').value = getVal(p_info, 'admission_id', record.admission_id || '');
-    const resolveClassSecVal = () => {
-      let v = getVal(p_info, 'class_and_section',
-              getVal(p_info, 'class_section',
-              getVal(p_info, 'std_and_sec',
-              getVal(sr, 'class_and_section',
-              getVal(sr, 'class_section',
-              getVal(record, 'class_and_section',
-              getVal(record, 'class_section',
-              getVal(record, 'std_and_sec',
-              getVal(record.fields || {}, 'class_and_section', '')))))))));
-      if (!v) {
-        const c = getVal(p_info, 'course_dept', getVal(p_info, 'year_of_study', getVal(sr, 'class', getVal(record, 'class', ''))));
-        const s = getVal(p_info, 'section', getVal(sr, 'section', getVal(record, 'section', '')));
-        if (c && s) v = `${c}-${s}`;
-        else if (c) v = c;
-        else if (s) v = s;
-      }
-      return v;
-    };
-    if ($('rev-class-and-section')) $('rev-class-and-section').value = resolveClassSecVal();
-    if ($('rev-school')) $('rev-school').value = getVal(p_info, 'school_college_name', record.school_name || '');
-    if ($('rev-mobile')) $('rev-mobile').value = getVal(p_info, 'mobile_number', record.mobile_number || '');
-    if ($('rev-address')) $('rev-address').value = getVal(p_info, 'address', record.address || '');
-    if ($('rev-height')) $('rev-height').value = getVal(h_asmt, 'height_cm', record.height || '');
-    if ($('rev-weight')) $('rev-weight').value = getVal(h_asmt, 'weight_kg', record.weight || '');
-    if ($('rev-bp')) $('rev-bp').value = getVal(h_asmt, 'blood_pressure_mmhg', record.blood_pressure || '');
-    if ($('rev-pulse')) $('rev-pulse').value = getVal(h_asmt, 'pulse_bpm', record.pulse || '');
-    if ($('rev-rbs')) $('rev-rbs').value = getVal(h_asmt, 'random_blood_sugar_mgdl', '');
-    if ($('rev-waist')) $('rev-waist').value = getVal(h_asmt, 'waist_circumference_cm', getVal(h_asmt, 'waist_cm', getVal(h_asmt, 'waist', record.waist_circumference || '')));
-    const paedData = sr.paediatric_growth || sr.paediatric_screening || {};
-    const rawAtr = getVal(paedData, 'atr_degrees', getVal(paedData, 'spinal_caliper_atr', getVal(h_asmt, 'atr_degrees', getVal(h_asmt, 'spinal_caliper_atr', record.spinal_caliper_atr ?? record.atr ?? ''))));
-    if ($('rev-atr')) $('rev-atr').value = rawAtr ? String(rawAtr).replace(/[^0-9.]/g, '') : '';
-
-    // Tab 2: Medical
-    const formatMed = (k) => {
-      const v = getVal(m_hist, k, '');
-      const d = getDetails(m_hist, k);
-      return (v && d) ? `${v} — ${d}` : (v || d);
-    };
-    if ($('rev-allergies')) $('rev-allergies').value = formatMed('known_allergies');
-    if ($('rev-surgery')) $('rev-surgery').value = formatMed('previous_surgery_hospitalization');
-    if ($('rev-medications')) $('rev-medications').value = formatMed('current_previous_medications');
-    if ($('rev-abdominal')) $('rev-abdominal').value = formatMed('abdominal_pain_indigestion_constipation');
-    if ($('rev-ent')) $('rev-ent').value = formatMed('skin_hair_ear_nose_problems');
-    if ($('rev-activity')) $('rev-activity').value = formatMed('physical_activity');
-    
-    // Social History (Alcohol / Smoking) - Strictly suppressed for pediatric screening
-    const isPaedRecord = (record.target_group === 'paediatric' || record.is_paediatric || !record.target_group || record.target_group === 'school_health' || true);
-    const socialVal = formatMed('social_history');
-    if ($('rev-social')) $('rev-social').value = isPaedRecord ? (socialVal || 'N/A (Pediatric Screening)') : socialVal;
-    if ($('rev-social-container')) {
-      $('rev-social-container').style.display = isPaedRecord ? 'none' : 'block';
+      }).join('');
     }
 
-    // Tab 3: Family
-    const formatFam = (k) => {
-      const v = getVal(f_hist, k, '');
-      const d = getDetails(f_hist, k);
-      return (v && d) ? `${v} (${d})` : (v || d);
-    };
-    if ($('rev-fam-diabetes')) $('rev-fam-diabetes').value = formatFam('diabetes');
-    if ($('rev-fam-hypertension')) $('rev-fam-hypertension').value = formatFam('hypertension');
-    if ($('rev-fam-heart')) $('rev-fam-heart').value = formatFam('heart_disease');
-    if ($('rev-fam-thyroid')) $('rev-fam-thyroid').value = formatFam('thyroid');
-    if ($('rev-fam-asthma')) $('rev-fam-asthma').value = formatFam('asthma');
-    if ($('rev-fam-other')) $('rev-fam-other').value = formatFam('other_conditions');
-
-    // Tab 4: Health Assessment
-    if ($('rev-pallor')) $('rev-pallor').value = getVal(h_asmt, 'pallor', '');
-    if ($('rev-icterus')) $('rev-icterus').value = getVal(h_asmt, 'icterus', '');
-    if ($('rev-cyanosis')) $('rev-cyanosis').value = getVal(h_asmt, 'cyanosis', '');
-    if ($('rev-edema')) $('rev-edema').value = getVal(h_asmt, 'edema', '');
-    if ($('rev-clubbing')) $('rev-clubbing').value = getVal(h_asmt, 'clubbing', '');
-    if ($('rev-lymph')) $('rev-lymph').value = getVal(h_asmt, 'lymphadenopathy', '');
-    if ($('rev-ecg')) $('rev-ecg').value = getVal(h_asmt, 'ecg_notes', '');
-    if ($('rev-echo')) $('rev-echo').value = getVal(h_asmt, 'echo_notes', '');
-
-    // Tab 5: Systemic
-    if ($('rev-sys-rs')) $('rev-sys-rs').value = getVal(s_exam, 'respiratory_system', '');
-    if ($('rev-sys-cvs')) $('rev-sys-cvs').value = getVal(s_exam, 'cardiovascular_system', '');
-    
-    let rawAbd = getVal(s_exam, 'abdomen', '');
-    if (rawAbd) {
-      rawAbd = rawAbd.replace(/\bexisting\b/gi, '').replace(/\(\s*\)/g, '').trim();
-      rawAbd = rawAbd.replace(/\b(and|or)\s*$/i, '').trim();
-      rawAbd = rawAbd.replace(/[,;\-\s]+$/, '').trim();
-      if (/^(normal|nad)$/i.test(rawAbd) || (/normal/i.test(rawAbd) && /nad/i.test(rawAbd))) {
-        rawAbd = 'Soft, non-tender, no organomegaly';
-      }
-    } else {
-      rawAbd = 'Soft, non-tender, no organomegaly';
-    }
-    if ($('rev-sys-abdomen')) $('rev-sys-abdomen').value = rawAbd;
-
-    let rawCns = getVal(s_exam, 'central_nervous_system', '');
-    if (rawCns) {
-      rawCns = rawCns.replace(/\(\s*\)/g, '').trim();
-      rawCns = rawCns.replace(/\b(and|or)\s*$/i, '').trim();
-      rawCns = rawCns.replace(/[,;\-\s]+$/, '').trim();
-      if (/^(normal|nad)$/i.test(rawCns) || (/normal/i.test(rawCns) && /nad/i.test(rawCns))) {
-        rawCns = 'Conscious and oriented, normal reflexes';
-      }
-    } else {
-      rawCns = 'Conscious and oriented, normal reflexes';
-    }
-    if ($('rev-sys-cns')) $('rev-sys-cns').value = rawCns;
-
-    // ENT 4 Independent Fields (Otoscopy RE/LE, Nose, Throat)
-    const otoRear = getVal(s_exam, 'otoscope_right_ear', getVal(s_exam, 'otoscopy_right_ear', getVal(sr, 'otoscope_right_ear', record.otoscopy_right || record.otoscope_right_ear || '')));
-    const otoLear = getVal(s_exam, 'otoscope_left_ear', getVal(s_exam, 'otoscopy_left_ear', getVal(sr, 'otoscope_left_ear', record.otoscopy_left || record.otoscope_left_ear || '')));
-    const sysNose = getVal(s_exam, 'sys_nose', getVal(s_exam, 'nose', getVal(sr, 'sys_nose', record.sys_nose || '')));
-    const sysThroat = getVal(s_exam, 'sys_throat', getVal(s_exam, 'throat', getVal(sr, 'sys_throat', record.sys_throat || '')));
-
-    if ($('rev-ent-rear')) $('rev-ent-rear').value = otoRear;
-    if ($('rev-ent-lear')) $('rev-ent-lear').value = otoLear;
-    if ($('rev-ent-nose')) $('rev-ent-nose').value = sysNose;
-    if ($('rev-ent-throat')) $('rev-ent-throat').value = sysThroat;
-
-    const entVal = otoRear || otoLear || sysNose || sysThroat || getVal(s_exam, 'ent', '') || getVal(s_exam, 'ear', '') || record.otoscopy_findings || '';
-    if ($('rev-sys-ent')) $('rev-sys-ent').value = entVal;
-    const skinVal = getVal(s_exam, 'skin', '') || getVal(s_exam, 'hair', '');
-    if ($('rev-sys-skin')) $('rev-sys-skin').value = skinVal;
-
-    // Tab 6: Vision & Dental
-    if ($('rev-va-right')) $('rev-va-right').value = getVal(vis, 'distant_vision_right', getVal(vis, 'right_eye', getVal(vis, 'vision_distant_right', record.vision_distant_right || '')));
-    if ($('rev-va-left')) $('rev-va-left').value = getVal(vis, 'distant_vision_left', getVal(vis, 'left_eye', getVal(vis, 'vision_distant_left', record.vision_distant_left || '')));
-    if ($('rev-vision-category')) $('rev-vision-category').value = getVal(vis, 'vision_category', getVal(vis, 'vision_aid_status', getVal(vis, 'vision_type', record.vision_aid_status || record.vision_category || '')));
-    if ($('rev-dental-status')) $('rev-dental-status').value = getVal(den, 'normal', getVal(den, 'dental_status', getVal(den, 'dental', '')));
-    if ($('rev-dental-advice')) $('rev-dental-advice').value = getVal(den, 'advice', getVal(den, 'dental_advice', ''));
-
-    // Tab 7: Referral & Doctor Notes
-    if ($('rev-referral')) $('rev-referral').value = getVal(ref, 'specialist_referred_to', record.referral_details || '');
-    if ($('rev-doc-sign')) $('rev-doc-sign').value = getVal(ref, 'doctor_signature_present', '');
-    if ($('rev-doctor-notes')) $('rev-doctor-notes').value = record.reviewer_notes || '';
-
-    // Uncertain fields badges
-    const uncertain = record.uncertain_fields || [];
-    if ($('badge-name')) $('badge-name').style.display = uncertain.includes('person_name') ? 'inline-flex' : 'none';
-    if ($('badge-bp')) $('badge-bp').style.display = uncertain.includes('blood_pressure') ? 'inline-flex' : 'none';
-    if ($('badge-allergies')) $('badge-allergies').style.display = uncertain.includes('known_allergies') ? 'inline-flex' : 'none';
-    if ($('badge-dob')) $('badge-dob').style.display = (uncertain.includes('dob') || uncertain.includes('date_of_birth')) ? 'inline-flex' : 'none';
-    if ($('badge-exam-date')) $('badge-exam-date').style.display = (uncertain.includes('exam_date') || uncertain.includes('examination_date')) ? 'inline-flex' : 'none';
-    if ($('badge-age')) $('badge-age').style.display = (uncertain.includes('age') || uncertain.includes('age_years')) ? 'inline-flex' : 'none';
-
-    // Consent Gating initialization
-    const consentGiven = (record.consent_given !== 0 && record.consent_given !== false) &&
-      (getVal(p_info, 'consent_screening', '') !== 'No');
-    if ($('rev-consent-screening')) $('rev-consent-screening').checked = consentGiven;
-    onConsentChanged();
-
-    // Focused Bounding Box Crop rendering
-    renderFocusedCropSnippets(record);
-
-    // Rule 4.8: For field_worker, clinical fields are read-only (visibly disabled)
-    const currentRole = getCurrentUserRole();
-    const isFieldWorker = currentRole === 'field_worker';
-    const identityInputs = new Set([
-      'rev-name', 'rev-age', 'rev-gender', 'rev-dob', 'rev-exam-date', 'rev-mobile',
-      'rev-address', 'rev-id-num', 'rev-institution', 'rev-class', 'rev-section', 'rev-class-and-section', 'rev-roll'
-    ]);
-
-    const reviewInputs = document.querySelectorAll('#review-screen input, #review-screen select, #review-screen textarea');
-    reviewInputs.forEach(el => {
-      if (!el.id) return;
-      if (isFieldWorker) {
-        if (!identityInputs.has(el.id)) {
-          el.disabled = true;
-          el.style.opacity = '0.6';
-          el.style.cursor = 'not-allowed';
-          el.style.backgroundColor = '#f1f5f9';
-        } else {
-          el.disabled = false;
-          el.style.opacity = '1';
-          el.style.cursor = '';
-          el.style.backgroundColor = '';
-        }
-      } else {
-        el.disabled = false;
-        el.style.opacity = '1';
-        el.style.cursor = '';
-        el.style.backgroundColor = '';
-      }
-    });
-
+    // Role adaptation for Approve button
     const apprBtn = $('approve-btn');
     if (apprBtn) {
       apprBtn.style.display = '';
@@ -3773,1796 +3861,2330 @@ function proceedToPairsScreen() {
       } else {
         apprBtn.innerHTML = `
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-          Approve & Bill Paper
+          Approve & Finalize Record
         `;
       }
     }
 
-
+    if (tabs.length > 0) {
+      switchDynamicReviewTab(tabs[0].id);
+    }
     evaluateAndApplyFieldHighlighting(record);
-    updateAssessmentVitalsSummary();
     attachReviewFieldEventListeners();
-    switchReviewTab('personal');
+    return true;
+  } catch (err) {
+    console.warn('Dynamic template review rendering failed, falling back to static review tabs:', err);
+    renderStaticReview(record);
+    return false;
+  }
+}
+
+export function renderStaticReview(record) {
+  const dynTabsContainer = $('dynamic-review-tabs');
+  const dynContentContainer = $('dynamic-review-content');
+  const staticTabs = $('static-review-tabs');
+  const staticSecs = ['personal', 'vitals', 'medical', 'family', 'health', 'system', 'vision', 'referral'];
+
+  if (dynTabsContainer) dynTabsContainer.style.display = 'none';
+  if (dynContentContainer) dynContentContainer.style.display = 'none';
+  if (staticTabs) staticTabs.style.display = 'flex';
+  staticSecs.forEach(k => {
+    const s = $(`rsec-${k}`);
+    if (s) s.style.display = '';
+  });
+
+  // Populate Fields from structured_record
+  const sr = (record.structured_record && Object.keys(record.structured_record).length > 0)
+    ? record.structured_record
+    : (record.original_ai_extraction || {});
+  const p_info = sr.personal_information || {};
+  const m_hist = sr.medical_history || {};
+  const f_hist = sr.family_history || {};
+  const h_asmt = sr.health_assessment || {};
+  const s_exam = sr.system_examination || sr.systemic_examination || {};
+  const vis = sr.vision || {};
+  const den = sr.dental || {};
+  const ref = sr.referral || {};
+
+  const getVal = (grp, key, fallback = '') => {
+    if (!grp || !grp[key]) return fallback;
+    const v = grp[key];
+    if (typeof v === 'object' && v !== null) return v.value !== undefined && v.value !== null ? v.value : fallback;
+    return v || fallback;
+  };
+
+  const getDetails = (grp, key) => {
+    if (!grp || !grp[key]) return '';
+    const v = grp[key];
+    if (typeof v === 'object' && v !== null) return v.details || v.relationship || v.notes || '';
+    return '';
+  };
+
+  // Tab 1: Personal
+  if ($('rev-name')) $('rev-name').value = getVal(p_info, 'full_name', record.person_name || '');
+  if ($('rev-age')) $('rev-age').value = getVal(p_info, 'age', record.age || '');
+  if ($('rev-age-unknown-banner')) {
+    const pscreen = record.paediatric_screening || {};
+    const ageVal = $('rev-age') ? $('rev-age').value.trim() : '';
+    const isIncomplete = pscreen.screening_status === 'incomplete' || (!ageVal && !record.age);
+    $('rev-age-unknown-banner').style.display = isIncomplete ? 'block' : 'none';
+  }
+  if ($('rev-gender')) {
+    const gRaw = String(getVal(p_info, 'gender', record.gender || '')).trim().toLowerCase();
+    if (gRaw.startsWith('f') || gRaw === 'girl' || gRaw === 'woman') {
+      $('rev-gender').value = 'Female';
+    } else if (gRaw.startsWith('m') || gRaw === 'boy' || gRaw === 'man') {
+      $('rev-gender').value = 'Male';
+    } else if (gRaw.startsWith('o')) {
+      $('rev-gender').value = 'Other';
+    } else {
+      $('rev-gender').value = getVal(p_info, 'gender', record.gender || 'Male');
+    }
+  }
+  if ($('rev-blood-group')) $('rev-blood-group').value = getVal(p_info, 'blood_group', record.blood_group || '');
+  if ($('rev-dob')) $('rev-dob').value = getVal(p_info, 'dob', record.dob || '');
+  if ($('rev-exam-date')) $('rev-exam-date').value = getVal(h_asmt, 'exam_date', getVal(h_asmt, 'examination_date', record.exam_date || record.examination_date || ''));
+  if ($('rev-doc-id')) $('rev-doc-id').value = getVal(p_info, 'doc_id', record.moc_doc_id || '');
+  if ($('rev-adm-id')) $('rev-adm-id').value = getVal(p_info, 'admission_id', record.admission_id || '');
+  const resolveClassSecVal = () => {
+    let v = getVal(p_info, 'class_and_section',
+      getVal(p_info, 'class_section',
+        getVal(p_info, 'std_and_sec',
+          getVal(sr, 'class_and_section',
+            getVal(sr, 'class_section',
+              getVal(record, 'class_and_section',
+                getVal(record, 'class_section',
+                  getVal(record, 'std_and_sec',
+                    getVal(record.fields || {}, 'class_and_section', '')))))))));
+    if (!v) {
+      const c = getVal(p_info, 'course_dept', getVal(p_info, 'year_of_study', getVal(sr, 'class', getVal(record, 'class', ''))));
+      const s = getVal(p_info, 'section', getVal(sr, 'section', getVal(record, 'section', '')));
+      if (c && s) v = `${c}-${s}`;
+      else if (c) v = c;
+      else if (s) v = s;
+    }
+    return v;
+  };
+  if ($('rev-class-and-section')) $('rev-class-and-section').value = resolveClassSecVal();
+  if ($('rev-school')) $('rev-school').value = getVal(p_info, 'school_college_name', record.school_name || '');
+  if ($('rev-parent-name')) $('rev-parent-name').value = getVal(p_info, 'parent_or_spouse', record.parent_guardian_name || '');
+  if ($('rev-mobile')) $('rev-mobile').value = getVal(p_info, 'mobile_number', record.mobile_number || '');
+  if ($('rev-email')) $('rev-email').value = getVal(p_info, 'email', record.email || '');
+  if ($('rev-address')) $('rev-address').value = getVal(p_info, 'address', record.address || '');
+
+  // Tab 2: Vitals & ATR
+  if ($('rev-height')) $('rev-height').value = getVal(h_asmt, 'height_cm', record.height || '');
+  if ($('rev-weight')) $('rev-weight').value = getVal(h_asmt, 'weight_kg', record.weight || '');
+  const paedData = sr.paediatric_growth || sr.paediatric_screening || {};
+  let bmiInit = getVal(h_asmt, 'bmi', getVal(paedData, 'bmi', getVal(sr, 'bmi', record.bmi || '')));
+  if (!bmiInit) {
+    const hTmp = parseFloat(getVal(h_asmt, 'height_cm', record.height || ''));
+    const wTmp = parseFloat(getVal(h_asmt, 'weight_kg', record.weight || ''));
+    if (!isNaN(hTmp) && !isNaN(wTmp) && hTmp > 30 && wTmp > 1) {
+      bmiInit = (wTmp / Math.pow(hTmp / 100, 2)).toFixed(1);
+    }
+  }
+  if ($('rev-bmi')) $('rev-bmi').value = bmiInit;
+  if ($('rev-bp')) $('rev-bp').value = getVal(h_asmt, 'blood_pressure_mmhg', record.blood_pressure || '');
+  if ($('rev-pulse')) $('rev-pulse').value = getVal(h_asmt, 'pulse_bpm', record.pulse || '');
+  if ($('rev-rbs')) $('rev-rbs').value = getVal(h_asmt, 'random_blood_sugar_mgdl', '');
+  if ($('rev-waist')) $('rev-waist').value = getVal(h_asmt, 'waist_circumference_cm', getVal(h_asmt, 'waist_cm', getVal(h_asmt, 'waist', record.waist_circumference || '')));
+  if ($('rev-vital-signs-status')) $('rev-vital-signs-status').value = getVal(h_asmt, 'vital_signs_status', getVal(sr, 'vital_signs_status', record.vital_signs_status || ''));
+  if ($('rev-vital-signs-details')) $('rev-vital-signs-details').value = getVal(h_asmt, 'vital_signs_details', getDetails(h_asmt, 'vital_signs_status') || getVal(sr, 'vital_signs_details', record.vital_signs_details || ''));
+  const rawAtr = getVal(paedData, 'atr_degrees', getVal(paedData, 'spinal_caliper_atr', getVal(h_asmt, 'atr_degrees', getVal(h_asmt, 'spinal_caliper_atr', record.spinal_caliper_atr ?? record.atr ?? ''))));
+  if ($('rev-atr')) $('rev-atr').value = rawAtr ? String(rawAtr).replace(/[^0-9.]/g, '') : '';
+
+  // Tab 3: Medical History
+  const formatMed = (k) => {
+    const v = getVal(m_hist, k, '');
+    const d = getDetails(m_hist, k);
+    if (v && d && !String(v).toLowerCase().includes(String(d).toLowerCase())) return `${v} — ${d}`;
+    return v || d;
+  };
+  const formatMedMulti = (keys, fallback = '') => {
+    for (const k of keys) {
+      const res = formatMed(k);
+      if (res) return res;
+      const top = getVal(sr, k, '');
+      if (top) return top;
+    }
+    return fallback;
+  };
+  if ($('rev-allergies')) $('rev-allergies').value = formatMedMulti(['known_allergies', 'allergies'], record.known_allergies || '');
+  if ($('rev-surgery')) $('rev-surgery').value = formatMedMulti(['previous_surgery_hospitalization', 'past_surgery']);
+  if ($('rev-medications')) $('rev-medications').value = formatMedMulti(['current_previous_medications', 'current_medication', 'medications'], record.current_medication || '');
+  if ($('rev-vaccinated')) $('rev-vaccinated').value = formatMedMulti(['vaccinated_for_age', 'immunization_status'], record.vaccinated_for_age || record.immunization_status || '');
+  if ($('rev-behaviour')) $('rev-behaviour').value = formatMedMulti(['behaviour_concerns']);
+  if ($('rev-other-medical')) $('rev-other-medical').value = formatMedMulti(['other_medical_issues']);
+  if ($('rev-abdominal')) $('rev-abdominal').value = formatMed('abdominal_pain_indigestion_constipation');
+  if ($('rev-ent')) $('rev-ent').value = formatMed('skin_hair_ear_nose_problems');
+  if ($('rev-activity')) $('rev-activity').value = formatMed('physical_activity');
+
+  // Social History (Alcohol / Smoking) - suppressed for paediatric screening records
+  const isPaedRecord = (record.target_group === 'paediatric' || Boolean(record.is_paediatric) || record.target_group === 'school_health' || record.form_family === 'paediatric' || !record.target_group);
+  const socialVal = formatMed('social_history');
+  if ($('rev-social')) $('rev-social').value = isPaedRecord ? (socialVal || 'N/A (Pediatric Screening)') : socialVal;
+  if ($('rev-social-container')) {
+    $('rev-social-container').style.display = isPaedRecord ? 'none' : 'block';
   }
 
+  // Tab 4: Family History
+  const famAdults = getVal(f_hist, 'family_adults_count', getVal(sr, 'family_adults_count', record.family_adults_count || ''));
+  const famMinors = getVal(f_hist, 'family_minors_count', getVal(sr, 'family_minors_count', record.family_minors_count || ''));
+  let famTotal = getVal(f_hist, 'immediate_family_count', getVal(sr, 'immediate_family_count', record.immediate_family_count || ''));
+  if (!famTotal && famAdults !== '' && famMinors !== '') {
+    const aNum = parseInt(famAdults, 10);
+    const mNum = parseInt(famMinors, 10);
+    if (!isNaN(aNum) && !isNaN(mNum)) famTotal = String(aNum + mNum);
+  }
+  if ($('rev-fam-adults')) $('rev-fam-adults').value = famAdults;
+  if ($('rev-fam-minors')) $('rev-fam-minors').value = famMinors;
+  if ($('rev-fam-total')) $('rev-fam-total').value = famTotal;
+  if ($('rev-pediatrician')) $('rev-pediatrician').value = getVal(f_hist, 'pediatrician_name', getVal(sr, 'pediatrician_name', record.pediatrician_name || ''));
 
-  export function onConsentChanged() {
-    const isConsentGiven = $('rev-consent-screening')?.checked ?? true;
-    const alertWithheld = $('alert-consent-withheld');
-    const approveBtn = $('approve-btn');
-    if (alertWithheld) {
-      alertWithheld.style.display = isConsentGiven ? 'none' : 'block';
+  const formatFam = (k) => {
+    const v = getVal(f_hist, k, '');
+    const d = getDetails(f_hist, k);
+    return (v && d) ? `${v} (${d})` : (v || d);
+  };
+  if ($('rev-fam-diabetes')) $('rev-fam-diabetes').value = formatFam('diabetes');
+  if ($('rev-fam-hypertension')) $('rev-fam-hypertension').value = formatFam('hypertension');
+  if ($('rev-fam-heart')) $('rev-fam-heart').value = formatFam('heart_disease');
+  if ($('rev-fam-thyroid')) $('rev-fam-thyroid').value = formatFam('thyroid');
+  if ($('rev-fam-asthma')) $('rev-fam-asthma').value = formatFam('asthma');
+  if ($('rev-fam-other')) $('rev-fam-other').value = formatFam('other_conditions');
+
+  // Tab 5: Health Assessment
+  if ($('rev-gait-status')) $('rev-gait-status').value = getVal(s_exam, 'gait_status', getVal(h_asmt, 'gait_status', getVal(sr, 'gait_status', record.gait_status || '')));
+  if ($('rev-gait-details')) $('rev-gait-details').value = getVal(s_exam, 'gait_details', getVal(h_asmt, 'gait_details', getDetails(s_exam, 'gait_status') || getVal(sr, 'gait_details', record.gait_details || '')));
+  if ($('rev-pallor')) $('rev-pallor').value = getVal(h_asmt, 'pallor', '');
+  if ($('rev-icterus')) $('rev-icterus').value = getVal(h_asmt, 'icterus', '');
+  if ($('rev-cyanosis')) $('rev-cyanosis').value = getVal(h_asmt, 'cyanosis', '');
+  if ($('rev-edema')) $('rev-edema').value = getVal(h_asmt, 'edema', '');
+  if ($('rev-clubbing')) $('rev-clubbing').value = getVal(h_asmt, 'clubbing', '');
+  if ($('rev-lymph')) $('rev-lymph').value = getVal(h_asmt, 'lymphadenopathy', '');
+  if ($('rev-ecg')) $('rev-ecg').value = getVal(h_asmt, 'ecg_notes', '');
+  if ($('rev-echo')) $('rev-echo').value = getVal(h_asmt, 'echo_notes', '');
+
+  // Tab 6: Systemic & ENT
+  if ($('rev-sys-rs')) $('rev-sys-rs').value = getVal(s_exam, 'respiratory_system', '');
+  if ($('rev-sys-cvs')) $('rev-sys-cvs').value = getVal(s_exam, 'cardiovascular_system', '');
+
+  let rawAbd = getVal(s_exam, 'abdomen', '');
+  if (rawAbd) {
+    rawAbd = rawAbd.replace(/\bexisting\b/gi, '').replace(/\(\s*\)/g, '').trim();
+    rawAbd = rawAbd.replace(/\b(and|or)\s*$/i, '').trim();
+    rawAbd = rawAbd.replace(/[,;\-\s]+$/, '').trim();
+    if (/^nad$/i.test(rawAbd)) {
+      rawAbd = 'NAD';
+    } else if (/^normal$/i.test(rawAbd) || (/normal/i.test(rawAbd) && /nad/i.test(rawAbd)) || /^soft,?\s*non-?tender/i.test(rawAbd)) {
+      rawAbd = 'Normal';
     }
-    if (approveBtn) {
-      if (!isConsentGiven) {
-        approveBtn.disabled = true;
-        approveBtn.title = "Consent Withheld: Patient or parental consent is required before approval.";
+  } else {
+    rawAbd = 'Normal';
+  }
+  if ($('rev-sys-abdomen')) $('rev-sys-abdomen').value = rawAbd;
+
+  let rawCns = getVal(s_exam, 'central_nervous_system', '');
+  if (rawCns) {
+    rawCns = rawCns.replace(/\(\s*\)/g, '').trim();
+    rawCns = rawCns.replace(/\b(and|or)\s*$/i, '').trim();
+    rawCns = rawCns.replace(/[,;\-\s]+$/, '').trim();
+    if (/^nad$/i.test(rawCns)) {
+      rawCns = 'NAD';
+    } else if (/^normal$/i.test(rawCns) || (/normal/i.test(rawCns) && /nad/i.test(rawCns)) || /^conscious\s*(and|&)?\s*oriented/i.test(rawCns)) {
+      rawCns = 'Normal';
+    }
+  } else {
+    rawCns = 'Normal';
+  }
+  if ($('rev-sys-cns')) $('rev-sys-cns').value = rawCns;
+
+  // Helper: combine status + exact abnormality detail; never default blank ENT fields to Normal
+  const formatSystemEnt = (keys, fallback = '') => {
+    for (const k of keys) {
+      const raw = s_exam ? s_exam[k] : undefined;
+      if (raw && typeof raw === 'object') {
+        const v = String(raw.value ?? '').trim();
+        const d = String(raw.details ?? raw.notes ?? '').trim();
+        if (d && (!v || /^(abnormal|yes|present|other[s]?)$/i.test(v))) return d;
+        if (v && d && !v.toLowerCase().includes(d.toLowerCase())) return `${v} — ${d}`;
+        if (v) return v;
+      } else if (raw !== undefined && raw !== null && String(raw).trim()) {
+        return String(raw).trim();
+      }
+      const topVal = getVal(sr, k, '');
+      if (topVal) return topVal;
+    }
+    return fallback;
+  };
+
+  // ENT 4 Independent Fields (Otoscopy RE/LE, Nose, Throat)
+  const otoRear = formatSystemEnt(['otoscope_right_ear', 'otoscopy_right_ear'], record.otoscopy_right || record.otoscope_right_ear || '');
+  const otoLear = formatSystemEnt(['otoscope_left_ear', 'otoscopy_left_ear'], record.otoscopy_left || record.otoscope_left_ear || '');
+  const sysNose = formatSystemEnt(['sys_nose', 'nose'], record.sys_nose || '');
+  const sysThroat = formatSystemEnt(['sys_throat', 'throat'], record.sys_throat || '');
+
+  if ($('rev-ent-rear')) $('rev-ent-rear').value = otoRear;
+  if ($('rev-ent-lear')) $('rev-ent-lear').value = otoLear;
+  if ($('rev-ent-nose')) $('rev-ent-nose').value = sysNose;
+  if ($('rev-ent-throat')) $('rev-ent-throat').value = sysThroat;
+
+  const entVal = [otoRear, otoLear, sysNose, sysThroat].filter(Boolean).join(' | ') || getVal(s_exam, 'ent', '') || getVal(s_exam, 'ear', '') || record.otoscopy_findings || '';
+  if ($('rev-sys-ent')) $('rev-sys-ent').value = entVal;
+  const skinVal = formatSystemEnt(['skin', 'sys_skin'], '');
+  if ($('rev-sys-skin')) $('rev-sys-skin').value = skinVal;
+  const hairVal = formatSystemEnt(['hair', 'sys_hair'], '');
+  if ($('rev-sys-hair')) $('rev-sys-hair').value = hairVal;
+
+  const sysOthersVal = getVal(s_exam, 'sys_other_systems', getVal(s_exam, 'others', getVal(sr, 'sys_other_systems', record.sys_other_systems || '')));
+  if ($('rev-sys-others')) $('rev-sys-others').value = sysOthersVal;
+
+  // Tab 6: Vision & Dental
+  if ($('rev-va-right')) $('rev-va-right').value = getVal(vis, 'distant_vision_right', getVal(vis, 'right_eye', getVal(vis, 'vision_distant_right', record.vision_distant_right || '')));
+  if ($('rev-va-left')) $('rev-va-left').value = getVal(vis, 'distant_vision_left', getVal(vis, 'left_eye', getVal(vis, 'vision_distant_left', record.vision_distant_left || '')));
+  if ($('rev-vision-category')) $('rev-vision-category').value = getVal(vis, 'vision_category', getVal(vis, 'vision_aid_status', getVal(vis, 'vision_type', record.vision_aid_status || record.vision_category || '')));
+  if ($('rev-dental-status')) $('rev-dental-status').value = getVal(den, 'normal', getVal(den, 'dental_status', getVal(den, 'dental', '')));
+  if ($('rev-dental-abnormality')) $('rev-dental-abnormality').value = getVal(den, 'abnormality', getVal(den, 'dental_abnormality', record.dental_abnormality || ''));
+  if ($('rev-dental-advice')) $('rev-dental-advice').value = getVal(den, 'advice', getVal(den, 'dental_advice', ''));
+
+  // Tab 7: Referral & Doctor Notes
+  if ($('rev-doctor-advice')) $('rev-doctor-advice').value = getVal(ref, 'doctor_advice', getVal(sr, 'doctor_advice', record.doctor_advice || ''));
+  if ($('rev-referral')) $('rev-referral').value = getVal(ref, 'specialist_referred_to', record.referral_details || '');
+  if ($('rev-doc-sign')) $('rev-doc-sign').value = getVal(ref, 'doctor_signature_present', '');
+  if ($('rev-doctor-notes')) $('rev-doctor-notes').value = record.reviewer_notes || '';
+
+  // Uncertain fields badges
+  const uncertain = record.uncertain_fields || [];
+  if ($('badge-name')) $('badge-name').style.display = uncertain.includes('person_name') ? 'inline-flex' : 'none';
+  if ($('badge-bp')) $('badge-bp').style.display = uncertain.includes('blood_pressure') ? 'inline-flex' : 'none';
+  if ($('badge-allergies')) $('badge-allergies').style.display = uncertain.includes('known_allergies') ? 'inline-flex' : 'none';
+  if ($('badge-dob')) $('badge-dob').style.display = (uncertain.includes('dob') || uncertain.includes('date_of_birth')) ? 'inline-flex' : 'none';
+  if ($('badge-exam-date')) $('badge-exam-date').style.display = (uncertain.includes('exam_date') || uncertain.includes('examination_date')) ? 'inline-flex' : 'none';
+  if ($('badge-age')) $('badge-age').style.display = (uncertain.includes('age') || uncertain.includes('age_years')) ? 'inline-flex' : 'none';
+
+  // Consent Gating initialization
+  const consentGiven = (record.consent_given !== 0 && record.consent_given !== false) &&
+    (getVal(p_info, 'consent_screening', '') !== 'No');
+  if ($('rev-consent-screening')) $('rev-consent-screening').checked = consentGiven;
+  onConsentChanged();
+
+  // Focused Bounding Box Crop rendering
+  renderFocusedCropSnippets(record);
+
+  // Rule 4.8: For worker, clinical fields are read-only (visibly disabled)
+  const currentRole = getCurrentUserRole();
+  const isFieldWorker = currentRole === 'worker';
+  const identityInputs = new Set([
+    'rev-name', 'rev-age', 'rev-gender', 'rev-dob', 'rev-blood', 'rev-exam-date', 'rev-mobile',
+    'rev-address', 'rev-id-num', 'rev-adm-id', 'rev-institution', 'rev-school', 'rev-parent-name',
+    'rev-class', 'rev-section', 'rev-class-and-section', 'rev-roll'
+  ]);
+
+  const reviewInputs = document.querySelectorAll('#review input, #review select, #review textarea');
+  reviewInputs.forEach(el => {
+    if (!el.id) return;
+    if (isFieldWorker) {
+      if (!identityInputs.has(el.id)) {
+        el.disabled = true;
+        el.style.opacity = '0.6';
+        el.style.cursor = 'not-allowed';
+        el.style.backgroundColor = '#f1f5f9';
       } else {
-        approveBtn.disabled = false;
-        approveBtn.title = "";
+        el.disabled = false;
+        el.style.opacity = '1';
+        el.style.cursor = '';
+        el.style.backgroundColor = '';
       }
+    } else {
+      el.disabled = false;
+      el.style.opacity = '1';
+      el.style.cursor = '';
+      el.style.backgroundColor = '';
+    }
+  });
+
+  const apprBtn = $('approve-btn');
+  if (apprBtn) {
+    apprBtn.style.display = '';
+    if (isFieldWorker) {
+      apprBtn.innerHTML = `
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+          Approve & Complete
+        `;
+    } else {
+      apprBtn.innerHTML = `
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+          Approve & Bill Paper
+        `;
     }
   }
 
-  export async function renderFocusedCropSnippets(record) {
-    if (!record) return;
-    const uncertain = record.uncertain_fields || [];
-    let p1Src = record.page1_url || record.page1_preview || $('review-p1-img')?.src;
-    let p2Src = record.page2_url || record.page2_preview || $('review-p2-img')?.src;
 
-    if (p1Src) {
-    try {
-        p1Src = await getFileBlobUrl(p1Src);
-      } catch (err) {
-        console.warn('Could not resolve blob URL for page 1 snippet:', err);
-      }
+  evaluateAndApplyFieldHighlighting(record);
+  updateAssessmentVitalsSummary();
+  attachReviewFieldEventListeners();
+  switchReviewTab('personal');
+}
+
+
+export function onConsentChanged() {
+  const isConsentGiven = $('rev-consent-screening')?.checked ?? true;
+  const alertWithheld = $('alert-consent-withheld');
+  const approveBtn = $('approve-btn');
+  if (alertWithheld) {
+    alertWithheld.style.display = isConsentGiven ? 'none' : 'block';
+  }
+  if (approveBtn) {
+    if (!isConsentGiven) {
+      approveBtn.disabled = true;
+      approveBtn.title = "Consent Withheld: Patient or parental consent is required before approval.";
+    } else {
+      approveBtn.disabled = false;
+      approveBtn.title = "";
     }
-    if (p2Src) {
+  }
+}
+
+export async function renderFocusedCropSnippets(record) {
+  if (!record) return;
+  const uncertain = record.uncertain_fields || [];
+  let p1Src = record.page1_url || record.page1_preview || $('review-p1-img')?.src;
+  let p2Src = record.page2_url || record.page2_preview || $('review-p2-img')?.src;
+
+  if (p1Src) {
     try {
-        p2Src = await getFileBlobUrl(p2Src);
-      } catch (err) {
-        console.warn('Could not resolve blob URL for page 2 snippet:', err);
-      }
+      p1Src = await getFileBlobUrl(p1Src);
+    } catch (err) {
+      console.warn('Could not resolve blob URL for page 1 snippet:', err);
     }
-
-    const fieldCropDefs = {
-      'person_name': { canvasId: 'crop-canvas-name', boxId: 'crop-preview-name', src: p1Src, region: { x: 0.08, y: 0.04, w: 0.55, h: 0.05 } },
-      'blood_pressure': { canvasId: 'crop-canvas-bp', boxId: 'crop-preview-bp', src: p2Src, region: { x: 0.08, y: 0.16, w: 0.40, h: 0.06 } },
-      'known_allergies': { canvasId: 'crop-canvas-allergies', boxId: 'crop-preview-allergies', src: p1Src, region: { x: 0.08, y: 0.38, w: 0.50, h: 0.06 } },
-      'dob': { canvasId: 'crop-canvas-dob', boxId: 'crop-preview-dob', src: p1Src, region: { x: 0.48, y: 0.08, w: 0.44, h: 0.05 } },
-      'date_of_birth': { canvasId: 'crop-canvas-dob', boxId: 'crop-preview-dob', src: p1Src, region: { x: 0.48, y: 0.08, w: 0.44, h: 0.05 } },
-      'exam_date': { canvasId: 'crop-canvas-exam-date', boxId: 'crop-preview-exam-date', src: p2Src, region: { x: 0.52, y: 0.02, w: 0.42, h: 0.05 } },
-      'examination_date': { canvasId: 'crop-canvas-exam-date', boxId: 'crop-preview-exam-date', src: p2Src, region: { x: 0.52, y: 0.02, w: 0.42, h: 0.05 } }
-    };
-
-    Object.entries(fieldCropDefs).forEach(([fieldKey, def]) => {
-      const box = $(def.boxId);
-      const canvas = $(def.canvasId);
-      if (!box || !canvas) return;
-
-      if (uncertain.includes(fieldKey) && def.src) {
-        box.style.display = 'block';
-        const img = new Image();
-        if (!def.src.startsWith('blob:') && !def.src.startsWith('data:')) {
-          img.crossOrigin = 'anonymous';
-        }
-        img.onload = () => {
-          const sx = def.region.x * img.naturalWidth;
-          const sy = def.region.y * img.naturalHeight;
-          const sw = def.region.w * img.naturalWidth;
-          const sh = def.region.h * img.naturalHeight;
-          canvas.width = Math.min(sw, 480);
-          canvas.height = Math.round(canvas.width * (sh / sw));
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-        };
-        img.onerror = (e) => {
-          console.warn(`Failed loading image snippet for ${fieldKey}:`, e);
-        };
-        img.src = def.src;
-      } else {
-        box.style.display = 'none';
-      }
-    });
+  }
+  if (p2Src) {
+    try {
+      p2Src = await getFileBlobUrl(p2Src);
+    } catch (err) {
+      console.warn('Could not resolve blob URL for page 2 snippet:', err);
+    }
   }
 
-  // ---------------------------------------------------------------------------
-  // Clinical Date & Completed Age Calculation Engine
-  // ---------------------------------------------------------------------------
+  const fieldCropDefs = {
+    'person_name': { canvasId: 'crop-canvas-name', boxId: 'crop-preview-name', src: p1Src, region: { x: 0.08, y: 0.04, w: 0.55, h: 0.05 } },
+    'blood_pressure': { canvasId: 'crop-canvas-bp', boxId: 'crop-preview-bp', src: p2Src, region: { x: 0.08, y: 0.16, w: 0.40, h: 0.06 } },
+    'known_allergies': { canvasId: 'crop-canvas-allergies', boxId: 'crop-preview-allergies', src: p1Src, region: { x: 0.08, y: 0.38, w: 0.50, h: 0.06 } },
+    'dob': { canvasId: 'crop-canvas-dob', boxId: 'crop-preview-dob', src: p1Src, region: { x: 0.48, y: 0.08, w: 0.44, h: 0.05 } },
+    'date_of_birth': { canvasId: 'crop-canvas-dob', boxId: 'crop-preview-dob', src: p1Src, region: { x: 0.48, y: 0.08, w: 0.44, h: 0.05 } },
+    'exam_date': { canvasId: 'crop-canvas-exam-date', boxId: 'crop-preview-exam-date', src: p2Src, region: { x: 0.52, y: 0.02, w: 0.42, h: 0.05 } },
+    'examination_date': { canvasId: 'crop-canvas-exam-date', boxId: 'crop-preview-exam-date', src: p2Src, region: { x: 0.52, y: 0.02, w: 0.42, h: 0.05 } }
+  };
 
-  export function parseClinicalDate(dateStr) {
-    if (!dateStr || typeof dateStr !== 'string') {
-      return { date: null, isAmbiguous: false, raw: '', error: 'Empty date' };
-    }
-    const s = dateStr.trim();
-    if (!s || ['none', 'null', 'nil', 'n/a', 'na', 'unknown', '???'].includes(s.toLowerCase())) {
-      return { date: null, isAmbiguous: false, raw: s, error: 'Unspecified' };
-    }
+  Object.entries(fieldCropDefs).forEach(([fieldKey, def]) => {
+    const box = $(def.boxId);
+    const canvas = $(def.canvasId);
+    if (!box || !canvas) return;
 
-    // ISO format: YYYY-MM-DD or YYYY/MM/DD
-    const isoMatch = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
-    if (isoMatch) {
-      const yr = parseInt(isoMatch[1], 10);
-      const mo = parseInt(isoMatch[2], 10);
-      const dy = parseInt(isoMatch[3], 10);
-      if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+    if (uncertain.includes(fieldKey) && def.src) {
+      box.style.display = 'block';
+      const img = new Image();
+      if (!def.src.startsWith('blob:') && !def.src.startsWith('data:')) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = () => {
+        const sx = def.region.x * img.naturalWidth;
+        const sy = def.region.y * img.naturalHeight;
+        const sw = def.region.w * img.naturalWidth;
+        const sh = def.region.h * img.naturalHeight;
+        canvas.width = Math.min(sw, 480);
+        canvas.height = Math.round(canvas.width * (sh / sw));
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      };
+      img.onerror = (e) => {
+        console.warn(`Failed loading image snippet for ${fieldKey}:`, e);
+      };
+      img.src = def.src;
+    } else {
+      box.style.display = 'none';
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Clinical Date & Completed Age Calculation Engine
+// ---------------------------------------------------------------------------
+
+export function parseClinicalDate(dateStr) {
+  if (!dateStr || typeof dateStr !== 'string') {
+    return { date: null, isAmbiguous: false, raw: '', error: 'Empty date' };
+  }
+  const s = dateStr.trim();
+  if (!s || ['none', 'null', 'nil', 'n/a', 'na', 'unknown', '???'].includes(s.toLowerCase())) {
+    return { date: null, isAmbiguous: false, raw: s, error: 'Unspecified' };
+  }
+
+  // ISO format: YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (isoMatch) {
+    const yr = parseInt(isoMatch[1], 10);
+    const mo = parseInt(isoMatch[2], 10);
+    const dy = parseInt(isoMatch[3], 10);
+    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      const d = new Date(yr, mo - 1, dy);
+      if (d.getFullYear() === yr && d.getMonth() === mo - 1 && d.getDate() === dy) {
+        return { date: d, isAmbiguous: false, raw: s, error: null };
+      }
+    }
+    return { date: null, isAmbiguous: false, raw: s, error: 'Invalid calendar date' };
+  }
+
+  // Clinical format: DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY
+  const parts = s.split(/[-/.]/);
+  if (parts.length === 3) {
+    const p0 = parts[0].trim();
+    const p1 = parts[1].trim();
+    const p2 = parts[2].trim();
+
+    if (/^\d{1,2}$/.test(p0) && /^\d{1,2}$/.test(p1) && /^\d{2,4}$/.test(p2)) {
+      const v0 = parseInt(p0, 10);
+      const v1 = parseInt(p1, 10);
+      let yr = parseInt(p2, 10);
+      if (p2.length === 2) {
+        yr = yr <= 50 ? 2000 + yr : 1900 + yr;
+      }
+
+      let isAmbiguous = false;
+      let dy = v0;
+      let mo = v1;
+
+      if (v0 <= 12 && v1 > 12 && v1 <= 31) {
+        // Inadvertent MM/DD format
+        isAmbiguous = true;
+        dy = v1;
+        mo = v0;
+      } else if (v0 <= 12 && v1 <= 12 && v0 !== v1) {
+        // Both <= 12: DD/MM is standard in Indian records, but flagged for human verification
+        isAmbiguous = true;
+      }
+
+      if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 && yr >= 1900 && yr <= 2100) {
         const d = new Date(yr, mo - 1, dy);
         if (d.getFullYear() === yr && d.getMonth() === mo - 1 && d.getDate() === dy) {
-          return { date: d, isAmbiguous: false, raw: s, error: null };
-        }
-      }
-      return { date: null, isAmbiguous: false, raw: s, error: 'Invalid calendar date' };
-    }
-
-    // Clinical format: DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY
-    const parts = s.split(/[-/.]/);
-    if (parts.length === 3) {
-      const p0 = parts[0].trim();
-      const p1 = parts[1].trim();
-      const p2 = parts[2].trim();
-
-      if (/^\d{1,2}$/.test(p0) && /^\d{1,2}$/.test(p1) && /^\d{2,4}$/.test(p2)) {
-        const v0 = parseInt(p0, 10);
-        const v1 = parseInt(p1, 10);
-        let yr = parseInt(p2, 10);
-        if (p2.length === 2) {
-          yr = yr <= 50 ? 2000 + yr : 1900 + yr;
-        }
-
-        let isAmbiguous = false;
-        let dy = v0;
-        let mo = v1;
-
-        if (v0 <= 12 && v1 > 12 && v1 <= 31) {
-          // Inadvertent MM/DD format
-          isAmbiguous = true;
-          dy = v1;
-          mo = v0;
-        } else if (v0 <= 12 && v1 <= 12 && v0 !== v1) {
-          // Both <= 12: DD/MM is standard in Indian records, but flagged for human verification
-          isAmbiguous = true;
-        }
-
-        if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 && yr >= 1900 && yr <= 2100) {
-          const d = new Date(yr, mo - 1, dy);
-          if (d.getFullYear() === yr && d.getMonth() === mo - 1 && d.getDate() === dy) {
-            return { date: d, isAmbiguous, raw: s, error: null };
-          }
+          return { date: d, isAmbiguous, raw: s, error: null };
         }
       }
     }
-
-    return { date: null, isAmbiguous: false, raw: s, error: 'Unrecognized date format' };
   }
 
-  export function calculateCompletedAge(dobStr, examDateStr) {
-    const pDob = parseClinicalDate(dobStr);
-    const pExam = parseClinicalDate(examDateStr);
+  return { date: null, isAmbiguous: false, raw: s, error: 'Unrecognized date format' };
+}
 
-    if (!pDob.date || !pExam.date) {
-      return {
-        age: null,
-        error: !pDob.date && !pExam.date ? 'Both DOB and examination date required' :
-               (!pDob.date ? 'Valid DOB required' : 'Valid examination date required'),
-        isAmbiguous: pDob.isAmbiguous || pExam.isAmbiguous
-      };
-    }
+export function calculateCompletedAge(dobStr, examDateStr) {
+  const pDob = parseClinicalDate(dobStr);
+  const pExam = parseClinicalDate(examDateStr);
 
-    if (pExam.date < pDob.date) {
-      return {
-        age: null,
-        error: 'Examination date precedes date of birth',
-        isAmbiguous: pDob.isAmbiguous || pExam.isAmbiguous
-      };
-    }
-
-    let years = pExam.date.getFullYear() - pDob.date.getFullYear();
-    const m = pExam.date.getMonth() - pDob.date.getMonth();
-    if (m < 0 || (m === 0 && pExam.date.getDate() < pDob.date.getDate())) {
-      years--;
-    }
-
+  if (!pDob.date || !pExam.date) {
     return {
-      age: Math.max(0, years),
-      error: null,
+      age: null,
+      error: !pDob.date && !pExam.date ? 'Both DOB and examination date required' :
+        (!pDob.date ? 'Valid DOB required' : 'Valid examination date required'),
       isAmbiguous: pDob.isAmbiguous || pExam.isAmbiguous
     };
   }
 
-  // ---------------------------------------------------------------------------
-  // Paediatric Screening Tables (IAP 2015 LMS + AAP CPG 2017 BP Reference)
-  // ---------------------------------------------------------------------------
-
-  const IAP_LMS_BMI = {
-    'M': {
-      2: [-0.3521, 16.4370, 0.08262],
-      3: [-0.4855, 15.9731, 0.08090],
-      4: [-0.6164, 15.6265, 0.07938],
-      5: [-0.6498, 15.4425, 0.07777],
-      6: [-1.1623, 15.4176, 0.08007],
-      7: [-1.5696, 15.4654, 0.08268],
-      8: [-1.9218, 15.6398, 0.08568],
-      9: [-2.1422, 15.9090, 0.08963],
-      10: [-2.2032, 16.2531, 0.09316],
-      11: [-2.1760, 16.7030, 0.09645],
-      12: [-2.0652, 17.2190, 0.09942],
-      13: [-1.9057, 17.7574, 0.10154],
-      14: [-1.7480, 18.3241, 0.10295],
-      15: [-1.6090, 18.8498, 0.10352],
-      16: [-1.5135, 19.3057, 0.10329],
-      17: [-1.4735, 19.6930, 0.10260],
-      18: [-1.5044, 19.9925, 0.10137],
-    },
-    'F': {
-      2: [-0.3833, 16.0280, 0.08101],
-      3: [-0.5094, 15.5253, 0.07969],
-      4: [-0.6355, 15.2073, 0.07963],
-      5: [-0.8534, 15.0957, 0.08019],
-      6: [-1.3793, 15.2278, 0.08271],
-      7: [-1.7606, 15.4562, 0.08600],
-      8: [-2.0247, 15.8252, 0.09017],
-      9: [-2.2107, 16.3186, 0.09418],
-      10: [-2.2980, 16.9076, 0.09714],
-      11: [-2.2726, 17.5509, 0.09918],
-      12: [-2.1577, 18.1952, 0.10003],
-      13: [-1.9899, 18.7945, 0.09999],
-      14: [-1.8321, 19.2974, 0.09999],
-      15: [-1.7052, 19.6956, 0.09984],
-      16: [-1.6167, 19.9748, 0.09953],
-      17: [-1.5768, 20.1515, 0.09938],
-      18: [-1.6004, 20.2212, 0.09958],
-    }
-  };
-
-  const PAED_BP_REF = {
-    'M': {
-      1: [85, 98, 102, 40, 52, 54],
-      2: [87, 101, 105, 42, 54, 58],
-      3: [88, 102, 105, 44, 56, 60],
-      4: [89, 102, 106, 46, 58, 62],
-      5: [90, 103, 107, 48, 60, 63],
-      6: [91, 104, 108, 50, 62, 65],
-      7: [92, 105, 109, 52, 64, 67],
-      8: [94, 107, 111, 54, 66, 69],
-      9: [95, 109, 113, 55, 67, 70],
-      10: [97, 111, 115, 57, 68, 72],
-      11: [99, 113, 117, 58, 70, 74],
-      12: [101, 115, 119, 59, 72, 75],
-      13: [104, 117, 121, 60, 73, 76],
-      14: [106, 120, 124, 60, 73, 76],
-      15: [109, 122, 126, 61, 74, 77],
-      16: [111, 125, 129, 63, 75, 78],
-      17: [114, 127, 131, 65, 77, 80],
-    },
-    'F': {
-      1: [84, 97, 101, 41, 53, 57],
-      2: [85, 98, 102, 43, 56, 59],
-      3: [86, 100, 104, 44, 57, 61],
-      4: [88, 101, 105, 46, 59, 62],
-      5: [89, 102, 106, 48, 61, 64],
-      6: [91, 104, 108, 50, 62, 65],
-      7: [93, 106, 110, 52, 63, 66],
-      8: [95, 108, 112, 53, 65, 68],
-      9: [96, 110, 114, 55, 67, 70],
-      10: [98, 112, 116, 56, 68, 71],
-      11: [100, 114, 118, 57, 69, 72],
-      12: [102, 116, 120, 58, 71, 74],
-      13: [104, 117, 121, 60, 72, 75],
-      14: [105, 118, 122, 61, 73, 76],
-      15: [107, 120, 124, 62, 74, 77],
-      16: [108, 121, 125, 63, 75, 78],
-      17: [108, 122, 126, 64, 76, 79],
-    }
-  };
-
-  function normCdf(z) {
-    const t = 1.0 / (1.0 + 0.2316419 * Math.abs(z));
-    const poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-    const p = 1.0 - 0.3989422803601 * Math.exp(-0.5 * z * z) * poly;
-    return z >= 0 ? p : 1.0 - p;
+  if (pExam.date < pDob.date) {
+    return {
+      age: null,
+      error: 'Examination date precedes date of birth',
+      isAmbiguous: pDob.isAmbiguous || pExam.isAmbiguous
+    };
   }
 
-  let duplicateCheckTimeout = null;
-  export async function checkDuplicatePatient() {
-    const alertEl = $('alert-duplicate-patient');
-    const alertMsg = $('alert-duplicate-patient-msg');
-    if (!alertEl) return;
+  let years = pExam.date.getFullYear() - pDob.date.getFullYear();
+  const m = pExam.date.getMonth() - pDob.date.getMonth();
+  if (m < 0 || (m === 0 && pExam.date.getDate() < pDob.date.getDate())) {
+    years--;
+  }
 
-    const name = ($('rev-name')?.value || '').trim();
-    const phone = ($('rev-mobile')?.value || '').trim();
-    const campId = state.activeRecord?.camp_id || state.selectedCampId || '';
-    const currentRecordId = state.activeRecord?.id;
+  return {
+    age: Math.max(0, years),
+    error: null,
+    isAmbiguous: pDob.isAmbiguous || pExam.isAmbiguous
+  };
+}
 
-    if (!name || name.length < 3 || !campId) {
-      alertEl.style.display = 'none';
-      return;
-    }
+// ---------------------------------------------------------------------------
+// Paediatric Screening Tables (IAP 2015 LMS + AAP CPG 2017 BP Reference)
+// ---------------------------------------------------------------------------
 
-    clearTimeout(duplicateCheckTimeout);
-    duplicateCheckTimeout = setTimeout(async () => {
+const IAP_LMS_BMI = {
+  'M': {
+    2: [-0.3521, 16.4370, 0.08262],
+    3: [-0.4855, 15.9731, 0.08090],
+    4: [-0.6164, 15.6265, 0.07938],
+    5: [-0.6498, 15.4425, 0.07777],
+    6: [-1.1623, 15.4176, 0.08007],
+    7: [-1.5696, 15.4654, 0.08268],
+    8: [-1.9218, 15.6398, 0.08568],
+    9: [-2.1422, 15.9090, 0.08963],
+    10: [-2.2032, 16.2531, 0.09316],
+    11: [-2.1760, 16.7030, 0.09645],
+    12: [-2.0652, 17.2190, 0.09942],
+    13: [-1.9057, 17.7574, 0.10154],
+    14: [-1.7480, 18.3241, 0.10295],
+    15: [-1.6090, 18.8498, 0.10352],
+    16: [-1.5135, 19.3057, 0.10329],
+    17: [-1.4735, 19.6930, 0.10260],
+    18: [-1.5044, 19.9925, 0.10137],
+  },
+  'F': {
+    2: [-0.3833, 16.0280, 0.08101],
+    3: [-0.5094, 15.5253, 0.07969],
+    4: [-0.6355, 15.2073, 0.07963],
+    5: [-0.8534, 15.0957, 0.08019],
+    6: [-1.3793, 15.2278, 0.08271],
+    7: [-1.7606, 15.4562, 0.08600],
+    8: [-2.0247, 15.8252, 0.09017],
+    9: [-2.2107, 16.3186, 0.09418],
+    10: [-2.2980, 16.9076, 0.09714],
+    11: [-2.2726, 17.5509, 0.09918],
+    12: [-2.1577, 18.1952, 0.10003],
+    13: [-1.9899, 18.7945, 0.09999],
+    14: [-1.8321, 19.2974, 0.09999],
+    15: [-1.7052, 19.6956, 0.09984],
+    16: [-1.6167, 19.9748, 0.09953],
+    17: [-1.5768, 20.1515, 0.09938],
+    18: [-1.6004, 20.2212, 0.09958],
+  }
+};
+
+const PAED_BP_REF = {
+  'M': {
+    1: [85, 98, 102, 40, 52, 54],
+    2: [87, 101, 105, 42, 54, 58],
+    3: [88, 102, 105, 44, 56, 60],
+    4: [89, 102, 106, 46, 58, 62],
+    5: [90, 103, 107, 48, 60, 63],
+    6: [91, 104, 108, 50, 62, 65],
+    7: [92, 105, 109, 52, 64, 67],
+    8: [94, 107, 111, 54, 66, 69],
+    9: [95, 109, 113, 55, 67, 70],
+    10: [97, 111, 115, 57, 68, 72],
+    11: [99, 113, 117, 58, 70, 74],
+    12: [101, 115, 119, 59, 72, 75],
+    13: [104, 117, 121, 60, 73, 76],
+    14: [106, 120, 124, 60, 73, 76],
+    15: [109, 122, 126, 61, 74, 77],
+    16: [111, 125, 129, 63, 75, 78],
+    17: [114, 127, 131, 65, 77, 80],
+  },
+  'F': {
+    1: [84, 97, 101, 41, 53, 57],
+    2: [85, 98, 102, 43, 56, 59],
+    3: [86, 100, 104, 44, 57, 61],
+    4: [88, 101, 105, 46, 59, 62],
+    5: [89, 102, 106, 48, 61, 64],
+    6: [91, 104, 108, 50, 62, 65],
+    7: [93, 106, 110, 52, 63, 66],
+    8: [95, 108, 112, 53, 65, 68],
+    9: [96, 110, 114, 55, 67, 70],
+    10: [98, 112, 116, 56, 68, 71],
+    11: [100, 114, 118, 57, 69, 72],
+    12: [102, 116, 120, 58, 71, 74],
+    13: [104, 117, 121, 60, 72, 75],
+    14: [105, 118, 122, 61, 73, 76],
+    15: [107, 120, 124, 62, 74, 77],
+    16: [108, 121, 125, 63, 75, 78],
+    17: [108, 122, 126, 64, 76, 79],
+  }
+};
+
+function normCdf(z) {
+  const t = 1.0 / (1.0 + 0.2316419 * Math.abs(z));
+  const poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+  const p = 1.0 - 0.3989422803601 * Math.exp(-0.5 * z * z) * poly;
+  return z >= 0 ? p : 1.0 - p;
+}
+
+let duplicateCheckTimeout = null;
+export async function checkDuplicatePatient() {
+  const alertEl = $('alert-duplicate-patient');
+  const alertMsg = $('alert-duplicate-patient-msg');
+  if (!alertEl) return;
+
+  const name = ($('rev-name')?.value || '').trim();
+  const phone = ($('rev-mobile')?.value || '').trim();
+  const campId = state.activeRecord?.camp_id || state.selectedCampId || '';
+  const currentRecordId = state.activeRecord?.id;
+
+  if (!name || name.length < 3 || !campId) {
+    alertEl.style.display = 'none';
+    return;
+  }
+
+  clearTimeout(duplicateCheckTimeout);
+  duplicateCheckTimeout = setTimeout(async () => {
     try {
-        const res = await api.checkDuplicate(campId, name, phone, currentRecordId);
-        if (res && res.has_duplicate && res.existing_record) {
-          alertEl.style.display = 'block';
-          const ex = res.existing_record;
-          if (alertMsg) {
-            alertMsg.innerHTML = `
+      const res = await api.checkDuplicate(campId, name, phone, currentRecordId);
+      if (res && res.has_duplicate && res.existing_record) {
+        alertEl.style.display = 'block';
+        const ex = res.existing_record;
+        if (alertMsg) {
+          alertMsg.innerHTML = `
             <b>Potential Duplicate:</b> Patient <b>"${escapeHtml(ex.person_name)}"</b> (Record <code>${escapeHtml(ex.id)}</code>, ${ex.gender || ''} ${ex.age ? `${ex.age}y` : ''}) was already scanned in this camp on ${ex.created_at ? ex.created_at.slice(0, 10) : 'today'}. Please verify this is not a duplicate intake.
           `;
-          }
-        } else {
-          alertEl.style.display = 'none';
-        }
-      } catch (e) {
-        console.warn('Duplicate check error:', e);
-      }
-    }, 350);
-  }
-
-  export function updateAssessmentVitalsSummary() {
-    const h = $('rev-height')?.value.trim();
-    const w = $('rev-weight')?.value.trim();
-    const bp = $('rev-bp')?.value.trim();
-    const pulse = $('rev-pulse')?.value.trim();
-    const atr = $('rev-atr')?.value.trim();
-    const bmiText = $('calculated-bmi')?.textContent?.trim();
-
-    let bmi = '-- kg/m²';
-    if (bmiText && bmiText !== '-- kg/m²' && !bmiText.includes('--')) {
-      bmi = bmiText;
-    } else {
-      const hF = parseFloat(h);
-      const wF = parseFloat(w);
-      if (!isNaN(hF) && !isNaN(wF) && hF > 0 && wF > 0) {
-        bmi = (wF / Math.pow(hF / 100, 2)).toFixed(1) + ' kg/m²';
-      }
-    }
-
-    if ($('summary-vital-height')) $('summary-vital-height').textContent = h ? `${h} cm` : '-- cm';
-    if ($('summary-vital-weight')) $('summary-vital-weight').textContent = w ? `${w} kg` : '-- kg';
-    if ($('summary-vital-bmi')) $('summary-vital-bmi').textContent = bmi;
-    if ($('summary-vital-bp')) $('summary-vital-bp').textContent = bp ? `${bp} mmHg` : '--/-- mmHg';
-    if ($('summary-vital-pulse')) $('summary-vital-pulse').textContent = pulse ? `${pulse} bpm` : '-- bpm';
-    if ($('summary-vital-atr')) $('summary-vital-atr').textContent = (atr !== '' && !isNaN(parseFloat(atr))) ? `${parseFloat(atr)}°` : '--°';
-  }
-
-  export function onVitalsChanged() {
-    updateReviewClinicalAlerts();
-    updateAssessmentVitalsSummary();
-    evaluateAndApplyFieldHighlighting();
-    checkDuplicatePatient();
-  }
-
-  export function isFieldAbnormal(fieldKey, value, ctx = {}) {
-    if (value === null || value === undefined) return false;
-    const valStr = String(value).trim();
-    if (!valStr) return false;
-    const low = valStr.toLowerCase();
-
-    const k = fieldKey.toLowerCase().replace(/^rev-/, '').replace(/^dyn-field-/, '');
-
-    // Handle systemic normal/abnormal status columns first (where "No" means abnormal)
-    const sysStatusKeys = [
-      'ear', 'nose', 'throat', 'sys-rs', 'sys-cvs', 'sys-abdomen', 'sys-cns', 'sys-ent', 'sys-skin',
-      'respiratory_system', 'cardiovascular_system', 'central_nervous_system', 'skin', 'hair',
-      'musculoskeletal_system', 'others', 'psychological_consultation'
-    ];
-    if (sysStatusKeys.includes(k)) {
-      if (['no', 'abnormal', 'abn', 'defective', 'n'].includes(low)) return true;
-      if (['yes', 'normal', 'nad', 'wnl', 'clear', 'intact', 'healthy', 'y'].includes(low)) return false;
-    }
-
-    if ([
-      'none', 'nil', 'n/a', 'na', '-', '--', 'missing', 'unassessed', 'not assessed',
-      'absent', 'nad', 'wnl', 'normal', 'clear', 'intact', 'healthy', 'no', 'regular',
-      'given', 'given / positive', 'routine', 'routine hygiene', 'brush twice daily'
-    ].includes(low)) {
-      return false;
-    }
-
-    // 1. Blood Pressure
-    if (k === 'bp' || k === 'blood_pressure' || k === 'blood_pressure_mmhg') {
-      const parts = valStr.replace(/[^0-9/]/g, '').split('/');
-      const sys = parseInt(parts[0], 10);
-      const dia = parts[1] ? parseInt(parts[1], 10) : null;
-      if (isNaN(sys)) return false;
-      if (ctx.isPaed) {
-        if (!ctx.age || isNaN(ctx.age) || ctx.age <= 0) return false;
-        const ageInt = Math.min(17, Math.max(1, Math.round(ctx.age)));
-        const bpRef = (typeof PAED_BP_REF !== 'undefined' ? PAED_BP_REF : {})[ctx.sexNorm || 'M']?.[ageInt];
-        if (bpRef) {
-          const [p50_sys, p90_sys, p95_sys, p50_dia, p90_dia, p95_dia] = bpRef;
-          if (sys >= p90_sys || sys >= 120 || (dia && dia >= p90_dia)) return true;
-        } else {
-          if (sys >= 120 || (dia && dia >= 80)) return true;
         }
       } else {
-        if (sys >= 130 || (dia && dia >= 80)) return true;
+        alertEl.style.display = 'none';
       }
-      return false;
+    } catch (e) {
+      console.warn('Duplicate check error:', e);
     }
+  }, 350);
+}
 
-    // 2. BMI
-    if (k === 'calculated-bmi' || k === 'bmi' || k === 'body_mass_index') {
-      const nums = valStr.match(/[\d.]+/);
-      if (!nums) return false;
-      const bmiVal = parseFloat(nums[0]);
-      if (isNaN(bmiVal)) return false;
-      if (ctx.isPaed) {
-        if (!ctx.age || isNaN(ctx.age) || ctx.age <= 0) return false;
-        if (ctx.age < 2.0 || ctx.age >= 18.0) return false;
-        const ageInt = Math.round(ctx.age);
-        const lms = (typeof IAP_LMS_BMI !== 'undefined' ? IAP_LMS_BMI : {})[ctx.sexNorm || 'M']?.[ageInt];
-        if (lms && typeof normCdf === 'function') {
-          const [L, M, S] = lms;
-          let centile = 50;
-    try {
-            const z = (L === 0) ? (Math.log(bmiVal / M) / S) : (((Math.pow(bmiVal / M, L)) - 1.0) / (L * S));
-            centile = normCdf(z) * 100.0;
-          } catch (e) {
-            centile = 50;
-          }
-          if (centile < 15.0 || centile >= 85.0) return true;
-        } else {
-          if (bmiVal < 14.0 || bmiVal >= 22.0) return true;
-        }
-      } else {
-        if (bmiVal < 18.5 || bmiVal >= 23.0) return true;
-      }
-      return false;
-    }
+export function updateAssessmentVitalsSummary() {
+  const h = $('rev-height')?.value.trim();
+  const w = $('rev-weight')?.value.trim();
+  const manualBmi = $('rev-bmi')?.value.trim();
+  const bp = $('rev-bp')?.value.trim();
+  const pulse = $('rev-pulse')?.value.trim();
+  const atr = $('rev-atr')?.value.trim();
+  const bmiText = $('rev-calculated-bmi')?.textContent?.trim();
 
-    // 3. Spinal Caliper ATR
-    if (k === 'atr' || k === 'spinal_caliper_atr' || k === 'adams_forward_bend_test_atr' || k === 'atr_degrees') {
-      const num = parseFloat(valStr);
-      if (!isNaN(num) && num >= 5.0) return true;
-      return false;
+  let bmi = '-- kg/m²';
+  if (bmiText && bmiText !== '-- kg/m²' && !bmiText.includes('--')) {
+    bmi = bmiText;
+  } else if (manualBmi) {
+    bmi = manualBmi.includes('kg/m') ? manualBmi : `${manualBmi} kg/m²`;
+  } else {
+    const hF = parseFloat(h);
+    const wF = parseFloat(w);
+    if (!isNaN(hF) && !isNaN(wF) && hF > 0 && wF > 0) {
+      bmi = (wF / Math.pow(hF / 100, 2)).toFixed(1) + ' kg/m²';
     }
+  }
 
-    // 4. Pulse
-    if (k === 'pulse' || k === 'pulse_bpm') {
-      const pulseNum = parseInt(valStr, 10);
-      if (isNaN(pulseNum)) return false;
-      if (!ctx.isPaed) {
-        if (pulseNum > 100 || pulseNum < 50) return true;
-      }
-      return false;
-    }
+  if ($('summary-vital-height')) $('summary-vital-height').textContent = h ? `${h} cm` : '-- cm';
+  if ($('summary-vital-weight')) $('summary-vital-weight').textContent = w ? `${w} kg` : '-- kg';
+  if ($('summary-vital-bmi')) $('summary-vital-bmi').textContent = bmi;
+  if ($('summary-vital-bp')) $('summary-vital-bp').textContent = bp ? `${bp} mmHg` : '--/-- mmHg';
+  if ($('summary-vital-pulse')) $('summary-vital-pulse').textContent = pulse ? `${pulse} bpm` : '-- bpm';
+  if ($('summary-vital-atr')) $('summary-vital-atr').textContent = (atr !== '' && !isNaN(parseFloat(atr))) ? `${parseFloat(atr)}°` : '--°';
 
-    // 5. Random Blood Sugar
-    if (k === 'rbs' || k === 'random_blood_sugar' || k === 'random_blood_sugar_mgdl') {
-      const rbsNum = parseFloat(valStr);
-      if (isNaN(rbsNum)) return false;
-      if (rbsNum >= 140 || rbsNum < 70) return true;
-      return false;
-    }
+  const rawAge = $('rev-age')?.value.trim();
+  const ageNum = rawAge ? parseFloat(rawAge) : null;
+  const rawGender = ($('rev-gender')?.value || '').toUpperCase();
+  const ctx = {
+    isPaed: true,
+    age: (!isNaN(ageNum) && ageNum > 0) ? ageNum : null,
+    sexNorm: (rawGender.startsWith('F') || rawGender.startsWith('G')) ? 'F' : 'M',
+    height: h ? parseFloat(h) : 0,
+    weight: w ? parseFloat(w) : 0
+  };
+  const styleCard = (cardId, isAbn) => {
+    const card = $(cardId);
+    if (!card) return;
+    card.style.background = isAbn ? '#FEF2F2' : '#fff';
+    card.style.borderColor = isAbn ? '#FCA5A5' : '#DBEAFE';
+  };
+  const bmiNums = bmi.match(/[\d.]+/);
+  styleCard('summary-card-bmi', bmiNums ? isFieldAbnormal('bmi', bmiNums[0], ctx) : false);
+  styleCard('summary-card-bp', bp ? isFieldAbnormal('bp', bp, ctx) : false);
+  styleCard('summary-card-atr', atr ? isFieldAbnormal('atr', atr, ctx) : false);
+}
 
-    // 6. Waist Circumference
-    if (k === 'waist' || k === 'waist_circumference_cm' || k === 'waist_cm') {
-      const waistNum = parseFloat(valStr);
-      if (isNaN(waistNum)) return false;
-      const threshold = (ctx.sexNorm === 'F') ? 80 : 90;
-      if (waistNum > threshold) return true;
-      return false;
-    }
+export function onVitalsChanged() {
+  updateReviewClinicalAlerts();
+  updateAssessmentVitalsSummary();
+  evaluateAndApplyFieldHighlighting();
+  checkDuplicatePatient();
+}
 
-    // 7. Allergies
-    if (k === 'allergies' || k === 'known_allergies' || k === 'any_known_allergy') {
-      if (['no known', 'nil', 'none', 'nad', 'no', 'na', 'no allergies', 'no known allergies', 'nil known', 'absent'].some(w => low === w || low.startsWith(w))) {
-        return false;
-      }
-      return true;
-    }
+export function isFieldAbnormal(fieldKey, value, ctx = {}) {
+  if (value === null || value === undefined) return false;
+  const valStr = String(value).trim();
+  if (!valStr) return false;
+  const low = valStr.toLowerCase();
 
-    // 8. Surgery / Hospitalization
-    if (k === 'surgery' || k === 'previous_surgery_hospitalization') {
-      if (['no', 'nil', 'none', 'nad', 'na', 'no surgery', 'no hospitalization', 'absent'].some(w => low === w)) {
-        return false;
-      }
-      return true;
-    }
+  const k = fieldKey.toLowerCase().replace(/^rev-/, '').replace(/^dyn-field-/, '');
 
-    // 9. Current / Previous Medications
-    if (k === 'medications' || k === 'current_previous_medications') {
-      if (['no', 'nil', 'none', 'nad', 'na', 'no medications', 'none taken', 'absent'].some(w => low === w)) {
-        return false;
-      }
-      return true;
-    }
+  // Handle systemic normal/abnormal status columns first (where "No" means abnormal)
+  const sysStatusKeys = [
+    'ear', 'nose', 'throat', 'sys-rs', 'sys-cvs', 'sys-abdomen', 'sys-cns', 'sys-ent', 'sys-skin',
+    'respiratory_system', 'cardiovascular_system', 'central_nervous_system', 'skin', 'hair',
+    'musculoskeletal_system', 'others', 'psychological_consultation'
+  ];
+  if (sysStatusKeys.includes(k)) {
+    if (['no', 'abnormal', 'abn', 'defective', 'n'].includes(low)) return true;
+    if (['yes', 'normal', 'nad', 'wnl', 'clear', 'intact', 'healthy', 'y'].includes(low)) return false;
+  }
 
-    // 10. Abdominal symptoms
-    if (k === 'abdominal' || k === 'abdominal_pain_indigestion_constipation') {
-      if (['no', 'nil', 'none', 'nad', 'na', 'absent', 'normal'].some(w => low === w)) {
-        return false;
-      }
-      return true;
-    }
-
-    // 11. Irregular / PCOD / Menopause
-    if (k === 'irregular_pcod_menopause' || k.includes('pcod') || k.includes('menopause')) {
-      if (['no', 'nil', 'none', 'nad', 'na', 'regular', 'normal', 'absent'].some(w => low === w)) {
-        return false;
-      }
-      if (['yes', 'irregular', 'pcod', 'pcos', 'menopause', 'positive', 'amenorrhea', 'dysmenorrhea'].some(w => low.includes(w))) {
-        return true;
-      }
-      return false;
-    }
-
-    // 12. General Signs (Pallor, Icterus, Cyanosis, Edema, Clubbing, Lymphadenopathy, Deformity)
-    if (['pallor', 'icterus', 'cyanosis', 'edema', 'clubbing', 'lymph', 'lymphadenopathy', 'deformity'].includes(k)) {
-      if (['absent', 'nad', 'no', 'nil', 'none', 'na', 'normal', 'wnl', 'absent (nad)'].some(w => low === w || low.startsWith(w))) {
-        return false;
-      }
-      return true;
-    }
-
-    // 13. Systemic Exam details
-    if (['sys-rs', 'sys-cvs', 'sys-abdomen', 'sys-cns', 'sys-ent', 'sys-skin', 'respiratory_system', 'cardiovascular_system', 'central_nervous_system', 'ear', 'nose', 'throat', 'skin', 'hair', 'musculoskeletal_system', 'otoscope_right_ear', 'otoscope_left_ear', 'sys_nose', 'sys_throat', 'sys_skin', 'sys_hair', 'sys_other_systems', 'ent', 'abdomen', 'cns', 'sys_abdomen', 'sys_cns', 'ent-rear', 'ent-lear', 'ent-nose', 'ent-throat'].includes(k)) {
-      const lowCleaned = low.replace(/\b(non-?tender|not\s+tender|no\s+organomegaly|no\s+hepatomegaly|no\s+splenomegaly|no\s+mass|no\s+murmur[s]?|no\s+added\s+sounds?|no\s+lesions?)\b/g, '');
-      const normalPhrases = ['normal', 'nad', 'wnl', 'clear', 'intact', 'unremarkable', 'nil', 'none', 'healthy', 'patent', 'tm intact', 'intact tm', 's1s2 heard', 'no abnormality', 'vesicular', 'soft, non-tender', 'soft non-tender', 'soft', 'conscious, oriented', 'conscious oriented', 'conscious', 'oriented', 'not recorded'];
-      const abnPhrases = ['wax', 'csom', 'aom', 'dull', 'retracted', 'perforation', 'discharge', 'abnormal', 'congestion', 'infection', 'impaction', 'cerumen', 'fluid', 'dns', 'deviated', 'polyp', 'rhinitis', 'obstruction', 'tonsill', 'pharyng', 'erythem', 'exudat', 'inflam', 'swollen', 'pityriasis', 'eczema', 'scabies', 'rash', 'lesion', 'hypopigmented', 'dermatitis', 'pediculosis', 'lice', 'nits', 'alopecia', 'dandruff', 'murmur', 'wheeze', 'rhonchi', 'crepitation', 'creps', 'hepatomegaly', 'splenomegaly', 'mass', 'tender', 'organomegaly'];
-      if (normalPhrases.some(n => low === n || low.startsWith(n) || lowCleaned.includes(n))) {
-        if (!abnPhrases.some(a => lowCleaned.includes(a))) return false;
-      }
-      if (abnPhrases.some(a => lowCleaned.includes(a))) return true;
-      if (!normalPhrases.some(n => low.includes(n))) return true;
-      return false;
-    }
-
-    // 14. Vision
-    if (['va-right', 'va-left', 'vision_distant_right', 'vision_distant_left', 'distant_vision_right', 'distant_vision_left'].includes(k)) {
-      const cleaned = valStr.toUpperCase().replace(/\s+/g, '');
-      if (['6/6', '6/5', '6/6UNAIDED', '6/6AIDED', '6/6WITHGLASSES'].includes(cleaned)) return false;
-      if (['6/9', '6/12', '6/18', '6/24', '6/36', '6/60', 'CF', 'HM', 'PL', 'DEFECTIVE', 'REDUCED'].some(v => cleaned.startsWith(v) || cleaned.includes(v))) {
-        return true;
-      }
-      return false;
-    }
-
-    // 15. Dental
-    if (['dental-status', 'dental_status'].includes(k)) {
-      if (['normal', 'nad', 'wnl', 'healthy'].includes(low)) return false;
-      if (['abnormal', 'caries', 'defective', 'cavity', 'stains'].some(w => low.includes(w))) return true;
-      return false;
-    }
-    if (['dental-advice', 'dental_advice', 'dental_abnormality'].includes(k)) {
-      if (['none', 'nil', 'no', 'routine hygiene', 'brush twice daily', 'routine', 'healthy', 'nad', 'normal'].includes(low)) return false;
-      if (['refer', 'dentist', 'filling', 'extraction', 'scaling', 'consult', 'opd', 'treatment', 'ortho', 'caries', 'cavity', 'cavities', 'malocclusion', 'fluorosis', 'gingivitis', 'tartar', 'calculus', 'stains', 'crowding'].some(w => low.includes(w))) {
-        return true;
-      }
-      return false;
-    }
-
-    // 16. Referral
-    if (['referral', 'specialist_referred_to'].includes(k)) {
-      if (['none', 'nil', 'no', 'no referral', 'not required', 'na', ''].includes(low)) return false;
-      return true;
-    }
-
-    // 17. Family History
-    if (k.startsWith('fam-') || k.startsWith('family_')) {
-      if (['no', 'nil', 'none', 'nad', 'na', 'absent', 'negative'].includes(low)) return false;
-      return true;
-    }
-
-    // 18. ECG / ECHO
-    if (k === 'ecg' || k === 'echo' || k === 'ecg_notes' || k === 'echo_notes') {
-      if (['normal', 'nad', 'wnl', 'unremarkable', 'nil', 'none', 'na', 'absent'].some(w => low === w || low.startsWith(w))) {
-        return false;
-      }
-      return true;
-    }
-
+  if ([
+    'none', 'nil', 'n/a', 'na', '-', '--', 'missing', 'unassessed', 'not assessed',
+    'absent', 'nad', 'wnl', 'normal', 'clear', 'intact', 'healthy', 'no', 'regular',
+    'given', 'given / positive', 'routine', 'routine hygiene', 'brush twice daily'
+  ].includes(low)) {
     return false;
   }
 
-  export function evaluateAndApplyFieldHighlighting(record = null) {
-    const rec = record || state.activeRecord || {};
-    const rawAge = $('rev-age') ? $('rev-age').value.trim() : (rec.age !== undefined && rec.age !== null ? String(rec.age).trim() : '');
-    const rawDob = $('rev-dob') ? $('rev-dob').value.trim() : (rec.dob || '');
-    const rawExam = $('rev-exam-date') ? $('rev-exam-date').value.trim() : (rec.exam_date || rec.examination_date || '');
-
-    let ageVal = null;
-    if (rawAge) {
-      const parsedAge = parseFloat(rawAge);
-      if (!isNaN(parsedAge) && parsedAge > 0) ageVal = parsedAge;
-    }
-    if (ageVal === null && rawDob && rawExam) {
-      const ageRes = calculateCompletedAge(rawDob, rawExam);
-      if (ageRes.age !== null) ageVal = ageRes.age;
-    }
-
-    const rawGender = ($('rev-gender') ? $('rev-gender').value.trim() : (rec.gender || '')).toUpperCase();
-    const sexNorm = (rawGender.startsWith('F') || rawGender.startsWith('G') || rawGender.startsWith('W')) ? 'F' : 'M';
-    const isPaed = true; // Every screening record in Ink2Insights is school health screening
-
-    const rawHeight = $('rev-height') ? $('rev-height').value.trim() : (rec.height !== undefined && rec.height !== null ? String(rec.height).trim() : '');
-    const heightVal = rawHeight ? parseFloat(rawHeight) : 0;
-
-    const rawWeight = $('rev-weight') ? $('rev-weight').value.trim() : (rec.weight !== undefined && rec.weight !== null ? String(rec.weight).trim() : '');
-    const weightVal = rawWeight ? parseFloat(rawWeight) : 0;
-
-    let calculatedBmi = null;
-    if (heightVal > 30 && weightVal > 1) {
-      calculatedBmi = parseFloat((weightVal / ((heightVal / 100) * (heightVal / 100))).toFixed(1));
-    }
-    const ctx = { isPaed, age: ageVal, sexNorm, height: heightVal, weight: weightVal, bmi: calculatedBmi, record: rec };
-
-    // Static review inputs
-    const staticFieldIds = [
-      'rev-bp', 'rev-pulse', 'rev-rbs', 'rev-waist', 'rev-atr',
-      'rev-allergies', 'rev-surgery', 'rev-medications', 'rev-abdominal', 'rev-ent', 'rev-activity', 'rev-social',
-      'rev-fam-diabetes', 'rev-fam-hypertension', 'rev-fam-heart', 'rev-fam-thyroid', 'rev-fam-asthma', 'rev-fam-other',
-      'rev-pallor', 'rev-icterus', 'rev-cyanosis', 'rev-edema', 'rev-clubbing', 'rev-lymph', 'rev-ecg', 'rev-echo',
-      'rev-sys-rs', 'rev-sys-cvs', 'rev-sys-abdomen', 'rev-sys-cns', 'rev-sys-ent', 'rev-sys-skin',
-      'rev-ent-rear', 'rev-ent-lear', 'rev-ent-nose', 'rev-ent-throat',
-      'rev-va-right', 'rev-va-left', 'rev-vision-category', 'rev-dental-status', 'rev-dental-advice',
-      'rev-referral'
-    ];
-
-    staticFieldIds.forEach(id => {
-      const el = $(id);
-      if (!el) return;
-      const isAbn = isFieldAbnormal(id, el.value, ctx);
-      if (isAbn) {
-        el.classList.add('field-flagged-red');
+  // 1. Blood Pressure
+  if (k === 'bp' || k === 'blood_pressure' || k === 'blood_pressure_mmhg') {
+    const parts = valStr.replace(/[^0-9/]/g, '').split('/');
+    const sys = parseInt(parts[0], 10);
+    const dia = parts[1] ? parseInt(parts[1], 10) : null;
+    if (isNaN(sys)) return false;
+    if (ctx.isPaed) {
+      if (!ctx.age || isNaN(ctx.age) || ctx.age <= 0) return false;
+      const ageInt = Math.min(17, Math.max(1, Math.round(ctx.age)));
+      const bpRef = (typeof PAED_BP_REF !== 'undefined' ? PAED_BP_REF : {})[ctx.sexNorm || 'M']?.[ageInt];
+      if (bpRef) {
+        const [p50_sys, p90_sys, p95_sys, p50_dia, p90_dia, p95_dia] = bpRef;
+        if (sys >= p90_sys || sys >= 120 || (dia && dia >= p90_dia)) return true;
       } else {
-        el.classList.remove('field-flagged-red');
-      }
-    });
-
-    // BMI pill highlighting
-    const bmiPill = $('rev-calculated-bmi');
-    if (bmiPill) {
-      const isBmiAbn = calculatedBmi !== null && isFieldAbnormal('calculated-bmi', String(calculatedBmi), ctx);
-      if (isBmiAbn) {
-        bmiPill.classList.add('field-flagged-red');
-      } else {
-        bmiPill.classList.remove('field-flagged-red');
-      }
-    }
-
-    // Dynamic template inputs
-    const dynInputs = document.querySelectorAll('#dynamic-review-content input, #dynamic-review-content select, #dynamic-review-content textarea');
-    dynInputs.forEach(el => {
-      if (!el.id || !el.id.startsWith('dyn-field-')) return;
-      const key = el.id.replace('dyn-field-', '');
-      const val = el.type === 'checkbox' ? (el.checked ? 'Yes' : 'No') : el.value;
-      const isAbn = isFieldAbnormal(key, val, ctx);
-      if (isAbn) {
-        el.classList.add('field-flagged-red');
-      } else {
-        el.classList.remove('field-flagged-red');
-      }
-    });
-  }
-
-  export function attachReviewFieldEventListeners() {
-    const reviewScreen = $('review-screen');
-    if (reviewScreen && !reviewScreen._highlightListenersAttached) {
-      reviewScreen._highlightListenersAttached = true;
-      const handler = (e) => {
-        const target = e.target;
-        if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
-          onVitalsChanged();
-        }
-      };
-      reviewScreen.addEventListener('input', handler, true);
-      reviewScreen.addEventListener('change', handler, true);
-    }
-  }
-
-  export function updateReviewClinicalAlerts(record) {
-    const alertsContainer = $('review-clinical-alerts');
-    if (!alertsContainer) return;
-
-    // Fall back to activeRecord if record is omitted (Task 1B)
-    const rec = record || state.activeRecord || {};
-
-    const rawHeight = $('rev-height') ? $('rev-height').value.trim() : (rec.height !== undefined && rec.height !== null ? String(rec.height).trim() : '');
-    const heightVal = rawHeight ? parseFloat(rawHeight) : 0;
-
-    const rawWeight = $('rev-weight') ? $('rev-weight').value.trim() : (rec.weight !== undefined && rec.weight !== null ? String(rec.weight).trim() : '');
-    const weightVal = rawWeight ? parseFloat(rawWeight) : 0;
-
-    const rawAge = $('rev-age') ? $('rev-age').value.trim() : (rec.age !== undefined && rec.age !== null ? String(rec.age).trim() : '');
-    const rawDob = $('rev-dob') ? $('rev-dob').value.trim() : (rec.dob || '');
-    const rawExamDate = $('rev-exam-date') ? $('rev-exam-date').value.trim() : (rec.exam_date || rec.examination_date || '');
-
-    const rawBp = $('rev-bp') ? $('rev-bp').value.trim() : (rec.blood_pressure || '');
-    const bpVal = rawBp || '';
-
-    const rawGender = ($('rev-gender') ? $('rev-gender').value.trim() : (rec.gender || '')).toUpperCase();
-    const sexNorm = (rawGender.startsWith('F') || rawGender.startsWith('G') || rawGender.startsWith('W')) ? 'F' : 'M';
-
-    const rawAtr = $('rev-atr') ? $('rev-atr').value.trim() : (rec.spinal_caliper_atr !== undefined && rec.spinal_caliper_atr !== null ? String(rec.spinal_caliper_atr).trim() : (rec.atr !== undefined && rec.atr !== null ? String(rec.atr).trim() : (rec.structured_record?.paediatric_growth?.atr_degrees || '')));
-    const atrVal = rawAtr ? parseFloat(rawAtr) : 0;
-
-    // If user edited DOB or exam date or age, hide badge and mark verified
-    if ($('rev-dob') && document.activeElement === $('rev-dob')) {
-      rec._datesHumanVerified = true;
-      if ($('badge-dob')) $('badge-dob').style.display = 'none';
-    }
-    if ($('rev-exam-date') && document.activeElement === $('rev-exam-date')) {
-      rec._datesHumanVerified = true;
-      if ($('badge-exam-date')) $('badge-exam-date').style.display = 'none';
-    }
-    if ($('rev-age') && document.activeElement === $('rev-age')) {
-      if ($('badge-age')) $('badge-age').style.display = 'none';
-    }
-
-    // Parse dates and determine completed age
-    const parsedDob = parseClinicalDate(rawDob);
-    const parsedExam = parseClinicalDate(rawExamDate);
-    const isDateAmbiguous = parsedDob.isAmbiguous || parsedExam.isAmbiguous;
-    const isDateLowConfidence = (rec.uncertain_fields || []).some(k => ['dob', 'date_of_birth', 'exam_date', 'examination_date'].includes(k));
-
-    let calcAgeVal = null;
-    if (parsedDob.date && parsedExam.date) {
-      const ageRes = calculateCompletedAge(rawDob, rawExamDate);
-      if (ageRes.age !== null) {
-        calcAgeVal = ageRes.age;
-      }
-    }
-
-    let ageVal = null;
-    let hasAgeDiscrepancy = false;
-    let ageDiscrepancyMsg = '';
-    if (rawAge) {
-      const explicitNum = parseFloat(rawAge);
-      if (!isNaN(explicitNum) && explicitNum > 0) {
-        ageVal = explicitNum;
-        if (calcAgeVal !== null && Math.abs(explicitNum - calcAgeVal) >= 1.0) {
-          hasAgeDiscrepancy = true;
-          ageDiscrepancyMsg = `Demographic Discrepancy: Recorded age (${explicitNum}) differs from calculated age (${calcAgeVal}) from DOB & Exam Date.`;
-        }
-      }
-    } else if (calcAgeVal !== null) {
-      ageVal = calcAgeVal;
-    }
-
-    const isPaed = true; // Every screening record in Ink2Insights is school health screening
-
-    // 1. Live BMI Calculation
-    const bmiPill = $('rev-calculated-bmi');
-    const alertBmi = $('alert-high-bmi');
-    const bmiBadge = $('bmi-alert-badge');
-    const bmiTitle = $('bmi-alert-title');
-    const bmiDesc = $('bmi-alert-desc');
-    const pediatricNote = $('bmi-pediatric-note');
-
-    let calculatedBmi = null;
-    if (heightVal > 30 && weightVal > 1) {
-      const heightMeters = heightVal / 100;
-      calculatedBmi = parseFloat((weightVal / (heightMeters * heightMeters)).toFixed(1));
-    }
-
-    if (calculatedBmi !== null && !isNaN(calculatedBmi)) {
-      let cat = 'Normal';
-      let pillColor = '#059669';
-      let pillBg = '#ECFDF5';
-
-      if (calculatedBmi < 18.5) {
-        cat = 'Underweight';
-        pillColor = '#D97706';
-        pillBg = '#FFFBEB';
-      } else if (calculatedBmi >= 30.0) {
-        cat = 'Obese (WHO Cl. II/III)';
-        pillColor = '#DC2626';
-        pillBg = '#FEF2F2';
-      } else if (calculatedBmi >= 25.0) {
-        cat = 'Obese (Asian-Indian) / Overweight';
-        pillColor = '#DC2626';
-        pillBg = '#FEF2F2';
-      } else if (calculatedBmi >= 23.0) {
-        cat = 'Overweight (Asian-Indian)';
-        pillColor = '#EA580C';
-        pillBg = '#FFF7ED';
-      }
-
-      if (bmiPill) {
-        bmiPill.textContent = `${calculatedBmi} kg/m² (${cat})`;
-        bmiPill.style.color = pillColor;
-        bmiPill.style.background = pillBg;
+        if (sys >= 120 || (dia && dia >= 80)) return true;
       }
     } else {
-      if (bmiPill) {
-        bmiPill.textContent = '-- kg/m²';
-        bmiPill.style.color = '#0284C7';
-        bmiPill.style.background = '#E0F2FE';
-        bmiPill.classList.remove('field-flagged-red');
-      }
+      if (sys >= 130 || (dia && dia >= 80)) return true;
     }
+    return false;
+  }
 
-    // 2. PAEDIATRIC ENGINE vs ADULT ENGINE
-    const paedGrowthCard = $('paediatric-growth-card');
-    const alertPaediatric = $('alert-paediatric-screening');
-    const paedAlertsDesc = $('paediatric-alerts-desc');
-    const paedBadge = $('paediatric-alerts-badge');
-    const dateWarningEl = $('paediatric-date-warning');
-    let currentPaedAlerts = [];
-
-    if (hasAgeDiscrepancy) {
-      currentPaedAlerts.push(ageDiscrepancyMsg);
-    }
-
-    if (isPaed) {
-      if (paedGrowthCard) paedGrowthCard.style.display = 'block';
-      if (alertBmi) alertBmi.style.display = 'none';
-
-      const centileBadge = $('paediatric-bmi-centile-badge');
-      const nutCat = $('paediatric-nutrition-category');
-      const prog = $('paediatric-centile-progress');
-      const sub = $('paediatric-growth-subtitle');
-
-      // Date Verification Banner
-      const needsDateVerification = (isDateLowConfidence || isDateAmbiguous) && !rec._datesHumanVerified;
-      if (dateWarningEl) {
-        if (needsDateVerification && ageVal !== null) {
-          dateWarningEl.style.display = 'block';
-        } else {
-          dateWarningEl.style.display = 'none';
+  // 2. BMI
+  if (k === 'calculated-bmi' || k === 'bmi' || k === 'body_mass_index') {
+    const nums = valStr.match(/[\d.]+/);
+    if (!nums) return false;
+    const bmiVal = parseFloat(nums[0]);
+    if (isNaN(bmiVal)) return false;
+    if (ctx.isPaed) {
+      if (!ctx.age || isNaN(ctx.age) || ctx.age <= 0) return false;
+      if (ctx.age < 2.0 || ctx.age >= 18.0) return false;
+      const ageInt = Math.round(ctx.age);
+      const lms = (typeof IAP_LMS_BMI !== 'undefined' ? IAP_LMS_BMI : {})[ctx.sexNorm || 'M']?.[ageInt];
+      if (lms && typeof normCdf === 'function') {
+        const [L, M, S] = lms;
+        let centile = 50;
+        try {
+          const z = (L === 0) ? (Math.log(bmiVal / M) / S) : (((Math.pow(bmiVal / M, L)) - 1.0) / (L * S));
+          centile = normCdf(z) * 100.0;
+        } catch (e) {
+          centile = 50;
         }
+        if (centile < 15.0 || centile >= 85.0) return true;
+      } else {
+        if (bmiVal < 14.0 || bmiVal >= 22.0) return true;
       }
+    } else {
+      if (bmiVal < 18.5 || bmiVal >= 23.0) return true;
+    }
+    return false;
+  }
 
-      if (ageVal === null || isNaN(ageVal) || ageVal <= 0) {
-        // Missing Age: DO NOT SILENTLY CLAMP TO 2!
-        if (sub) sub.textContent = 'Age Required • Paediatric Profile Pending';
-        if (centileBadge) centileBadge.textContent = '-- Centile';
-        if (prog) prog.style.width = '0%';
+  // 3. Spinal Caliper ATR
+  if (k === 'atr' || k === 'spinal_caliper_atr' || k === 'adams_forward_bend_test_atr' || k === 'atr_degrees') {
+    const num = parseFloat(valStr);
+    if (!isNaN(num) && num >= 5.0) return true;
+    return false;
+  }
+
+  // 4. Pulse
+  if (k === 'pulse' || k === 'pulse_bpm') {
+    const pulseNum = parseInt(valStr, 10);
+    if (isNaN(pulseNum)) return false;
+    if (!ctx.isPaed) {
+      if (pulseNum > 100 || pulseNum < 50) return true;
+    }
+    return false;
+  }
+
+  // 5. Random Blood Sugar
+  if (k === 'rbs' || k === 'random_blood_sugar' || k === 'random_blood_sugar_mgdl') {
+    const rbsNum = parseFloat(valStr);
+    if (isNaN(rbsNum)) return false;
+    if (rbsNum >= 140 || rbsNum < 70) return true;
+    return false;
+  }
+
+  // 6. Waist Circumference
+  if (k === 'waist' || k === 'waist_circumference_cm' || k === 'waist_cm') {
+    const waistNum = parseFloat(valStr);
+    if (isNaN(waistNum)) return false;
+    const threshold = (ctx.sexNorm === 'F') ? 80 : 90;
+    if (waistNum > threshold) return true;
+    return false;
+  }
+
+  // 7. Allergies
+  if (k === 'allergies' || k === 'known_allergies' || k === 'any_known_allergy') {
+    if (['no known', 'nil', 'none', 'nad', 'no', 'na', 'no allergies', 'no known allergies', 'nil known', 'absent'].some(w => low === w || low.startsWith(w))) {
+      return false;
+    }
+    return true;
+  }
+
+  // 8. Surgery / Hospitalization
+  if (k === 'surgery' || k === 'previous_surgery_hospitalization') {
+    if (['no', 'nil', 'none', 'nad', 'na', 'no surgery', 'no hospitalization', 'absent'].some(w => low === w)) {
+      return false;
+    }
+    return true;
+  }
+
+  // 9. Current / Previous Medications
+  if (k === 'medications' || k === 'current_previous_medications') {
+    if (['no', 'nil', 'none', 'nad', 'na', 'no medications', 'none taken', 'absent'].some(w => low === w)) {
+      return false;
+    }
+    return true;
+  }
+
+  // 10. Abdominal symptoms
+  if (k === 'abdominal' || k === 'abdominal_pain_indigestion_constipation') {
+    if (['no', 'nil', 'none', 'nad', 'na', 'absent', 'normal'].some(w => low === w)) {
+      return false;
+    }
+    return true;
+  }
+
+  // 11. Irregular / PCOD / Menopause
+  if (k === 'irregular_pcod_menopause' || k.includes('pcod') || k.includes('menopause')) {
+    if (['no', 'nil', 'none', 'nad', 'na', 'regular', 'normal', 'absent'].some(w => low === w)) {
+      return false;
+    }
+    if (['yes', 'irregular', 'pcod', 'pcos', 'menopause', 'positive', 'amenorrhea', 'dysmenorrhea'].some(w => low.includes(w))) {
+      return true;
+    }
+    return false;
+  }
+
+  // 12. General Signs (Pallor, Icterus, Cyanosis, Edema, Clubbing, Lymphadenopathy, Deformity)
+  if (['pallor', 'icterus', 'cyanosis', 'edema', 'clubbing', 'lymph', 'lymphadenopathy', 'deformity'].includes(k)) {
+    if (['absent', 'nad', 'no', 'nil', 'none', 'na', 'normal', 'wnl', 'absent (nad)'].some(w => low === w || low.startsWith(w))) {
+      return false;
+    }
+    return true;
+  }
+
+  // 12b. Vital Signs & Gait status / details
+  if (['vital-signs-status', 'vital_signs_status', 'gait-status', 'gait_status'].includes(k)) {
+    if (['normal', 'nad', 'wnl', 'stable', 'unremarkable', 'nil', 'none', 'na'].includes(low)) return false;
+    return true;
+  }
+  if (['vital-signs-details', 'vital_signs_details', 'gait-details', 'gait_details'].includes(k)) {
+    if (['none', 'nil', 'no', 'normal', 'nad', 'wnl', 'na', 'unremarkable'].includes(low)) return false;
+    return true;
+  }
+
+  // 12c. Vaccination History & Paediatric Medical History concerns
+  if (['vaccinated', 'vaccinated_for_age', 'immunization_status'].includes(k)) {
+    if (['no', 'incomplete', 'partial', 'pending', 'not vaccinated', 'overdue', 'missed', 'due'].some(w => low === w || low.includes(w))) {
+      return true;
+    }
+    return false;
+  }
+  if (['behaviour', 'behaviour_concerns', 'other-medical', 'other_medical_issues'].includes(k)) {
+    if (['no', 'nil', 'none', 'normal', 'nad', 'wnl', 'absent', 'na', 'unremarkable'].includes(low)) return false;
+    return true;
+  }
+  if (['doctor-advice', 'doctor_advice'].includes(k)) {
+    if (['none', 'nil', 'no', 'normal', 'nad', 'na', 'routine', 'routine care'].includes(low)) return false;
+    if (['refer', 'opd', 'follow up', 'follow-up', 'glasses', 'spectacles', 'caries', 'treatment', 'consult', 'eval', 'ent', 'ortho', 'dental'].some(w => low.includes(w))) {
+      return true;
+    }
+    return false;
+  }
+
+  // 13. Systemic Exam details
+  if (['sys-rs', 'sys-cvs', 'sys-abdomen', 'sys-cns', 'sys-ent', 'sys-skin', 'sys-hair', 'respiratory_system', 'cardiovascular_system', 'central_nervous_system', 'ear', 'nose', 'throat', 'skin', 'hair', 'musculoskeletal_system', 'otoscope_right_ear', 'otoscope_left_ear', 'sys_nose', 'sys_throat', 'sys_skin', 'sys_hair', 'sys_other_systems', 'ent', 'abdomen', 'cns', 'sys_abdomen', 'sys_cns', 'ent-rear', 'ent-lear', 'ent-nose', 'ent-throat'].includes(k)) {
+    const lowCleaned = low.replace(/\b(non-?tender|not\s+tender|no\s+organomegaly|no\s+hepatomegaly|no\s+splenomegaly|no\s+mass|no\s+murmur[s]?|no\s+added\s+sounds?|no\s+lesions?)\b/g, '');
+    const normalPhrases = ['normal', 'nad', 'wnl', 'clear', 'intact', 'unremarkable', 'nil', 'none', 'healthy', 'patent', 'tm intact', 'intact tm', 's1s2 heard', 'no abnormality', 'vesicular', 'soft, non-tender', 'soft non-tender', 'soft', 'conscious, oriented', 'conscious oriented', 'conscious', 'oriented', 'not recorded'];
+    const abnPhrases = ['wax', 'csom', 'aom', 'dull', 'retracted', 'perforation', 'discharge', 'abnormal', 'congestion', 'infection', 'impaction', 'cerumen', 'fluid', 'dns', 'deviated', 'polyp', 'rhinitis', 'obstruction', 'tonsill', 'pharyng', 'erythem', 'exudat', 'inflam', 'swollen', 'pityriasis', 'eczema', 'scabies', 'rash', 'lesion', 'hypopigmented', 'dermatitis', 'pediculosis', 'lice', 'nits', 'alopecia', 'dandruff', 'murmur', 'wheeze', 'rhonchi', 'crepitation', 'creps', 'hepatomegaly', 'splenomegaly', 'mass', 'tender', 'organomegaly'];
+    if (normalPhrases.some(n => low === n || low.startsWith(n) || lowCleaned.includes(n))) {
+      if (!abnPhrases.some(a => lowCleaned.includes(a))) return false;
+    }
+    if (abnPhrases.some(a => lowCleaned.includes(a))) return true;
+    if (!normalPhrases.some(n => low.includes(n))) return true;
+    return false;
+  }
+
+  // 14. Vision
+  if (['va-right', 'va-left', 'vision_distant_right', 'vision_distant_left', 'distant_vision_right', 'distant_vision_left'].includes(k)) {
+    const cleaned = valStr.toUpperCase().replace(/\s+/g, '');
+    if (['6/6', '6/5', '6/6UNAIDED', '6/6AIDED', '6/6WITHGLASSES'].includes(cleaned)) return false;
+    if (['6/9', '6/12', '6/18', '6/24', '6/36', '6/60', 'CF', 'HM', 'PL', 'DEFECTIVE', 'REDUCED'].some(v => cleaned.startsWith(v) || cleaned.includes(v))) {
+      return true;
+    }
+    return false;
+  }
+
+  // 15. Dental
+  if (['dental-status', 'dental_status'].includes(k)) {
+    if (['normal', 'nad', 'wnl', 'healthy'].includes(low)) return false;
+    if (['abnormal', 'caries', 'defective', 'cavity', 'cavities', 'stains', 'calculus', 'gingivitis', 'plaque', 'malocclusion', 'fluorosis', 'crowding'].some(w => low.includes(w))) return true;
+    return true;
+  }
+  if (['dental-abnormality', 'dental_abnormality'].includes(k)) {
+    if (['none', 'nil', 'no', 'na', 'healthy', 'nad', 'normal'].includes(low)) return false;
+    return true;
+  }
+  if (['dental-advice', 'dental_advice'].includes(k)) {
+    if (['none', 'nil', 'no', 'routine hygiene', 'brush twice daily', 'routine', 'healthy', 'nad', 'normal'].includes(low)) return false;
+    if (['refer', 'dentist', 'filling', 'extraction', 'scaling', 'consult', 'opd', 'treatment', 'ortho', 'caries', 'cavity', 'cavities', 'malocclusion', 'fluorosis', 'gingivitis', 'tartar', 'calculus', 'stains', 'crowding'].some(w => low.includes(w))) {
+      return true;
+    }
+    return false;
+  }
+
+  // 16. Referral
+  if (['referral', 'specialist_referred_to'].includes(k)) {
+    if (['none', 'nil', 'no', 'no referral', 'not required', 'na', ''].includes(low)) return false;
+    return true;
+  }
+
+  // 17. Family History
+  if (k.startsWith('fam-') || k.startsWith('family_')) {
+    if (['no', 'nil', 'none', 'nad', 'na', 'absent', 'negative'].includes(low)) return false;
+    return true;
+  }
+
+  // 18. ECG / ECHO
+  if (k === 'ecg' || k === 'echo' || k === 'ecg_notes' || k === 'echo_notes') {
+    if (['normal', 'nad', 'wnl', 'unremarkable', 'nil', 'none', 'na', 'absent'].some(w => low === w || low.startsWith(w))) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+export function evaluateAndApplyFieldHighlighting(record = null) {
+  const rec = record || state.activeRecord || {};
+  const rawAge = $('rev-age') ? $('rev-age').value.trim() : (rec.age !== undefined && rec.age !== null ? String(rec.age).trim() : '');
+  const rawDob = $('rev-dob') ? $('rev-dob').value.trim() : (rec.dob || '');
+  const rawExam = $('rev-exam-date') ? $('rev-exam-date').value.trim() : (rec.exam_date || rec.examination_date || '');
+
+  let ageVal = null;
+  if (rawAge) {
+    const parsedAge = parseFloat(rawAge);
+    if (!isNaN(parsedAge) && parsedAge > 0) ageVal = parsedAge;
+  }
+  if (ageVal === null && rawDob && rawExam) {
+    const ageRes = calculateCompletedAge(rawDob, rawExam);
+    if (ageRes.age !== null) ageVal = ageRes.age;
+  }
+
+  const rawGender = ($('rev-gender') ? $('rev-gender').value.trim() : (rec.gender || '')).toUpperCase();
+  const sexNorm = (rawGender.startsWith('F') || rawGender.startsWith('G') || rawGender.startsWith('W')) ? 'F' : 'M';
+  const isPaed = true; // Every screening record in Ink2Insights is school health screening
+
+  const rawHeight = $('rev-height') ? $('rev-height').value.trim() : (rec.height !== undefined && rec.height !== null ? String(rec.height).trim() : '');
+  const heightVal = rawHeight ? parseFloat(rawHeight) : 0;
+
+  const rawWeight = $('rev-weight') ? $('rev-weight').value.trim() : (rec.weight !== undefined && rec.weight !== null ? String(rec.weight).trim() : '');
+  const weightVal = rawWeight ? parseFloat(rawWeight) : 0;
+
+  let calculatedBmi = null;
+  if (heightVal > 30 && weightVal > 1) {
+    calculatedBmi = parseFloat((weightVal / ((heightVal / 100) * (heightVal / 100))).toFixed(1));
+  }
+  const ctx = { isPaed, age: ageVal, sexNorm, height: heightVal, weight: weightVal, bmi: calculatedBmi, record: rec };
+
+  // Static review inputs
+  const staticFieldIds = [
+    'rev-bmi', 'rev-bp', 'rev-pulse', 'rev-rbs', 'rev-waist', 'rev-atr',
+    'rev-vital-signs-status', 'rev-vital-signs-details', 'rev-gait-status', 'rev-gait-details',
+    'rev-allergies', 'rev-surgery', 'rev-medications', 'rev-vaccinated', 'rev-behaviour', 'rev-other-medical',
+    'rev-abdominal', 'rev-ent', 'rev-activity', 'rev-social',
+    'rev-fam-diabetes', 'rev-fam-hypertension', 'rev-fam-heart', 'rev-fam-thyroid', 'rev-fam-asthma', 'rev-fam-other',
+    'rev-pallor', 'rev-icterus', 'rev-cyanosis', 'rev-edema', 'rev-clubbing', 'rev-lymph', 'rev-ecg', 'rev-echo',
+    'rev-sys-rs', 'rev-sys-cvs', 'rev-sys-abdomen', 'rev-sys-cns', 'rev-sys-ent', 'rev-sys-skin', 'rev-sys-hair', 'rev-sys-others',
+    'rev-ent-rear', 'rev-ent-lear', 'rev-ent-nose', 'rev-ent-throat',
+    'rev-va-right', 'rev-va-left', 'rev-vision-category', 'rev-dental-status', 'rev-dental-abnormality', 'rev-dental-advice',
+    'rev-doctor-advice', 'rev-referral'
+  ];
+
+  staticFieldIds.forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    const isAbn = isFieldAbnormal(id, el.value, ctx);
+    if (isAbn) {
+      el.classList.add('field-flagged-red');
+    } else {
+      el.classList.remove('field-flagged-red');
+    }
+  });
+
+  // Keep paired Status & Detail fields highlighted together
+  const syncPairHighlight = (statusId, detailId) => {
+    const st = $(statusId);
+    const dt = $(detailId);
+    if (!st || !dt) return;
+    const dtVal = (dt.value || '').trim();
+    const stVal = (st.value || '').trim();
+    if (st.classList.contains('field-flagged-red') && dtVal && !/^(none|nil|no|nad|normal|na)$/i.test(dtVal)) {
+      dt.classList.add('field-flagged-red');
+    }
+    if (dt.classList.contains('field-flagged-red') && stVal) {
+      st.classList.add('field-flagged-red');
+    }
+  };
+  syncPairHighlight('rev-vital-signs-status', 'rev-vital-signs-details');
+  syncPairHighlight('rev-gait-status', 'rev-gait-details');
+  syncPairHighlight('rev-dental-status', 'rev-dental-abnormality');
+
+  // BMI pill highlighting
+  const bmiPill = $('rev-calculated-bmi');
+  if (bmiPill) {
+    const isBmiAbn = calculatedBmi !== null && isFieldAbnormal('calculated-bmi', String(calculatedBmi), ctx);
+    if (isBmiAbn) {
+      bmiPill.classList.add('field-flagged-red');
+    } else {
+      bmiPill.classList.remove('field-flagged-red');
+    }
+  }
+
+  // Dynamic template inputs
+  const dynInputs = document.querySelectorAll('#dynamic-review-content input, #dynamic-review-content select, #dynamic-review-content textarea');
+  dynInputs.forEach(el => {
+    if (!el.id || !el.id.startsWith('dyn-field-')) return;
+    const key = el.id.replace('dyn-field-', '');
+    const val = el.type === 'checkbox' ? (el.checked ? 'Yes' : 'No') : el.value;
+    const isAbn = isFieldAbnormal(key, val, ctx);
+    if (isAbn) {
+      el.classList.add('field-flagged-red');
+    } else {
+      el.classList.remove('field-flagged-red');
+    }
+  });
+}
+
+export function attachReviewFieldEventListeners() {
+  const reviewScreen = $('review-screen');
+  if (reviewScreen && !reviewScreen._highlightListenersAttached) {
+    reviewScreen._highlightListenersAttached = true;
+    const handler = (e) => {
+      const target = e.target;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
+        onVitalsChanged();
+      }
+    };
+    reviewScreen.addEventListener('input', handler, true);
+    reviewScreen.addEventListener('change', handler, true);
+  }
+}
+
+export function updateReviewClinicalAlerts(record) {
+  const alertsContainer = $('review-clinical-alerts');
+  if (!alertsContainer) return;
+
+  // Fall back to activeRecord if record is omitted (Task 1B)
+  const rec = record || state.activeRecord || {};
+
+  const rawHeight = $('rev-height') ? $('rev-height').value.trim() : (rec.height !== undefined && rec.height !== null ? String(rec.height).trim() : '');
+  const heightVal = rawHeight ? parseFloat(rawHeight) : 0;
+
+  const rawWeight = $('rev-weight') ? $('rev-weight').value.trim() : (rec.weight !== undefined && rec.weight !== null ? String(rec.weight).trim() : '');
+  const weightVal = rawWeight ? parseFloat(rawWeight) : 0;
+
+  const rawAge = $('rev-age') ? $('rev-age').value.trim() : (rec.age !== undefined && rec.age !== null ? String(rec.age).trim() : '');
+  const rawDob = $('rev-dob') ? $('rev-dob').value.trim() : (rec.dob || '');
+  const rawExamDate = $('rev-exam-date') ? $('rev-exam-date').value.trim() : (rec.exam_date || rec.examination_date || '');
+
+  const rawBp = $('rev-bp') ? $('rev-bp').value.trim() : (rec.blood_pressure || '');
+  const bpVal = rawBp || '';
+
+  const rawGender = ($('rev-gender') ? $('rev-gender').value.trim() : (rec.gender || '')).toUpperCase();
+  const sexNorm = (rawGender.startsWith('F') || rawGender.startsWith('G') || rawGender.startsWith('W')) ? 'F' : 'M';
+
+  const rawAtr = $('rev-atr') ? $('rev-atr').value.trim() : (rec.spinal_caliper_atr !== undefined && rec.spinal_caliper_atr !== null ? String(rec.spinal_caliper_atr).trim() : (rec.atr !== undefined && rec.atr !== null ? String(rec.atr).trim() : (rec.structured_record?.paediatric_growth?.atr_degrees || '')));
+  const atrVal = rawAtr ? parseFloat(rawAtr) : 0;
+
+  // If user edited DOB or exam date or age, hide badge and mark verified
+  if ($('rev-dob') && document.activeElement === $('rev-dob')) {
+    rec._datesHumanVerified = true;
+    if ($('badge-dob')) $('badge-dob').style.display = 'none';
+  }
+  if ($('rev-exam-date') && document.activeElement === $('rev-exam-date')) {
+    rec._datesHumanVerified = true;
+    if ($('badge-exam-date')) $('badge-exam-date').style.display = 'none';
+  }
+  if ($('rev-age') && document.activeElement === $('rev-age')) {
+    if ($('badge-age')) $('badge-age').style.display = 'none';
+  }
+
+  // Parse dates and determine completed age
+  const parsedDob = parseClinicalDate(rawDob);
+  const parsedExam = parseClinicalDate(rawExamDate);
+  const isDateAmbiguous = parsedDob.isAmbiguous || parsedExam.isAmbiguous;
+  const isDateLowConfidence = (rec.uncertain_fields || []).some(k => ['dob', 'date_of_birth', 'exam_date', 'examination_date'].includes(k));
+
+  let calcAgeVal = null;
+  if (parsedDob.date && parsedExam.date) {
+    const ageRes = calculateCompletedAge(rawDob, rawExamDate);
+    if (ageRes.age !== null) {
+      calcAgeVal = ageRes.age;
+    }
+  }
+
+  let ageVal = null;
+  let hasAgeDiscrepancy = false;
+  let ageDiscrepancyMsg = '';
+  if (rawAge) {
+    const explicitNum = parseFloat(rawAge);
+    if (!isNaN(explicitNum) && explicitNum > 0) {
+      ageVal = explicitNum;
+      if (calcAgeVal !== null && Math.abs(explicitNum - calcAgeVal) >= 1.0) {
+        hasAgeDiscrepancy = true;
+        ageDiscrepancyMsg = `Demographic Discrepancy: Recorded age (${explicitNum}) differs from calculated age (${calcAgeVal}) from DOB & Exam Date.`;
+      }
+    }
+  } else if (calcAgeVal !== null) {
+    ageVal = calcAgeVal;
+  }
+
+  const isPaed = true; // Every screening record in Ink2Insights is school health screening
+
+  // 1. Live BMI Calculation
+  const bmiPill = $('rev-calculated-bmi');
+  const alertBmi = $('alert-high-bmi');
+  const bmiBadge = $('bmi-alert-badge');
+  const bmiTitle = $('bmi-alert-title');
+  const bmiDesc = $('bmi-alert-desc');
+  const pediatricNote = $('bmi-pediatric-note');
+
+  let calculatedBmi = null;
+  if (heightVal > 30 && weightVal > 1) {
+    const heightMeters = heightVal / 100;
+    calculatedBmi = parseFloat((weightVal / (heightMeters * heightMeters)).toFixed(1));
+    if ($('rev-bmi') && !$('rev-bmi').value.trim()) {
+      $('rev-bmi').value = String(calculatedBmi);
+    }
+  } else if ($('rev-bmi') && $('rev-bmi').value.trim()) {
+    const m = $('rev-bmi').value.trim().match(/[\d.]+/);
+    if (m) {
+      const parsedManualBmi = parseFloat(m[0]);
+      if (!isNaN(parsedManualBmi) && parsedManualBmi > 5 && parsedManualBmi < 80) {
+        calculatedBmi = parsedManualBmi;
+      }
+    }
+  }
+
+  if (calculatedBmi !== null && !isNaN(calculatedBmi)) {
+    let cat = 'Normal';
+    let pillColor = '#059669';
+    let pillBg = '#ECFDF5';
+
+    if (calculatedBmi < 18.5) {
+      cat = 'Underweight';
+      pillColor = '#D97706';
+      pillBg = '#FFFBEB';
+    } else if (calculatedBmi >= 30.0) {
+      cat = 'Obese (WHO Cl. II/III)';
+      pillColor = '#DC2626';
+      pillBg = '#FEF2F2';
+    } else if (calculatedBmi >= 25.0) {
+      cat = 'Obese (Asian-Indian) / Overweight';
+      pillColor = '#DC2626';
+      pillBg = '#FEF2F2';
+    } else if (calculatedBmi >= 23.0) {
+      cat = 'Overweight (Asian-Indian)';
+      pillColor = '#EA580C';
+      pillBg = '#FFF7ED';
+    }
+
+    if (bmiPill) {
+      bmiPill.textContent = `${calculatedBmi} kg/m² (${cat})`;
+      bmiPill.style.color = pillColor;
+      bmiPill.style.background = pillBg;
+    }
+  } else {
+    if (bmiPill) {
+      bmiPill.textContent = '-- kg/m²';
+      bmiPill.style.color = '#0284C7';
+      bmiPill.style.background = '#E0F2FE';
+      bmiPill.classList.remove('field-flagged-red');
+    }
+  }
+
+  // 2. PAEDIATRIC ENGINE vs ADULT ENGINE
+  const paedGrowthCard = $('paediatric-growth-card');
+  const alertPaediatric = $('alert-paediatric-screening');
+  const paedAlertsDesc = $('paediatric-alerts-desc');
+  const paedBadge = $('paediatric-alerts-badge');
+  const dateWarningEl = $('paediatric-date-warning');
+  let currentPaedAlerts = [];
+
+  if (hasAgeDiscrepancy) {
+    currentPaedAlerts.push(ageDiscrepancyMsg);
+  }
+
+  if (isPaed) {
+    if (paedGrowthCard) paedGrowthCard.style.display = 'block';
+    if (alertBmi) alertBmi.style.display = 'none';
+
+    const centileBadge = $('paediatric-bmi-centile-badge');
+    const nutCat = $('paediatric-nutrition-category');
+    const prog = $('paediatric-centile-progress');
+    const sub = $('paediatric-growth-subtitle');
+
+    // Date Verification Banner
+    const needsDateVerification = (isDateLowConfidence || isDateAmbiguous) && !rec._datesHumanVerified;
+    if (dateWarningEl) {
+      if (needsDateVerification && ageVal !== null) {
+        dateWarningEl.style.display = 'block';
+      } else {
+        dateWarningEl.style.display = 'none';
+      }
+    }
+
+    if (ageVal === null || isNaN(ageVal) || ageVal <= 0) {
+      // Missing Age: DO NOT SILENTLY CLAMP TO 2!
+      if (sub) sub.textContent = 'Age Required • Paediatric Profile Pending';
+      if (centileBadge) centileBadge.textContent = '-- Centile';
+      if (prog) prog.style.width = '0%';
+      if (nutCat) {
+        nutCat.textContent = 'Age Required';
+        nutCat.style.color = '#D97706';
+      }
+      const stagePill = $('paediatric-bp-stage-pill');
+      if (stagePill) {
+        stagePill.textContent = 'Age Required';
+        stagePill.style.background = '#FFFBEB';
+        stagePill.style.color = '#D97706';
+      }
+      const threshEl = $('paediatric-bp-thresholds');
+      if (threshEl) threshEl.textContent = '--/-- mmHg';
+      const noteEl = $('paediatric-bp-clinical-note');
+      if (noteEl) noteEl.textContent = 'Valid age or Date of Birth with Examination Date required.';
+
+      state.lastPaediatricResult = {
+        paediatric_calculated_bmi: calculatedBmi,
+        paediatric_bmi_classification: null,
+        paediatric_bp_classification: null
+      };
+    } else if (ageVal < 2.0) {
+      // Under 2 years: outside 2-18 range
+      if (sub) sub.textContent = `Age ${ageVal}y • Infant/Toddler Profile (IAP LMS curves apply to 2–18y)`;
+      if (centileBadge) centileBadge.textContent = 'N/A (<2y)';
+      if (prog) prog.style.width = '0%';
+      if (nutCat) {
+        nutCat.textContent = 'Age < 2y (Clinical Review)';
+        nutCat.style.color = '#D97706';
+      }
+      const stagePill = $('paediatric-bp-stage-pill');
+      if (stagePill) {
+        stagePill.textContent = 'N/A (<1y)';
+        stagePill.style.background = '#FFFBEB';
+        stagePill.style.color = '#D97706';
+      }
+      state.lastPaediatricResult = {
+        paediatric_calculated_bmi: calculatedBmi,
+        paediatric_bmi_classification: {
+          centile: null,
+          category: 'Age < 2 (Specialist Review)',
+          age_used: ageVal,
+          sex_used: sexNorm
+        },
+        paediatric_bp_classification: null
+      };
+    } else if (ageVal >= 18.0) {
+      if (sub) {
+        sub.textContent = `Age ${Math.round(ageVal)}y • ${sexNorm === 'F' ? 'Girl' : 'Boy'} Growth Profile (Senior)`;
+      }
+      const ageInt = 18;
+      const lms = IAP_LMS_BMI[sexNorm]?.[ageInt];
+      if (calculatedBmi && lms) {
+        const [L, M, S] = lms;
+        let centile = 50;
+        try {
+          const z = (L === 0) ? (Math.log(calculatedBmi / M) / S) : (((Math.pow(calculatedBmi / M, L)) - 1.0) / (L * S));
+          centile = normCdf(z) * 100.0;
+        } catch (e) {
+          centile = 50;
+        }
+        centile = Math.max(0.1, Math.min(99.9, centile));
+        if (centileBadge) centileBadge.textContent = `${centile.toFixed(1)}th Centile`;
+        if (prog) prog.style.width = `${centile.toFixed(1)}%`;
+        let categoryName = 'Normal Growth';
+        let catColor = '#16A34A';
+        if (centile < 3.0) {
+          categoryName = 'Severe Thinness (SAM)';
+          catColor = '#DC2626';
+        } else if (centile < 15.0) {
+          categoryName = 'Thinness (MAM)';
+          catColor = '#D97706';
+        } else if (centile >= 95.0) {
+          categoryName = 'Obesity (≥95th)';
+          catColor = '#DC2626';
+        } else if (centile >= 85.0) {
+          categoryName = 'Overweight (85th–95th)';
+          catColor = '#EA580C';
+        }
         if (nutCat) {
-          nutCat.textContent = 'Age Required';
-          nutCat.style.color = '#D97706';
+          nutCat.textContent = categoryName;
+          nutCat.style.color = catColor;
         }
-        const stagePill = $('paediatric-bp-stage-pill');
-        if (stagePill) {
-          stagePill.textContent = 'Age Required';
-          stagePill.style.background = '#FFFBEB';
-          stagePill.style.color = '#D97706';
-        }
+      }
+      const bpRefRow = PAED_BP_REF[sexNorm]?.[17];
+      if (bpVal && bpRefRow) {
+        const parts = bpVal.replace(/[^0-9/]/g, '').split('/');
+        const sys = parseInt(parts[0], 10);
+        const dia = parts[1] ? parseInt(parts[1], 10) : null;
+        const [p50_sys, p90_sys, p95_sys, p50_dia, p90_dia, p95_dia] = bpRefRow;
         const threshEl = $('paediatric-bp-thresholds');
-        if (threshEl) threshEl.textContent = '--/-- mmHg';
-        const noteEl = $('paediatric-bp-clinical-note');
-        if (noteEl) noteEl.textContent = 'Valid age or Date of Birth with Examination Date required.';
-
-        state.lastPaediatricResult = {
-          paediatric_calculated_bmi: calculatedBmi,
-          paediatric_bmi_classification: null,
-          paediatric_bp_classification: null
-        };
-      } else if (ageVal < 2.0) {
-        // Under 2 years: outside 2-18 range
-        if (sub) sub.textContent = `Age ${ageVal}y • Infant/Toddler Profile (IAP LMS curves apply to 2–18y)`;
-        if (centileBadge) centileBadge.textContent = 'N/A (<2y)';
-        if (prog) prog.style.width = '0%';
-        if (nutCat) {
-          nutCat.textContent = 'Age < 2y (Clinical Review)';
-          nutCat.style.color = '#D97706';
-        }
+        if (threshEl) threshEl.textContent = `${p90_sys}/${p90_dia} (p90) • ${p95_sys}/${p95_dia} (p95)`;
         const stagePill = $('paediatric-bp-stage-pill');
-        if (stagePill) {
-          stagePill.textContent = 'N/A (<1y)';
-          stagePill.style.background = '#FFFBEB';
-          stagePill.style.color = '#D97706';
+        const noteEl = $('paediatric-bp-clinical-note');
+        let stageName = 'Normal BP';
+        let stageBg = '#ECFDF5';
+        let stageColor = '#059669';
+        let noteText = 'Within normal limits for age and height.';
+        if (!isNaN(sys)) {
+          if (sys >= p95_sys || (dia && dia >= p95_dia)) {
+            stageName = 'Elevated BP / Stage 1';
+            stageBg = '#FFF7ED';
+            stageColor = '#EA580C';
+            noteText = 'Elevated blood pressure for adolescent reference.';
+          }
         }
+        if (stagePill) {
+          stagePill.textContent = stageName;
+          stagePill.style.background = stageBg;
+          stagePill.style.color = stageColor;
+        }
+        if (noteEl) noteEl.textContent = noteText;
+      }
+    } else {
+      // Valid Paediatric Range: 2 <= age < 18
+      if (sub) {
+        sub.textContent = `Age ${Math.round(ageVal)}y • ${sexNorm === 'F' ? 'Girl' : 'Boy'} Growth Profile`;
+      }
+      const ageInt = Math.round(ageVal);
+      const lms = IAP_LMS_BMI[sexNorm]?.[ageInt];
+
+      if (calculatedBmi && lms) {
+        const [L, M, S] = lms;
+        let centile = 50;
+        try {
+          const z = (L === 0) ? (Math.log(calculatedBmi / M) / S) : (((Math.pow(calculatedBmi / M, L)) - 1.0) / (L * S));
+          centile = normCdf(z) * 100.0;
+        } catch (e) {
+          centile = 50;
+        }
+        centile = Math.max(0.1, Math.min(99.9, centile));
+
+        if (centileBadge) centileBadge.textContent = `${centile.toFixed(1)}th Centile`;
+        if (prog) prog.style.width = `${centile.toFixed(1)}%`;
+
+        let categoryName = 'Normal Growth';
+        let catColor = '#16A34A';
+
+        if (centile < 3.0) {
+          categoryName = 'Severely Thin (SAM)';
+          catColor = '#DC2626';
+          if (!needsDateVerification) {
+            currentPaedAlerts.push(`BMI Alert [CRITICAL]: Severely Thin (<3rd centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
+          }
+        } else if (centile < 15.0) {
+          categoryName = 'Moderately Thin (MAM)';
+          catColor = '#D97706';
+          if (!needsDateVerification) {
+            currentPaedAlerts.push(`BMI Alert [HIGH]: Moderately Thin (3rd-14.9th centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
+          }
+        } else if (centile < 85.0) {
+          categoryName = 'Normal Weight';
+          catColor = '#16A34A';
+        } else if (centile < 95.0) {
+          categoryName = 'Overweight';
+          catColor = '#EA580C';
+          if (!needsDateVerification) {
+            currentPaedAlerts.push(`BMI Alert [ADVISORY]: Overweight (85th-94.9th centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
+          }
+        } else {
+          categoryName = 'Obese';
+          catColor = '#DC2626';
+          if (!needsDateVerification) {
+            currentPaedAlerts.push(`BMI Alert [HIGH]: Obese (≥95th centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
+          }
+        }
+
+        if (needsDateVerification) {
+          categoryName = `${categoryName} (Unverified Date)`;
+          catColor = '#D97706';
+        }
+
+        if (nutCat) {
+          nutCat.textContent = categoryName;
+          nutCat.style.color = catColor;
+        }
+
         state.lastPaediatricResult = {
           paediatric_calculated_bmi: calculatedBmi,
           paediatric_bmi_classification: {
-            centile: null,
-            category: 'Age < 2 (Specialist Review)',
-            age_used: ageVal,
-            sex_used: sexNorm
-          },
-          paediatric_bp_classification: null
+            centile: parseFloat(centile.toFixed(1)),
+            category: categoryName,
+            age_used: ageInt,
+            sex_used: sexNorm,
+            is_definitive: !needsDateVerification
+          }
         };
-      } else if (ageVal >= 18.0) {
-        if (sub) {
-          sub.textContent = `Age ${Math.round(ageVal)}y • ${sexNorm === 'F' ? 'Girl' : 'Boy'} Growth Profile (Senior)`;
-        }
-        const ageInt = 18;
-        const lms = IAP_LMS_BMI[sexNorm]?.[ageInt];
-        if (calculatedBmi && lms) {
-          const [L, M, S] = lms;
-          let centile = 50;
-    try {
-            const z = (L === 0) ? (Math.log(calculatedBmi / M) / S) : (((Math.pow(calculatedBmi / M, L)) - 1.0) / (L * S));
-            centile = normCdf(z) * 100.0;
-          } catch (e) {
-            centile = 50;
-          }
-          centile = Math.max(0.1, Math.min(99.9, centile));
-          if (centileBadge) centileBadge.textContent = `${centile.toFixed(1)}th Centile`;
-          if (prog) prog.style.width = `${centile.toFixed(1)}%`;
-          let categoryName = 'Normal Growth';
-          let catColor = '#16A34A';
-          if (centile < 3.0) {
-            categoryName = 'Severe Thinness (SAM)';
-            catColor = '#DC2626';
-          } else if (centile < 15.0) {
-            categoryName = 'Thinness (MAM)';
-            catColor = '#D97706';
-          } else if (centile >= 95.0) {
-            categoryName = 'Obesity (≥95th)';
-            catColor = '#DC2626';
-          } else if (centile >= 85.0) {
-            categoryName = 'Overweight (85th–95th)';
-            catColor = '#EA580C';
-          }
-          if (nutCat) {
-            nutCat.textContent = categoryName;
-            nutCat.style.color = catColor;
-          }
-        }
-        const bpRefRow = PAED_BP_REF[sexNorm]?.[17];
-        if (bpVal && bpRefRow) {
-          const parts = bpVal.replace(/[^0-9/]/g, '').split('/');
-          const sys = parseInt(parts[0], 10);
-          const dia = parts[1] ? parseInt(parts[1], 10) : null;
-          const [p50_sys, p90_sys, p95_sys, p50_dia, p90_dia, p95_dia] = bpRefRow;
-          const threshEl = $('paediatric-bp-thresholds');
-          if (threshEl) threshEl.textContent = `${p90_sys}/${p90_dia} (p90) • ${p95_sys}/${p95_dia} (p95)`;
-          const stagePill = $('paediatric-bp-stage-pill');
-          const noteEl = $('paediatric-bp-clinical-note');
-          let stageName = 'Normal BP';
-          let stageBg = '#ECFDF5';
-          let stageColor = '#059669';
-          let noteText = 'Within normal limits for age and height.';
-          if (!isNaN(sys)) {
-            if (sys >= p95_sys || (dia && dia >= p95_dia)) {
-              stageName = 'Elevated BP / Stage 1';
-              stageBg = '#FFF7ED';
-              stageColor = '#EA580C';
-              noteText = 'Elevated blood pressure for adolescent reference.';
-            }
-          }
-          if (stagePill) {
-            stagePill.textContent = stageName;
-            stagePill.style.background = stageBg;
-            stagePill.style.color = stageColor;
-          }
-          if (noteEl) noteEl.textContent = noteText;
-        }
       } else {
-        // Valid Paediatric Range: 2 <= age < 18
-        if (sub) {
-          sub.textContent = `Age ${Math.round(ageVal)}y • ${sexNorm === 'F' ? 'Girl' : 'Boy'} Growth Profile`;
+        // Height or weight cleared
+        if (centileBadge) centileBadge.textContent = '-- Centile';
+        if (prog) prog.style.width = '0%';
+        if (nutCat) {
+          nutCat.textContent = calculatedBmi === null ? 'Awaiting Vitals' : 'Growth Calculation Unavailable';
+          nutCat.style.color = '#64748B';
         }
-        const ageInt = Math.round(ageVal);
-        const lms = IAP_LMS_BMI[sexNorm]?.[ageInt];
-
-        if (calculatedBmi && lms) {
-          const [L, M, S] = lms;
-          let centile = 50;
-    try {
-            const z = (L === 0) ? (Math.log(calculatedBmi / M) / S) : (((Math.pow(calculatedBmi / M, L)) - 1.0) / (L * S));
-            centile = normCdf(z) * 100.0;
-          } catch (e) {
-            centile = 50;
-          }
-          centile = Math.max(0.1, Math.min(99.9, centile));
-
-          if (centileBadge) centileBadge.textContent = `${centile.toFixed(1)}th Centile`;
-          if (prog) prog.style.width = `${centile.toFixed(1)}%`;
-
-          let categoryName = 'Normal Growth';
-          let catColor = '#16A34A';
-
-          if (centile < 3.0) {
-            categoryName = 'Severely Thin (SAM)';
-            catColor = '#DC2626';
-            if (!needsDateVerification) {
-              currentPaedAlerts.push(`BMI Alert [CRITICAL]: Severely Thin (<3rd centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
-            }
-          } else if (centile < 15.0) {
-            categoryName = 'Moderately Thin (MAM)';
-            catColor = '#D97706';
-            if (!needsDateVerification) {
-              currentPaedAlerts.push(`BMI Alert [HIGH]: Moderately Thin (3rd-14.9th centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
-            }
-          } else if (centile < 85.0) {
-            categoryName = 'Normal Weight';
-            catColor = '#16A34A';
-          } else if (centile < 95.0) {
-            categoryName = 'Overweight';
-            catColor = '#EA580C';
-            if (!needsDateVerification) {
-              currentPaedAlerts.push(`BMI Alert [ADVISORY]: Overweight (85th-94.9th centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
-            }
-          } else {
-            categoryName = 'Obese';
-            catColor = '#DC2626';
-            if (!needsDateVerification) {
-              currentPaedAlerts.push(`BMI Alert [HIGH]: Obese (≥95th centile: ${centile.toFixed(1)}th, BMI ${calculatedBmi})`);
-            }
-          }
-
-          if (needsDateVerification) {
-            categoryName = `${categoryName} (Unverified Date)`;
-            catColor = '#D97706';
-          }
-
-          if (nutCat) {
-            nutCat.textContent = categoryName;
-            nutCat.style.color = catColor;
-          }
-
-          state.lastPaediatricResult = {
-            paediatric_calculated_bmi: calculatedBmi,
-            paediatric_bmi_classification: {
-              centile: parseFloat(centile.toFixed(1)),
-              category: categoryName,
-              age_used: ageInt,
-              sex_used: sexNorm,
-              is_definitive: !needsDateVerification
-            }
-          };
-        } else {
-          // Height or weight cleared
-          if (centileBadge) centileBadge.textContent = '-- Centile';
-          if (prog) prog.style.width = '0%';
-          if (nutCat) {
-            nutCat.textContent = calculatedBmi === null ? 'Awaiting Vitals' : 'Growth Calculation Unavailable';
-            nutCat.style.color = '#64748B';
-          }
-          if (state.lastPaediatricResult) {
-            state.lastPaediatricResult.paediatric_calculated_bmi = null;
-            state.lastPaediatricResult.paediatric_bmi_classification = null;
-          }
-        }
-
-        // B. Paediatric BP Staging
-        const bpAgeInt = Math.min(17, Math.max(1, Math.round(ageVal)));
-        const bpRefRow = PAED_BP_REF[sexNorm]?.[bpAgeInt];
-        const alertBp = $('alert-hypertension');
-        if (alertBp) alertBp.style.display = 'none';
-
-        if (bpVal && bpRefRow) {
-          const parts = bpVal.replace(/[^0-9/]/g, '').split('/');
-          const sys = parseInt(parts[0], 10);
-          const dia = parts[1] ? parseInt(parts[1], 10) : null;
-          const [p50_sys, p90_sys, p95_sys, p50_dia, p90_dia, p95_dia] = bpRefRow;
-          const p99_sys = p95_sys + 12;
-
-          const threshEl = $('paediatric-bp-thresholds');
-          if (threshEl) threshEl.textContent = `${p90_sys}/${p90_dia} (p90) • ${p95_sys}/${p95_dia} (p95)`;
-
-          const stagePill = $('paediatric-bp-stage-pill');
-          const noteEl = $('paediatric-bp-clinical-note');
-
-          let stageName = 'Normal BP';
-          let stageBg = '#ECFDF5';
-          let stageColor = '#059669';
-          let noteText = 'Within normal limits for age and height.';
-
-          if (!isNaN(sys)) {
-            if (sys > (p99_sys + 5) || (dia && dia > (p95_dia + 12 + 5))) {
-              stageName = 'Stage 2 HTN';
-              stageBg = '#FEF2F2';
-              stageColor = '#DC2626';
-              noteText = 'Exceeds 99th percentile + 5 mmHg. Urgent medical evaluation indicated.';
-              if (!needsDateVerification) {
-                currentPaedAlerts.push(`BP Alert [CRITICAL]: Stage 2 HTN (${sys}/${dia || '--'} mmHg exceeds p99+5 ref ${p99_sys + 5})`);
-              }
-            } else if (sys >= p95_sys || (dia && dia >= p95_dia)) {
-              stageName = 'Stage 1 HTN';
-              stageBg = '#FFF7ED';
-              stageColor = '#EA580C';
-              noteText = 'Exceeds 95th percentile. Paediatrician follow-up recommended.';
-              if (!needsDateVerification) {
-                currentPaedAlerts.push(`BP Alert [HIGH]: Stage 1 HTN (${sys}/${dia || '--'} mmHg exceeds p95 ref ${p95_sys}/${p95_dia})`);
-              }
-            } else if (sys >= p90_sys || sys >= 120 || (dia && dia >= p90_dia)) {
-              stageName = 'Elevated BP';
-              stageBg = '#FFFBEB';
-              stageColor = '#D97706';
-              noteText = 'Above 90th percentile for age. Lifestyle counseling indicated.';
-              if (!needsDateVerification) {
-                currentPaedAlerts.push(`BP Alert [ADVISORY]: Elevated BP (${sys}/${dia || '--'} mmHg above 90th percentile)`);
-              }
-            }
-          }
-
-          if (stagePill) {
-            stagePill.textContent = stageName;
-            stagePill.style.background = stageBg;
-            stagePill.style.color = stageColor;
-          }
-          if (noteEl) noteEl.textContent = noteText;
-
-          if (!state.lastPaediatricResult) state.lastPaediatricResult = {};
-          state.lastPaediatricResult.paediatric_bp_classification = {
-            stage: stageName,
-            reference_p90_sys: p90_sys,
-            reference_p95_sys: p95_sys
-          };
-        } else {
-          const stagePill = $('paediatric-bp-stage-pill');
-          if (stagePill) {
-            stagePill.textContent = 'Normal BP';
-            stagePill.style.background = '#ECFDF5';
-            stagePill.style.color = '#059669';
-          }
-          const threshEl = $('paediatric-bp-thresholds');
-          if (threshEl) threshEl.textContent = '--/-- mmHg';
-          if (state.lastPaediatricResult) {
-            state.lastPaediatricResult.paediatric_bp_classification = null;
-          }
+        if (state.lastPaediatricResult) {
+          state.lastPaediatricResult.paediatric_calculated_bmi = null;
+          state.lastPaediatricResult.paediatric_bmi_classification = null;
         }
       }
 
-      // C. Adams Forward Bend Test (ATR) Scoliosis Screening
-      const atrBadge = $('paediatric-atr-alert-badge');
-      if (!isNaN(atrVal) && atrVal >= 5.0) {
-        if (atrBadge) atrBadge.style.display = 'none';
-        currentPaedAlerts.push(`Scoliosis Screen [ADVISORY]: ATR ${atrVal}° ≥ 5°`);
-      } else if (atrBadge) {
-        atrBadge.style.display = 'none';
-      }
-
-    } else {
-      // Adult
-      if (paedGrowthCard) paedGrowthCard.style.display = 'none';
-      if (alertBmi) alertBmi.style.display = 'none';
+      // B. Paediatric BP Staging
+      const bpAgeInt = Math.min(17, Math.max(1, Math.round(ageVal)));
+      const bpRefRow = PAED_BP_REF[sexNorm]?.[bpAgeInt];
       const alertBp = $('alert-hypertension');
       if (alertBp) alertBp.style.display = 'none';
-    }
 
-    // Suppress unused card banners
-    const alertMissing = $('alert-missing-fields');
-    if (alertMissing) alertMissing.style.display = 'none';
-    const alertRedFlags = $('alert-red-flags');
-    if (alertRedFlags) alertRedFlags.style.display = 'none';
-    if (alertPaediatric) alertPaediatric.style.display = 'none';
-    alertsContainer.style.display = 'none';
+      if (bpVal && bpRefRow) {
+        const parts = bpVal.replace(/[^0-9/]/g, '').split('/');
+        const sys = parseInt(parts[0], 10);
+        const dia = parts[1] ? parseInt(parts[1], 10) : null;
+        const [p50_sys, p90_sys, p95_sys, p50_dia, p90_dia, p95_dia] = bpRefRow;
+        const p99_sys = p95_sys + 12;
 
-    // Apply highlighting
-    evaluateAndApplyFieldHighlighting(record);
-  }
+        const threshEl = $('paediatric-bp-thresholds');
+        if (threshEl) threshEl.textContent = `${p90_sys}/${p90_dia} (p90) • ${p95_sys}/${p95_dia} (p95)`;
 
-  export function markPhysicalExamNormal() {
-    const normGeneral = 'Absent (NAD)';
-    if ($('rev-pallor')) $('rev-pallor').value = normGeneral;
-    if ($('rev-icterus')) $('rev-icterus').value = normGeneral;
-    if ($('rev-cyanosis')) $('rev-cyanosis').value = normGeneral;
-    if ($('rev-edema')) $('rev-edema').value = normGeneral;
-    if ($('rev-clubbing')) $('rev-clubbing').value = normGeneral;
-    if ($('rev-lymph')) $('rev-lymph').value = normGeneral;
+        const stagePill = $('paediatric-bp-stage-pill');
+        const noteEl = $('paediatric-bp-clinical-note');
 
-    if ($('rev-sys-rs')) $('rev-sys-rs').value = 'Normal vesicular breath sounds, no added sounds (NAD)';
-    if ($('rev-sys-cvs')) $('rev-sys-cvs').value = 'S1 S2 heard, normal rhythm, no murmurs (NAD)';
-    if ($('rev-sys-abdomen')) $('rev-sys-abdomen').value = 'Soft, non-tender, no organomegaly';
-    if ($('rev-sys-cns')) $('rev-sys-cns').value = 'Conscious and oriented, normal reflexes';
-    if ($('rev-ent-rear')) $('rev-ent-rear').value = 'Normal (NAD)';
-    if ($('rev-ent-lear')) $('rev-ent-lear').value = 'Normal (NAD)';
-    if ($('rev-ent-nose')) $('rev-ent-nose').value = 'Normal (NAD)';
-    if ($('rev-ent-throat')) $('rev-ent-throat').value = 'Normal (NAD)';
-    if ($('rev-sys-ent')) $('rev-sys-ent').value = 'Normal (NAD)';
-    if ($('rev-sys-skin')) $('rev-sys-skin').value = 'Normal, no active dermatological lesions (NAD)';
+        let stageName = 'Normal BP';
+        let stageBg = '#ECFDF5';
+        let stageColor = '#059669';
+        let noteText = 'Within normal limits for age and height.';
 
-    toast('Systemic exam & general signs populated as Normal (NAD) ✨');
-    updateReviewClinicalAlerts();
-  }
-
-  export function buildFullStructuredReviewPayload() {
-    const originalExtraction = (state.activeRecord && state.activeRecord.original_ai_extraction && Object.keys(state.activeRecord.original_ai_extraction).length > 0)
-      ? JSON.parse(JSON.stringify(state.activeRecord.original_ai_extraction))
-      : null;
-
-    const base = (state.activeRecord && state.activeRecord.structured_record && Object.keys(state.activeRecord.structured_record).length > 0)
-      ? JSON.parse(JSON.stringify(state.activeRecord.structured_record))
-      : (originalExtraction ? JSON.parse(JSON.stringify(originalExtraction)) : {});
-
-    if (window.USE_TEMPLATE_UI === 1 && state.activeRecord && state.activeRecord.template_id) {
-      const dynInputs = document.querySelectorAll('#dynamic-review-content input, #dynamic-review-content select, #dynamic-review-content textarea');
-      if (dynInputs.length > 0) {
-        base.attributes = base.attributes || {};
-        dynInputs.forEach(el => {
-          if (el.id && el.id.startsWith('dyn-field-')) {
-            const key = el.id.replace('dyn-field-', '');
-            const val = el.type === 'checkbox' ? (el.checked ? 'Yes' : 'No') : el.value.trim();
-            base.attributes[key] = val;
+        if (!isNaN(sys)) {
+          if (sys > (p99_sys + 5) || (dia && dia > (p95_dia + 12 + 5))) {
+            stageName = 'Stage 2 HTN';
+            stageBg = '#FEF2F2';
+            stageColor = '#DC2626';
+            noteText = 'Exceeds 99th percentile + 5 mmHg. Urgent medical evaluation indicated.';
+            if (!needsDateVerification) {
+              currentPaedAlerts.push(`BP Alert [CRITICAL]: Stage 2 HTN (${sys}/${dia || '--'} mmHg exceeds p99+5 ref ${p99_sys + 5})`);
+            }
+          } else if (sys >= p95_sys || (dia && dia >= p95_dia)) {
+            stageName = 'Stage 1 HTN';
+            stageBg = '#FFF7ED';
+            stageColor = '#EA580C';
+            noteText = 'Exceeds 95th percentile. Paediatrician follow-up recommended.';
+            if (!needsDateVerification) {
+              currentPaedAlerts.push(`BP Alert [HIGH]: Stage 1 HTN (${sys}/${dia || '--'} mmHg exceeds p95 ref ${p95_sys}/${p95_dia})`);
+            }
+          } else if (sys >= p90_sys || sys >= 120 || (dia && dia >= p90_dia)) {
+            stageName = 'Elevated BP';
+            stageBg = '#FFFBEB';
+            stageColor = '#D97706';
+            noteText = 'Above 90th percentile for age. Lifestyle counseling indicated.';
+            if (!needsDateVerification) {
+              currentPaedAlerts.push(`BP Alert [ADVISORY]: Elevated BP (${sys}/${dia || '--'} mmHg above 90th percentile)`);
+            }
           }
-        });
-      }
-    }
+        }
 
-    // Safeguard: Prioritize physician edits from rendered DOM fields.
-    // Explicitly cleared fields remain cleared ('').
-    // Unrendered clinical fields in base are preserved without data loss.
-    base.personal_information = base.personal_information || {};
-    if ($('rev-name')) base.personal_information.full_name = $('rev-name').value.trim();
-    if ($('rev-age')) base.personal_information.age = $('rev-age').value.trim();
-    if ($('rev-gender')) base.personal_information.gender = $('rev-gender').value.trim();
-    if ($('rev-blood-group')) base.personal_information.blood_group = $('rev-blood-group').value.trim();
-    if ($('rev-dob')) base.personal_information.dob = $('rev-dob').value.trim();
-    if ($('rev-doc-id')) base.personal_information.doc_id = $('rev-doc-id').value.trim();
-    if ($('rev-adm-id')) base.personal_information.admission_id = $('rev-adm-id').value.trim();
-    if ($('dyn-field-class_and_section')) base.personal_information.class_and_section = $('dyn-field-class_and_section').value.trim();
-    if ($('rev-class-and-section')) base.personal_information.class_and_section = $('rev-class-and-section').value.trim();
-    if ($('rev-school')) base.personal_information.school_college_name = $('rev-school').value.trim();
-    if ($('rev-mobile')) base.personal_information.mobile_number = $('rev-mobile').value.trim();
-    if ($('rev-address')) base.personal_information.address = $('rev-address').value.trim();
+        if (stagePill) {
+          stagePill.textContent = stageName;
+          stagePill.style.background = stageBg;
+          stagePill.style.color = stageColor;
+        }
+        if (noteEl) noteEl.textContent = noteText;
 
-    base.health_assessment = base.health_assessment || {};
-    if ($('rev-height')) base.health_assessment.height_cm = $('rev-height').value.trim();
-    if ($('rev-weight')) base.health_assessment.weight_kg = $('rev-weight').value.trim();
-    if ($('rev-bp')) base.health_assessment.blood_pressure_mmhg = $('rev-bp').value.trim();
-    if ($('rev-pulse')) base.health_assessment.pulse_bpm = $('rev-pulse').value.trim();
-    if ($('rev-rbs')) base.health_assessment.random_blood_sugar_mgdl = $('rev-rbs').value.trim();
-    if ($('rev-waist')) base.health_assessment.waist_circumference_cm = $('rev-waist').value.trim();
-    if ($('rev-pallor')) base.health_assessment.pallor = $('rev-pallor').value.trim();
-    if ($('rev-icterus')) base.health_assessment.icterus = $('rev-icterus').value.trim();
-    if ($('rev-cyanosis')) base.health_assessment.cyanosis = $('rev-cyanosis').value.trim();
-    if ($('rev-edema')) base.health_assessment.edema = $('rev-edema').value.trim();
-    if ($('rev-clubbing')) base.health_assessment.clubbing = $('rev-clubbing').value.trim();
-    if ($('rev-lymph')) base.health_assessment.lymphadenopathy = $('rev-lymph').value.trim();
-    if ($('rev-ecg')) base.health_assessment.ecg_notes = $('rev-ecg').value.trim();
-    if ($('rev-echo')) base.health_assessment.echo_notes = $('rev-echo').value.trim();
-    if ($('rev-atr')) {
-      base.health_assessment.atr_degrees = $('rev-atr').value.trim();
-      base.health_assessment.spinal_caliper_atr = $('rev-atr').value.trim();
-    }
-
-    base.medical_history = base.medical_history || {};
-    if ($('rev-allergies')) base.medical_history.known_allergies = $('rev-allergies').value.trim();
-    if ($('rev-surgery')) base.medical_history.previous_surgery_hospitalization = $('rev-surgery').value.trim();
-    if ($('rev-medications')) base.medical_history.current_previous_medications = $('rev-medications').value.trim();
-    if ($('rev-abdominal')) base.medical_history.abdominal_pain_indigestion_constipation = $('rev-abdominal').value.trim();
-    if ($('rev-ent')) base.medical_history.skin_hair_ear_nose_problems = $('rev-ent').value.trim();
-    if ($('rev-activity')) base.medical_history.physical_activity = $('rev-activity').value.trim();
-    if ($('rev-social')) base.medical_history.social_history = $('rev-social').value.trim();
-
-    base.family_history = base.family_history || {};
-    if ($('rev-fam-diabetes')) base.family_history.diabetes = $('rev-fam-diabetes').value.trim();
-    if ($('rev-fam-hypertension')) base.family_history.hypertension = $('rev-fam-hypertension').value.trim();
-    if ($('rev-fam-heart')) base.family_history.heart_disease = $('rev-fam-heart').value.trim();
-    if ($('rev-fam-thyroid')) base.family_history.thyroid = $('rev-fam-thyroid').value.trim();
-    if ($('rev-fam-asthma')) base.family_history.asthma = $('rev-fam-asthma').value.trim();
-    if ($('rev-fam-other')) base.family_history.other_conditions = $('rev-fam-other').value.trim();
-
-    base.system_examination = base.system_examination || {};
-    if ($('rev-sys-rs')) base.system_examination.respiratory_system = $('rev-sys-rs').value.trim();
-    if ($('rev-sys-cvs')) base.system_examination.cardiovascular_system = $('rev-sys-cvs').value.trim();
-    if ($('rev-sys-abdomen')) base.system_examination.abdomen = $('rev-sys-abdomen').value.trim();
-    if ($('rev-sys-cns')) base.system_examination.central_nervous_system = $('rev-sys-cns').value.trim();
-    if ($('rev-ent-rear')) base.system_examination.otoscope_right_ear = $('rev-ent-rear').value.trim();
-    if ($('rev-ent-lear')) base.system_examination.otoscope_left_ear = $('rev-ent-lear').value.trim();
-    if ($('rev-ent-nose')) base.system_examination.sys_nose = $('rev-ent-nose').value.trim();
-    if ($('rev-ent-throat')) base.system_examination.sys_throat = $('rev-ent-throat').value.trim();
-    if ($('rev-sys-ent')) {
-      base.system_examination.ear = $('rev-sys-ent').value.trim();
-      base.system_examination.ent = $('rev-sys-ent').value.trim();
-    }
-    if ($('rev-sys-skin')) base.system_examination.skin = $('rev-sys-skin').value.trim();
-
-    base.vision = base.vision || {};
-    if ($('rev-va-right')) base.vision.distant_vision_right = $('rev-va-right').value.trim();
-    if ($('rev-va-left')) base.vision.distant_vision_left = $('rev-va-left').value.trim();
-    if ($('rev-vision-category')) base.vision.vision_category = $('rev-vision-category').value.trim();
-
-    base.dental = base.dental || {};
-    if ($('rev-dental-status')) base.dental.normal = $('rev-dental-status').value.trim();
-    if ($('rev-dental-advice')) base.dental.advice = $('rev-dental-advice').value.trim();
-
-    base.referral = base.referral || {};
-    if ($('rev-referral')) base.referral.specialist_referred_to = $('rev-referral').value.trim();
-    if ($('rev-doc-sign')) base.referral.doctor_signature_present = $('rev-doc-sign').value.trim();
-
-    // Paediatric Growth & Screening fields
-    const ageNum = parseFloat($('rev-age')?.value || '');
-    if (!isNaN(ageNum) && ageNum < 18) {
-      base.paediatric_growth = base.paediatric_growth || {};
-      const catText = $('paediatric-nutrition-category')?.textContent?.trim();
-      const bpStage = $('paediatric-bp-stage-pill')?.textContent?.trim();
-      const atrVal = parseFloat($('rev-atr')?.value || '');
-
-      if (state.lastPaediatricResult?.paediatric_bmi_classification) {
-        base.paediatric_growth.bmi_centile = state.lastPaediatricResult.paediatric_bmi_classification.centile;
-        base.paediatric_growth.bmi_classification = state.lastPaediatricResult.paediatric_bmi_classification.category;
-      } else if (catText) {
-        base.paediatric_growth.bmi_classification = catText;
-      }
-      if (state.lastPaediatricResult?.paediatric_bp_classification) {
-        base.paediatric_growth.bp_percentile = state.lastPaediatricResult.paediatric_bp_classification.stage;
-        base.paediatric_growth.bp_classification = state.lastPaediatricResult.paediatric_bp_classification.stage;
-      } else if (bpStage) {
-        base.paediatric_growth.bp_classification = bpStage;
-      }
-      if (!isNaN(atrVal)) {
-        base.paediatric_growth.atr_degrees = atrVal;
-        base.paediatric_growth.spinal_caliper_atr = atrVal;
-        base.health_assessment = base.health_assessment || {};
-        base.health_assessment.atr_degrees = atrVal;
-        base.health_assessment.spinal_caliper_atr = atrVal;
-      }
-    }
-
-    return base;
-  }
-
-  export function showMissingConfirmationModal(blankList, onProceed) {
-    const modal = $('modal-missing-confirm');
-    const chipsContainer = $('missing-fields-chips');
-    if (chipsContainer) {
-      chipsContainer.innerHTML = blankList.map(f =>
-        `<span style="background:#FEE2E2;color:#991B1B;padding:4px 10px;border-radius:12px;font-size:12px;font-weight:700;">${escapeHtml(f)}</span>`
-      ).join('');
-    }
-    window._proceedMissingCallback = onProceed;
-    if (modal) modal.style.display = 'flex';
-  }
-
-  export function closeMissingConfirmModal() {
-    const modal = $('modal-missing-confirm');
-    if (modal) modal.style.display = 'none';
-    window._proceedMissingCallback = null;
-  }
-
-  export function confirmApproveDespiteMissing() {
-    state.missingApprovedOverride = true;
-    const cb = window._proceedMissingCallback;
-    closeMissingConfirmModal();
-    if (cb) {
-      cb();
-    } else {
-      promptBillConfirmation();
-    }
-  }
-
-
-  export function toggleReviewDocs() {
-    const box = $('review-docs-box');
-    if (box) {
-      box.style.display = box.style.display === 'none' ? 'block' : 'none';
-    }
-  }
-
-  export function switchReviewTab(tabKey) {
-    const tabs = ['personal', 'medical', 'family', 'health', 'system', 'vision', 'referral'];
-    tabs.forEach(k => {
-      const btn = $(`rtab-${k}`);
-      const sec = $(`rsec-${k}`);
-      if (btn) btn.classList.toggle('active', k === tabKey);
-      if (sec) sec.classList.toggle('active', k === tabKey);
-    });
-
-    // Requirement 3: Combine Section 3 (Health Assessment) and Section 4 (Systemic Examination)
-    if (tabKey === 'health' || tabKey === 'system') {
-      if ($('rsec-health')) $('rsec-health').classList.add('active');
-      if ($('rsec-system')) $('rsec-system').classList.add('active');
-      if ($('rtab-health')) $('rtab-health').classList.add('active');
-      if (tabKey === 'system' && $('rsec-system')) {
-        $('rsec-system').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-    }
-
-    if (tabKey === 'referral') {
-      setTimeout(() => initSignaturePad(), 50);
-    }
-  }
-
-  export function promptBillConfirmation() {
-    if (!state.activeRecord) return;
-
-    const essentialFields = [
-      { label: 'Patient Name', id: 'rev-name' },
-      { label: 'Age', id: 'rev-age' },
-      { label: 'Gender', id: 'rev-gender' },
-      { label: 'Height', id: 'rev-height' },
-      { label: 'Weight', id: 'rev-weight' },
-      { label: 'Blood Pressure', id: 'rev-bp' },
-      { label: 'Known Allergies', id: 'rev-allergies' }
-    ];
-
-    const blankEssentials = essentialFields
-      .filter(f => !($(f.id)?.value.trim()))
-      .map(f => f.label);
-
-    if (blankEssentials.length > 0 && !state.missingApprovedOverride) {
-      showMissingConfirmationModal(blankEssentials, () => {
-        promptBillConfirmation();
-      });
-      return;
-    }
-
-    // Consent Gating check
-    const consentChecked = $('rev-consent-screening')?.checked ?? true;
-    if (!consentChecked) {
-      toast('Approval refused: Patient or parental consent is required before clinical approval.', true);
-      return;
-    }
-
-    // Populate Bill Confirmation Modal details
-    const patNameEl = $('bill-confirm-patient-name');
-    if (patNameEl) {
-      patNameEl.textContent = $('rev-name')?.value.trim() || state.activeRecord.person_name || 'Patient';
-    }
-    const campNameEl = $('bill-confirm-camp-name');
-    if (campNameEl) {
-      const activeCamp = state.camps.find(c => c.id === (state.activeRecord.camp_id || state.selectedCampId));
-      campNameEl.textContent = activeCamp?.name || 'Screening Camp';
-    }
-    const docEl = $('bill-confirm-doctor');
-    if (docEl) {
-      docEl.textContent = state.doctorName || 'Attending Physician';
-    }
-
-    const modal = $('modal-bill-confirm');
-    if (modal) {
-      modal.style.display = 'flex';
-    }
-  }
-
-  export function closeBillConfirmModal() {
-    const modal = $('modal-bill-confirm');
-    if (modal) modal.style.display = 'none';
-  }
-
-  export async function executeBillAndProceedToExcel() {
-    closeBillConfirmModal();
-    await approveAndSaveRecord();
-  }
-
-  export async function approveAndSaveRecord() {
-    if (!state.activeRecord) return;
-
-    const essentialFields = [
-      { label: 'Patient Name', id: 'rev-name' },
-      { label: 'Age', id: 'rev-age' },
-      { label: 'Gender', id: 'rev-gender' },
-      { label: 'Height', id: 'rev-height' },
-      { label: 'Weight', id: 'rev-weight' },
-      { label: 'Blood Pressure', id: 'rev-bp' },
-      { label: 'Known Allergies', id: 'rev-allergies' }
-    ];
-
-    const blankEssentials = essentialFields
-      .filter(f => !($(f.id)?.value.trim()))
-      .map(f => f.label);
-
-    if (blankEssentials.length > 0 && !state.missingApprovedOverride) {
-      showMissingConfirmationModal(blankEssentials, () => {
-        approveAndSaveRecord();
-      });
-      return;
-    }
-
-    // Consent Gating check
-    const consentChecked = $('rev-consent-screening')?.checked ?? true;
-    if (!consentChecked) {
-      toast('Approval refused: Patient or parental consent is required before clinical approval.', true);
-      return;
-    }
-
-    // Reset override flag for next record
-    state.missingApprovedOverride = false;
-
-    const btn = $('approve-btn');
-    if (btn) btn.disabled = true;
-
-    try {
-      const fullStructured = buildFullStructuredReviewPayload();
-
-      const dynName = $('dyn-field-person_name')?.value?.trim();
-      const dynAge = $('dyn-field-age')?.value?.trim();
-      const dynGender = $('dyn-field-gender')?.value?.trim();
-      const dynHeight = $('dyn-field-height_cm')?.value?.trim() || $('dyn-field-height')?.value?.trim();
-      const dynWeight = $('dyn-field-weight_kg')?.value?.trim() || $('dyn-field-weight')?.value?.trim();
-      const dynBP = $('dyn-field-blood_pressure_mmhg')?.value?.trim() || $('dyn-field-blood_pressure')?.value?.trim();
-      const dynClassSec = $('dyn-field-class_and_section')?.value?.trim();
-
-      const updates = {
-        id: state.activeRecord.id,
-        camp_id: state.activeRecord.camp_id || 'camp_default',
-        community_id: state.activeRecord.community_id || undefined,
-        person_name: dynName || $('rev-name')?.value.trim() || state.activeRecord.person_name,
-        age: dynAge || $('rev-age')?.value.trim() || state.activeRecord.age,
-        gender: dynGender || $('rev-gender')?.value.trim() || state.activeRecord.gender,
-        height: dynHeight || $('rev-height')?.value.trim() || state.activeRecord.height,
-        weight: dynWeight || $('rev-weight')?.value.trim() || state.activeRecord.weight,
-        blood_pressure: dynBP || $('rev-bp')?.value.trim() || state.activeRecord.blood_pressure,
-        dob: $('rev-dob') ? $('rev-dob').value.trim() : (state.activeRecord.dob || ''),
-        blood_group: $('rev-blood-group') ? $('rev-blood-group').value.trim() : (state.activeRecord.blood_group || ''),
-        class_and_section: dynClassSec || ($('rev-class-and-section') ? $('rev-class-and-section').value.trim() : (state.activeRecord.class_and_section || '')),
-        otoscope_right_ear: $('rev-ent-rear') ? $('rev-ent-rear').value.trim() : (state.activeRecord.otoscope_right_ear || ''),
-        otoscope_left_ear: $('rev-ent-lear') ? $('rev-ent-lear').value.trim() : (state.activeRecord.otoscope_left_ear || ''),
-        sys_nose: $('rev-ent-nose') ? $('rev-ent-nose').value.trim() : (state.activeRecord.sys_nose || ''),
-        sys_throat: $('rev-ent-throat') ? $('rev-ent-throat').value.trim() : (state.activeRecord.sys_throat || ''),
-        examination_details: (state.activeRecord?.examination_details && !state.activeRecord.examination_details.startsWith('BMI:')) ? state.activeRecord.examination_details : (state.activeRecord?.examination_details || 'Clinical screening recorded.'),
-        referral_details: $('rev-referral')?.value.trim() || state.activeRecord.referral_details,
-        reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Verified and approved.',
-        structured_record: fullStructured,
-        consent_given: consentChecked ? 1 : 0
-      };
-
-      // Safeguard: Preserve original AI extraction separately
-      if (state.activeRecord.original_ai_extraction && Object.keys(state.activeRecord.original_ai_extraction).length > 0) {
-        updates.original_ai_extraction = state.activeRecord.original_ai_extraction;
-      }
-
-      const ageValNum = parseFloat(updates.age);
-      if (!isNaN(ageValNum) && ageValNum < 18) {
-        updates.is_paediatric = 1;
-        updates.target_group = 'paediatric';
+        if (!state.lastPaediatricResult) state.lastPaediatricResult = {};
+        state.lastPaediatricResult.paediatric_bp_classification = {
+          stage: stageName,
+          reference_p90_sys: p90_sys,
+          reference_p95_sys: p95_sys
+        };
+      } else {
+        const stagePill = $('paediatric-bp-stage-pill');
+        if (stagePill) {
+          stagePill.textContent = 'Normal BP';
+          stagePill.style.background = '#ECFDF5';
+          stagePill.style.color = '#059669';
+        }
+        const threshEl = $('paediatric-bp-thresholds');
+        if (threshEl) threshEl.textContent = '--/-- mmHg';
         if (state.lastPaediatricResult) {
-          updates.bmi_centile = state.lastPaediatricResult.paediatric_bmi_classification?.centile;
-          updates.bmi_classification = state.lastPaediatricResult.paediatric_bmi_classification?.category;
-          updates.bp_percentile = state.lastPaediatricResult.paediatric_bp_classification?.stage;
-          updates.bp_classification = state.lastPaediatricResult.paediatric_bp_classification?.stage;
+          state.lastPaediatricResult.paediatric_bp_classification = null;
         }
       }
+    }
 
-      // 1. Review edits with full structured 7-tab updates
-      await api.reviewRecord(state.activeRecord.id, updates, state.doctorName);
-      // 2. Explicit approval action (checks no unresolved flags remain, bills quota, marks approved)
-      await api.approveRecord(state.activeRecord.id, state.doctorName, updates);
-      state.reviewDirty = false;
-      await api.unlockRecord(state.activeRecord.id, state.doctorName).catch(() => { });
+    // C. Adams Forward Bend Test (ATR) Scoliosis Screening
+    const atrBadge = $('paediatric-atr-alert-badge');
+    if (!isNaN(atrVal) && atrVal >= 5.0) {
+      if (atrBadge) atrBadge.style.display = 'none';
+      currentPaedAlerts.push(`Scoliosis Screen [ADVISORY]: ATR ${atrVal}° ≥ 5°`);
+    } else if (atrBadge) {
+      atrBadge.style.display = 'none';
+    }
 
-      const campId = state.activeRecord.camp_id || state.selectedCampId;
-      const camp = state.camps.find(x => x.id === campId);
-      const campName = camp ? camp.name : 'Health Camp';
+  } else {
+    // Adult
+    if (paedGrowthCard) paedGrowthCard.style.display = 'none';
+    if (alertBmi) alertBmi.style.display = 'none';
+    const alertBp = $('alert-hypertension');
+    if (alertBp) alertBp.style.display = 'none';
+  }
 
-      // Ensure active camp is preserved for the next scan
-      if (campId) {
-        state.selectedCampId = campId;
-      }
+  // Suppress unused card banners
+  const alertMissing = $('alert-missing-fields');
+  if (alertMissing) alertMissing.style.display = 'none';
+  const alertRedFlags = $('alert-red-flags');
+  if (alertRedFlags) alertRedFlags.style.display = 'none';
+  if (alertPaediatric) alertPaediatric.style.display = 'none';
+  alertsContainer.style.display = 'none';
 
-      // Background cache refresh of records
-      api.getRecords().then(fresh => {
-        if (fresh && fresh.records) state.records = fresh.records;
-      }).catch(() => {});
+  // Apply highlighting
+  evaluateAndApplyFieldHighlighting(record);
+}
 
-      // Clear current record context
-      state.activeRecord = null;
-      state.lastPaediatricResult = null;
+export function markPhysicalExamNormal() {
+  const normGeneral = 'Absent (NAD)';
+  if ($('rev-pallor')) $('rev-pallor').value = normGeneral;
+  if ($('rev-icterus')) $('rev-icterus').value = normGeneral;
+  if ($('rev-cyanosis')) $('rev-cyanosis').value = normGeneral;
+  if ($('rev-edema')) $('rev-edema').value = normGeneral;
+  if ($('rev-clubbing')) $('rev-clubbing').value = normGeneral;
+  if ($('rev-lymph')) $('rev-lymph').value = normGeneral;
 
-      toast(`✅ Approved! Ready to scan next form for ${campName}.`);
+  if ($('rev-gait-status')) $('rev-gait-status').value = 'Normal';
+  if ($('rev-sys-rs')) $('rev-sys-rs').value = 'Normal vesicular breath sounds, no added sounds (NAD)';
+  if ($('rev-sys-cvs')) $('rev-sys-cvs').value = 'S1 S2 heard, normal rhythm, no murmurs (NAD)';
+  if ($('rev-sys-abdomen')) $('rev-sys-abdomen').value = 'Normal';
+  if ($('rev-sys-cns')) $('rev-sys-cns').value = 'Normal';
+  if ($('rev-ent-rear')) $('rev-ent-rear').value = 'Normal (NAD)';
+  if ($('rev-ent-lear')) $('rev-ent-lear').value = 'Normal (NAD)';
+  if ($('rev-ent-nose')) $('rev-ent-nose').value = 'Normal (NAD)';
+  if ($('rev-ent-throat')) $('rev-ent-throat').value = 'Normal (NAD)';
+  if ($('rev-sys-ent')) $('rev-sys-ent').value = 'Normal (NAD)';
+  if ($('rev-sys-skin')) $('rev-sys-skin').value = 'Normal, no active dermatological lesions (NAD)';
+  if ($('rev-sys-hair')) $('rev-sys-hair').value = 'Normal (NAD)';
+  if ($('rev-sys-others')) $('rev-sys-others').value = 'Normal (RS, CVS, Abdomen, CNS NAD)';
 
-      // Return user directly to the scanner page for this camp
-      await startScan();
-    } catch (err) {
-      toast('Approval failed: ' + err.message, true);
-    } finally {
-      if (btn) btn.disabled = false;
+  toast('Systemic exam & general signs populated as Normal (NAD) ✨');
+  onVitalsChanged();
+}
+
+export function buildFullStructuredReviewPayload() {
+  const originalExtraction = (state.activeRecord && state.activeRecord.original_ai_extraction && Object.keys(state.activeRecord.original_ai_extraction).length > 0)
+    ? JSON.parse(JSON.stringify(state.activeRecord.original_ai_extraction))
+    : null;
+
+  const base = (state.activeRecord && state.activeRecord.structured_record && Object.keys(state.activeRecord.structured_record).length > 0)
+    ? JSON.parse(JSON.stringify(state.activeRecord.structured_record))
+    : (originalExtraction ? JSON.parse(JSON.stringify(originalExtraction)) : {});
+
+  if (window.USE_TEMPLATE_UI === 1 && state.activeRecord && state.activeRecord.template_id) {
+    const dynInputs = document.querySelectorAll('#dynamic-review-content input, #dynamic-review-content select, #dynamic-review-content textarea');
+    if (dynInputs.length > 0) {
+      base.attributes = base.attributes || {};
+      dynInputs.forEach(el => {
+        if (el.id && el.id.startsWith('dyn-field-')) {
+          const key = el.id.replace('dyn-field-', '');
+          const val = el.type === 'checkbox' ? (el.checked ? 'Yes' : 'No') : el.value.trim();
+          base.attributes[key] = val;
+        }
+      });
     }
   }
 
-  export async function saveDraftReview() {
-    if (!state.activeRecord) return;
-    const btn = $('save-draft-btn');
-    if (btn) btn.disabled = true;
+  // Safeguard: Prioritize physician edits from rendered DOM fields.
+  // Explicitly cleared fields remain cleared ('').
+  // Unrendered clinical fields in base are preserved without data loss.
+  base.personal_information = base.personal_information || {};
+  if ($('rev-name')) base.personal_information.full_name = $('rev-name').value.trim();
+  if ($('rev-age')) base.personal_information.age = $('rev-age').value.trim();
+  if ($('rev-gender')) base.personal_information.gender = $('rev-gender').value.trim();
+  if ($('rev-blood-group')) base.personal_information.blood_group = $('rev-blood-group').value.trim();
+  if ($('rev-dob')) base.personal_information.dob = $('rev-dob').value.trim();
+  if ($('rev-doc-id')) base.personal_information.doc_id = $('rev-doc-id').value.trim();
+  if ($('rev-adm-id')) base.personal_information.admission_id = $('rev-adm-id').value.trim();
+  if ($('dyn-field-class_and_section')) base.personal_information.class_and_section = $('dyn-field-class_and_section').value.trim();
+  if ($('rev-class-and-section')) base.personal_information.class_and_section = $('rev-class-and-section').value.trim();
+  if ($('rev-school')) base.personal_information.school_college_name = $('rev-school').value.trim();
+  if ($('rev-parent-name')) base.personal_information.parent_or_spouse = $('rev-parent-name').value.trim();
+  if ($('rev-mobile')) base.personal_information.mobile_number = $('rev-mobile').value.trim();
+  if ($('rev-email')) base.personal_information.email = $('rev-email').value.trim();
+  if ($('rev-address')) base.personal_information.address = $('rev-address').value.trim();
 
-    try {
-      const fullStructured = buildFullStructuredReviewPayload();
+  base.health_assessment = base.health_assessment || {};
+  if ($('rev-exam-date')) base.health_assessment.exam_date = $('rev-exam-date').value.trim();
+  if ($('rev-height')) base.health_assessment.height_cm = $('rev-height').value.trim();
+  if ($('rev-weight')) base.health_assessment.weight_kg = $('rev-weight').value.trim();
+  if ($('rev-bmi')) base.health_assessment.bmi = $('rev-bmi').value.trim();
+  if ($('rev-bp')) base.health_assessment.blood_pressure_mmhg = $('rev-bp').value.trim();
+  if ($('rev-pulse')) base.health_assessment.pulse_bpm = $('rev-pulse').value.trim();
+  if ($('rev-rbs')) base.health_assessment.random_blood_sugar_mgdl = $('rev-rbs').value.trim();
+  if ($('rev-waist')) base.health_assessment.waist_circumference_cm = $('rev-waist').value.trim();
+  if ($('rev-vital-signs-status')) base.health_assessment.vital_signs_status = $('rev-vital-signs-status').value.trim();
+  if ($('rev-vital-signs-details')) base.health_assessment.vital_signs_details = $('rev-vital-signs-details').value.trim();
+  if ($('rev-gait-status')) base.health_assessment.gait_status = $('rev-gait-status').value.trim();
+  if ($('rev-gait-details')) base.health_assessment.gait_details = $('rev-gait-details').value.trim();
+  if ($('rev-pallor')) base.health_assessment.pallor = $('rev-pallor').value.trim();
+  if ($('rev-icterus')) base.health_assessment.icterus = $('rev-icterus').value.trim();
+  if ($('rev-cyanosis')) base.health_assessment.cyanosis = $('rev-cyanosis').value.trim();
+  if ($('rev-edema')) base.health_assessment.edema = $('rev-edema').value.trim();
+  if ($('rev-clubbing')) base.health_assessment.clubbing = $('rev-clubbing').value.trim();
+  if ($('rev-lymph')) base.health_assessment.lymphadenopathy = $('rev-lymph').value.trim();
+  if ($('rev-ecg')) base.health_assessment.ecg_notes = $('rev-ecg').value.trim();
+  if ($('rev-echo')) base.health_assessment.echo_notes = $('rev-echo').value.trim();
+  if ($('rev-atr')) {
+    base.health_assessment.atr_degrees = $('rev-atr').value.trim();
+    base.health_assessment.spinal_caliper_atr = $('rev-atr').value.trim();
+  }
 
-      const dynName = $('dyn-field-person_name')?.value?.trim() || $('dyn-field-full_name')?.value?.trim();
-      const dynAge = $('dyn-field-age')?.value?.trim();
-      const dynGender = $('dyn-field-gender')?.value?.trim();
-      const dynHeight = $('dyn-field-height_cm')?.value?.trim() || $('dyn-field-height')?.value?.trim();
-      const dynWeight = $('dyn-field-weight_kg')?.value?.trim() || $('dyn-field-weight')?.value?.trim();
-      const dynBP = $('dyn-field-blood_pressure_mmhg')?.value?.trim() || $('dyn-field-blood_pressure')?.value?.trim();
-      const dynClassSec = $('dyn-field-class_and_section')?.value?.trim();
+  base.medical_history = base.medical_history || {};
+  if ($('rev-allergies')) base.medical_history.known_allergies = $('rev-allergies').value.trim();
+  if ($('rev-surgery')) {
+    base.medical_history.previous_surgery_hospitalization = $('rev-surgery').value.trim();
+    base.medical_history.past_surgery = $('rev-surgery').value.trim();
+  }
+  if ($('rev-medications')) {
+    base.medical_history.current_previous_medications = $('rev-medications').value.trim();
+    base.medical_history.current_medication = $('rev-medications').value.trim();
+  }
+  if ($('rev-vaccinated')) base.medical_history.vaccinated_for_age = $('rev-vaccinated').value.trim();
+  if ($('rev-behaviour')) base.medical_history.behaviour_concerns = $('rev-behaviour').value.trim();
+  if ($('rev-other-medical')) base.medical_history.other_medical_issues = $('rev-other-medical').value.trim();
+  if ($('rev-abdominal')) base.medical_history.abdominal_pain_indigestion_constipation = $('rev-abdominal').value.trim();
+  if ($('rev-ent')) base.medical_history.skin_hair_ear_nose_problems = $('rev-ent').value.trim();
+  if ($('rev-activity')) base.medical_history.physical_activity = $('rev-activity').value.trim();
+  if ($('rev-social')) base.medical_history.social_history = $('rev-social').value.trim();
 
-      const updates = {
-        id: state.activeRecord.id,
-        camp_id: state.activeRecord.camp_id || 'camp_default',
-        community_id: state.activeRecord.community_id || undefined,
-        person_name: dynName || $('rev-name')?.value.trim() || state.activeRecord.person_name,
-        age: dynAge || $('rev-age')?.value.trim() || state.activeRecord.age,
-        gender: dynGender || $('rev-gender')?.value.trim() || state.activeRecord.gender,
-        height: dynHeight || $('rev-height')?.value.trim() || state.activeRecord.height,
-        weight: dynWeight || $('rev-weight')?.value.trim() || state.activeRecord.weight,
-        blood_pressure: dynBP || $('rev-bp')?.value.trim() || state.activeRecord.blood_pressure,
-        dob: $('rev-dob') ? $('rev-dob').value.trim() : (state.activeRecord.dob || ''),
-        blood_group: $('rev-blood-group') ? $('rev-blood-group').value.trim() : (state.activeRecord.blood_group || ''),
-        class_and_section: dynClassSec || ($('rev-class-and-section') ? $('rev-class-and-section').value.trim() : (state.activeRecord.class_and_section || '')),
-        otoscope_right_ear: $('rev-ent-rear') ? $('rev-ent-rear').value.trim() : (state.activeRecord.otoscope_right_ear || ''),
-        otoscope_left_ear: $('rev-ent-lear') ? $('rev-ent-lear').value.trim() : (state.activeRecord.otoscope_left_ear || ''),
-        sys_nose: $('rev-ent-nose') ? $('rev-ent-nose').value.trim() : (state.activeRecord.sys_nose || ''),
-        sys_throat: $('rev-ent-throat') ? $('rev-ent-throat').value.trim() : (state.activeRecord.sys_throat || ''),
-        examination_details: (state.activeRecord?.examination_details && !state.activeRecord.examination_details.startsWith('BMI:')) ? state.activeRecord.examination_details : (state.activeRecord?.examination_details || 'Clinical screening recorded.'),
-        referral_details: $('rev-referral')?.value.trim() || state.activeRecord.referral_details,
-        reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Draft review saved.',
-        structured_record: fullStructured,
-        status: 'needs_review'
-      };
+  base.family_history = base.family_history || {};
+  if ($('rev-fam-adults')) base.family_history.family_adults_count = $('rev-fam-adults').value.trim();
+  if ($('rev-fam-minors')) base.family_history.family_minors_count = $('rev-fam-minors').value.trim();
+  if ($('rev-fam-total')) base.family_history.immediate_family_count = $('rev-fam-total').value.trim();
+  if ($('rev-pediatrician')) base.family_history.pediatrician_name = $('rev-pediatrician').value.trim();
+  if ($('rev-fam-diabetes')) base.family_history.diabetes = $('rev-fam-diabetes').value.trim();
+  if ($('rev-fam-hypertension')) base.family_history.hypertension = $('rev-fam-hypertension').value.trim();
+  if ($('rev-fam-heart')) base.family_history.heart_disease = $('rev-fam-heart').value.trim();
+  if ($('rev-fam-thyroid')) base.family_history.thyroid = $('rev-fam-thyroid').value.trim();
+  if ($('rev-fam-asthma')) base.family_history.asthma = $('rev-fam-asthma').value.trim();
+  if ($('rev-fam-other')) base.family_history.other_conditions = $('rev-fam-other').value.trim();
 
-      // Safeguard: Preserve original AI extraction separately
-      if (state.activeRecord.original_ai_extraction && Object.keys(state.activeRecord.original_ai_extraction).length > 0) {
-        updates.original_ai_extraction = state.activeRecord.original_ai_extraction;
-      }
+  base.system_examination = base.system_examination || {};
+  if ($('rev-gait-status')) base.system_examination.gait_status = $('rev-gait-status').value.trim();
+  if ($('rev-gait-details')) base.system_examination.gait_details = $('rev-gait-details').value.trim();
+  if ($('rev-sys-rs')) base.system_examination.respiratory_system = $('rev-sys-rs').value.trim();
+  if ($('rev-sys-cvs')) base.system_examination.cardiovascular_system = $('rev-sys-cvs').value.trim();
+  if ($('rev-sys-abdomen')) base.system_examination.abdomen = $('rev-sys-abdomen').value.trim();
+  if ($('rev-sys-cns')) base.system_examination.central_nervous_system = $('rev-sys-cns').value.trim();
+  if ($('rev-ent-rear')) base.system_examination.otoscope_right_ear = $('rev-ent-rear').value.trim();
+  if ($('rev-ent-lear')) base.system_examination.otoscope_left_ear = $('rev-ent-lear').value.trim();
+  if ($('rev-ent-nose')) base.system_examination.sys_nose = $('rev-ent-nose').value.trim();
+  if ($('rev-ent-throat')) base.system_examination.sys_throat = $('rev-ent-throat').value.trim();
+  if ($('rev-sys-ent')) {
+    base.system_examination.ear = $('rev-sys-ent').value.trim();
+    base.system_examination.ent = $('rev-sys-ent').value.trim();
+  }
+  if ($('rev-sys-skin')) {
+    base.system_examination.skin = $('rev-sys-skin').value.trim();
+    base.system_examination.sys_skin = $('rev-sys-skin').value.trim();
+  }
+  if ($('rev-sys-hair')) {
+    base.system_examination.hair = $('rev-sys-hair').value.trim();
+    base.system_examination.sys_hair = $('rev-sys-hair').value.trim();
+  }
+  if ($('rev-sys-others')) {
+    base.system_examination.sys_other_systems = $('rev-sys-others').value.trim();
+    base.system_examination.others = $('rev-sys-others').value.trim();
+  }
 
-      await api.reviewRecord(state.activeRecord.id, updates, state.doctorName);
-      await api.unlockRecord(state.activeRecord.id, state.doctorName).catch(() => { });
-      toast('Draft review saved (record remains in To check).');
-      go('records');
-    } catch (err) {
-      toast('Failed to save draft: ' + err.message, true);
-    } finally {
-      if (btn) btn.disabled = false;
+  base.vision = base.vision || {};
+  if ($('rev-va-right')) base.vision.distant_vision_right = $('rev-va-right').value.trim();
+  if ($('rev-va-left')) base.vision.distant_vision_left = $('rev-va-left').value.trim();
+  if ($('rev-vision-category')) base.vision.vision_category = $('rev-vision-category').value.trim();
+
+  base.dental = base.dental || {};
+  if ($('rev-dental-status')) base.dental.normal = $('rev-dental-status').value.trim();
+  if ($('rev-dental-abnormality')) base.dental.abnormality = $('rev-dental-abnormality').value.trim();
+  if ($('rev-dental-advice')) base.dental.advice = $('rev-dental-advice').value.trim();
+
+  base.referral = base.referral || {};
+  if ($('rev-doctor-advice')) base.referral.doctor_advice = $('rev-doctor-advice').value.trim();
+  if ($('rev-referral')) base.referral.specialist_referred_to = $('rev-referral').value.trim();
+  if ($('rev-doc-sign')) base.referral.doctor_signature_present = $('rev-doc-sign').value.trim();
+
+  // Paediatric Growth & Screening fields
+  const ageNum = parseFloat($('rev-age')?.value || '');
+  if (!isNaN(ageNum) && ageNum < 18) {
+    base.paediatric_growth = base.paediatric_growth || {};
+    const catText = $('paediatric-nutrition-category')?.textContent?.trim();
+    const bpStage = $('paediatric-bp-stage-pill')?.textContent?.trim();
+    const atrVal = parseFloat($('rev-atr')?.value || '');
+
+    if (state.lastPaediatricResult?.paediatric_bmi_classification) {
+      base.paediatric_growth.bmi_centile = state.lastPaediatricResult.paediatric_bmi_classification.centile;
+      base.paediatric_growth.bmi_classification = state.lastPaediatricResult.paediatric_bmi_classification.category;
+    } else if (catText) {
+      base.paediatric_growth.bmi_classification = catText;
+    }
+    if (state.lastPaediatricResult?.paediatric_bp_classification) {
+      base.paediatric_growth.bp_percentile = state.lastPaediatricResult.paediatric_bp_classification.stage;
+      base.paediatric_growth.bp_classification = state.lastPaediatricResult.paediatric_bp_classification.stage;
+    } else if (bpStage) {
+      base.paediatric_growth.bp_classification = bpStage;
+    }
+    if ($('rev-bmi') && $('rev-bmi').value.trim()) {
+      base.paediatric_growth.bmi = $('rev-bmi').value.trim();
+    }
+    if (!isNaN(atrVal)) {
+      base.paediatric_growth.atr_degrees = atrVal;
+      base.paediatric_growth.spinal_caliper_atr = atrVal;
+      base.health_assessment = base.health_assessment || {};
+      base.health_assessment.atr_degrees = atrVal;
+      base.health_assessment.spinal_caliper_atr = atrVal;
     }
   }
 
-  // ==========================================================================
-  // 7. Patient Records Screen (Organized by Club / Organization)
-  // ==========================================================================
+  return base;
+}
 
-  export async function renderRecords() {
-    // Fast path: render cached state immediately to eliminate white flash/flicker
-    const populateOrgSelect = () => {
-      const orgSelect = $('records-org-filter');
-      if (orgSelect) {
-        const currentVal = state.selectedCampId || 'all';
-        orgSelect.innerHTML = `
-        <option value="all">🏢 All Organizations & Clubs (${(state.records || []).length} records total)</option>
-        ${(state.camps || []).map(c => `
-          <option value="${c.id}" ${c.id === currentVal ? 'selected' : ''}>
-            ${escapeHtml(c.name)} (${c.total_scanned || 0} records filed)
-          </option>
-        `).join('')}
-      `;
-        if (currentVal && currentVal !== 'all') {
-          orgSelect.value = currentVal;
-        }
-      }
+export function showMissingConfirmationModal(blankList, onProceed) {
+  const modal = $('modal-missing-confirm');
+  const chipsContainer = $('missing-fields-chips');
+  if (chipsContainer) {
+    chipsContainer.innerHTML = blankList.map(f =>
+      `<span style="background:#FEE2E2;color:#991B1B;padding:4px 10px;border-radius:12px;font-size:12px;font-weight:700;">${escapeHtml(f)}</span>`
+    ).join('');
+  }
+  window._proceedMissingCallback = onProceed;
+  if (modal) modal.style.display = 'flex';
+}
+
+export function closeMissingConfirmModal() {
+  const modal = $('modal-missing-confirm');
+  if (modal) modal.style.display = 'none';
+  window._proceedMissingCallback = null;
+}
+
+export function confirmApproveDespiteMissing() {
+  state.missingApprovedOverride = true;
+  const cb = window._proceedMissingCallback;
+  closeMissingConfirmModal();
+  if (cb) {
+    cb();
+  } else {
+    promptBillConfirmation();
+  }
+}
+
+
+export function toggleReviewDocs() {
+  const box = $('review-docs-box');
+  if (box) {
+    box.style.display = box.style.display === 'none' ? 'block' : 'none';
+  }
+}
+
+export function switchReviewTab(tabKey) {
+  const tabs = ['personal', 'vitals', 'medical', 'family', 'health', 'system', 'vision', 'referral'];
+  tabs.forEach(k => {
+    const btn = $(`rtab-${k}`);
+    const sec = $(`rsec-${k}`);
+    if (btn) btn.classList.toggle('active', k === tabKey);
+    if (sec) sec.classList.toggle('active', k === tabKey);
+  });
+
+  // Requirement 3: Combine Section 3 (Health Assessment) and Section 4 (Systemic Examination)
+  if (tabKey === 'health' || tabKey === 'system') {
+    if ($('rsec-health')) $('rsec-health').classList.add('active');
+    if ($('rsec-system')) $('rsec-system').classList.add('active');
+    if ($('rtab-health')) $('rtab-health').classList.add('active');
+    if (tabKey === 'system' && $('rsec-system')) {
+      $('rsec-system').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
+  if (tabKey === 'referral') {
+    setTimeout(() => initSignaturePad(), 50);
+  }
+}
+
+export function promptBillConfirmation() {
+  if (!state.activeRecord) return;
+
+  const essentialFields = [
+    { label: 'Patient Name', id: 'rev-name' },
+    { label: 'Age', id: 'rev-age' },
+    { label: 'Gender', id: 'rev-gender' },
+    { label: 'Height', id: 'rev-height' },
+    { label: 'Weight', id: 'rev-weight' },
+    { label: 'Blood Pressure', id: 'rev-bp' },
+    { label: 'Known Allergies', id: 'rev-allergies' }
+  ];
+
+  const blankEssentials = essentialFields
+    .filter(f => !($(f.id)?.value.trim()))
+    .map(f => f.label);
+
+  if (blankEssentials.length > 0 && !state.missingApprovedOverride) {
+    showMissingConfirmationModal(blankEssentials, () => {
+      promptBillConfirmation();
+    });
+    return;
+  }
+
+  // Consent Gating check
+  const consentChecked = $('rev-consent-screening')?.checked ?? true;
+  if (!consentChecked) {
+    toast('Approval refused: Patient or parental consent is required before clinical approval.', true);
+    return;
+  }
+
+  // Populate Bill Confirmation Modal details
+  const patNameEl = $('bill-confirm-patient-name');
+  if (patNameEl) {
+    patNameEl.textContent = $('rev-name')?.value.trim() || state.activeRecord.person_name || 'Patient';
+  }
+  const campNameEl = $('bill-confirm-camp-name');
+  if (campNameEl) {
+    const activeCamp = state.camps.find(c => c.id === (state.activeRecord.camp_id || state.selectedCampId));
+    campNameEl.textContent = activeCamp?.name || 'Screening Camp';
+  }
+  const docEl = $('bill-confirm-doctor');
+  if (docEl) {
+    docEl.textContent = state.doctorName || 'Camp Admin';
+  }
+
+  const modal = $('modal-bill-confirm');
+  if (modal) {
+    modal.style.display = 'flex';
+  }
+}
+
+export function closeBillConfirmModal() {
+  const modal = $('modal-bill-confirm');
+  if (modal) modal.style.display = 'none';
+}
+
+export async function executeBillAndProceedToExcel() {
+  closeBillConfirmModal();
+  await approveAndSaveRecord();
+}
+
+export async function approveAndSaveRecord() {
+  if (!state.activeRecord) return;
+
+  const essentialFields = [
+    { label: 'Patient Name', id: 'rev-name' },
+    { label: 'Age', id: 'rev-age' },
+    { label: 'Gender', id: 'rev-gender' },
+    { label: 'Height', id: 'rev-height' },
+    { label: 'Weight', id: 'rev-weight' },
+    { label: 'Blood Pressure', id: 'rev-bp' },
+    { label: 'Known Allergies', id: 'rev-allergies' }
+  ];
+
+  const blankEssentials = essentialFields
+    .filter(f => !($(f.id)?.value.trim()))
+    .map(f => f.label);
+
+  if (blankEssentials.length > 0 && !state.missingApprovedOverride) {
+    showMissingConfirmationModal(blankEssentials, () => {
+      approveAndSaveRecord();
+    });
+    return;
+  }
+
+  // Consent Gating check
+  const consentChecked = $('rev-consent-screening')?.checked ?? true;
+  if (!consentChecked) {
+    toast('Approval refused: Patient or parental consent is required before clinical approval.', true);
+    return;
+  }
+
+  // Reset override flag for next record
+  state.missingApprovedOverride = false;
+
+  const btn = $('approve-btn');
+  if (btn) btn.disabled = true;
+
+  try {
+    const fullStructured = buildFullStructuredReviewPayload();
+
+    const dynName = $('dyn-field-person_name')?.value?.trim();
+    const dynAge = $('dyn-field-age')?.value?.trim();
+    const dynGender = $('dyn-field-gender')?.value?.trim();
+    const dynHeight = $('dyn-field-height_cm')?.value?.trim() || $('dyn-field-height')?.value?.trim();
+    const dynWeight = $('dyn-field-weight_kg')?.value?.trim() || $('dyn-field-weight')?.value?.trim();
+    const dynBP = $('dyn-field-blood_pressure_mmhg')?.value?.trim() || $('dyn-field-blood_pressure')?.value?.trim();
+    const dynClassSec = $('dyn-field-class_and_section')?.value?.trim();
+
+    const updates = {
+      id: state.activeRecord.id,
+      camp_id: state.activeRecord.camp_id || 'camp_default',
+      community_id: state.activeRecord.community_id || undefined,
+      person_name: dynName || $('rev-name')?.value.trim() || state.activeRecord.person_name,
+      age: dynAge || $('rev-age')?.value.trim() || state.activeRecord.age,
+      gender: dynGender || $('rev-gender')?.value.trim() || state.activeRecord.gender,
+      height: dynHeight || $('rev-height')?.value.trim() || state.activeRecord.height,
+      weight: dynWeight || $('rev-weight')?.value.trim() || state.activeRecord.weight,
+      bmi: $('rev-bmi') ? $('rev-bmi').value.trim() : (state.activeRecord.bmi || ''),
+      blood_pressure: dynBP || $('rev-bp')?.value.trim() || state.activeRecord.blood_pressure,
+      pulse: $('rev-pulse') ? $('rev-pulse').value.trim() : (state.activeRecord.pulse || ''),
+      waist_circumference: $('rev-waist') ? $('rev-waist').value.trim() : (state.activeRecord.waist_circumference || ''),
+      spinal_caliper_atr: $('rev-atr') ? $('rev-atr').value.trim() : (state.activeRecord.spinal_caliper_atr || ''),
+      exam_date: $('rev-exam-date') ? $('rev-exam-date').value.trim() : (state.activeRecord.exam_date || ''),
+      vital_signs_status: $('rev-vital-signs-status') ? $('rev-vital-signs-status').value.trim() : (state.activeRecord.vital_signs_status || ''),
+      vital_signs_details: $('rev-vital-signs-details') ? $('rev-vital-signs-details').value.trim() : (state.activeRecord.vital_signs_details || ''),
+      gait_status: $('rev-gait-status') ? $('rev-gait-status').value.trim() : (state.activeRecord.gait_status || ''),
+      gait_details: $('rev-gait-details') ? $('rev-gait-details').value.trim() : (state.activeRecord.gait_details || ''),
+      vaccinated_for_age: $('rev-vaccinated') ? $('rev-vaccinated').value.trim() : (state.activeRecord.vaccinated_for_age || ''),
+      immunization_status: $('rev-vaccinated') ? $('rev-vaccinated').value.trim() : (state.activeRecord.immunization_status || ''),
+      current_medication: $('rev-medications') ? $('rev-medications').value.trim() : (state.activeRecord.current_medication || ''),
+      known_allergies: $('rev-allergies') ? $('rev-allergies').value.trim() : (state.activeRecord.known_allergies || ''),
+      family_adults_count: $('rev-fam-adults') ? $('rev-fam-adults').value.trim() : (state.activeRecord.family_adults_count || ''),
+      family_minors_count: $('rev-fam-minors') ? $('rev-fam-minors').value.trim() : (state.activeRecord.family_minors_count || ''),
+      dob: $('rev-dob') ? $('rev-dob').value.trim() : (state.activeRecord.dob || ''),
+      blood_group: $('rev-blood-group') ? $('rev-blood-group').value.trim() : (state.activeRecord.blood_group || ''),
+      class_and_section: dynClassSec || ($('rev-class-and-section') ? $('rev-class-and-section').value.trim() : (state.activeRecord.class_and_section || '')),
+      otoscope_right_ear: $('rev-ent-rear') ? $('rev-ent-rear').value.trim() : (state.activeRecord.otoscope_right_ear || ''),
+      otoscope_left_ear: $('rev-ent-lear') ? $('rev-ent-lear').value.trim() : (state.activeRecord.otoscope_left_ear || ''),
+      sys_nose: $('rev-ent-nose') ? $('rev-ent-nose').value.trim() : (state.activeRecord.sys_nose || ''),
+      sys_throat: $('rev-ent-throat') ? $('rev-ent-throat').value.trim() : (state.activeRecord.sys_throat || ''),
+      sys_other_systems: $('rev-sys-others') ? $('rev-sys-others').value.trim() : (state.activeRecord.sys_other_systems || ''),
+      dental_abnormality: $('rev-dental-abnormality') ? $('rev-dental-abnormality').value.trim() : (state.activeRecord.dental_abnormality || ''),
+      examination_details: (state.activeRecord?.examination_details && !state.activeRecord.examination_details.startsWith('BMI:')) ? state.activeRecord.examination_details : (state.activeRecord?.examination_details || 'Clinical screening recorded.'),
+      doctor_advice: $('rev-doctor-advice')?.value.trim() || state.activeRecord.doctor_advice || '',
+      referral_details: $('rev-referral')?.value.trim() || state.activeRecord.referral_details,
+      reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Verified and approved.',
+      structured_record: fullStructured,
+      consent_given: consentChecked ? 1 : 0
     };
 
-    if (state.records && state.records.length > 0) {
-      populateOrgSelect();
-      filterRecords();
-    } else {
-      const container = $('records-full-list');
-      if (container && !container.innerHTML.trim()) {
-        container.innerHTML = `
+    // Safeguard: Preserve original AI extraction separately
+    if (state.activeRecord.original_ai_extraction && Object.keys(state.activeRecord.original_ai_extraction).length > 0) {
+      updates.original_ai_extraction = state.activeRecord.original_ai_extraction;
+    }
+
+    const ageValNum = parseFloat(updates.age);
+    if (!isNaN(ageValNum) && ageValNum < 18) {
+      updates.is_paediatric = 1;
+      updates.target_group = 'paediatric';
+      if (state.lastPaediatricResult) {
+        updates.bmi_centile = state.lastPaediatricResult.paediatric_bmi_classification?.centile;
+        updates.bmi_classification = state.lastPaediatricResult.paediatric_bmi_classification?.category;
+        updates.bp_percentile = state.lastPaediatricResult.paediatric_bp_classification?.stage;
+        updates.bp_classification = state.lastPaediatricResult.paediatric_bp_classification?.stage;
+      }
+    }
+
+    // 1. Review edits with full structured 7-tab updates
+    await api.reviewRecord(state.activeRecord.id, updates, state.doctorName);
+    // 2. Explicit approval action (checks no unresolved flags remain, bills quota, marks approved)
+    await api.approveRecord(state.activeRecord.id, state.doctorName, updates);
+    state.reviewDirty = false;
+    await api.unlockRecord(state.activeRecord.id, state.doctorName).catch(() => { });
+
+    const campId = state.activeRecord.camp_id || state.selectedCampId;
+    const camp = state.camps.find(x => x.id === campId);
+    const campName = camp ? camp.name : 'Health Camp';
+
+    // Ensure active camp is preserved for the next scan
+    if (campId) {
+      state.selectedCampId = campId;
+    }
+
+    // Background cache refresh of records
+    api.getRecords().then(fresh => {
+      if (fresh && fresh.records) state.records = fresh.records;
+    }).catch(() => { });
+
+    // Clear current record context
+    state.activeRecord = null;
+    state.lastPaediatricResult = null;
+
+    toast(`✅ Approved! Ready to scan next form for ${campName}.`);
+
+    // Return user directly to the scanner page for this camp
+    await startScan();
+  } catch (err) {
+    toast('Approval failed: ' + err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+export async function saveDraftReview() {
+  if (!state.activeRecord) return;
+  const btn = $('save-draft-btn');
+  if (btn) btn.disabled = true;
+
+  try {
+    const fullStructured = buildFullStructuredReviewPayload();
+
+    const dynName = $('dyn-field-person_name')?.value?.trim() || $('dyn-field-full_name')?.value?.trim();
+    const dynAge = $('dyn-field-age')?.value?.trim();
+    const dynGender = $('dyn-field-gender')?.value?.trim();
+    const dynHeight = $('dyn-field-height_cm')?.value?.trim() || $('dyn-field-height')?.value?.trim();
+    const dynWeight = $('dyn-field-weight_kg')?.value?.trim() || $('dyn-field-weight')?.value?.trim();
+    const dynBP = $('dyn-field-blood_pressure_mmhg')?.value?.trim() || $('dyn-field-blood_pressure')?.value?.trim();
+    const dynClassSec = $('dyn-field-class_and_section')?.value?.trim();
+
+    const updates = {
+      id: state.activeRecord.id,
+      camp_id: state.activeRecord.camp_id || 'camp_default',
+      community_id: state.activeRecord.community_id || undefined,
+      person_name: dynName || $('rev-name')?.value.trim() || state.activeRecord.person_name,
+      age: dynAge || $('rev-age')?.value.trim() || state.activeRecord.age,
+      gender: dynGender || $('rev-gender')?.value.trim() || state.activeRecord.gender,
+      height: dynHeight || $('rev-height')?.value.trim() || state.activeRecord.height,
+      weight: dynWeight || $('rev-weight')?.value.trim() || state.activeRecord.weight,
+      bmi: $('rev-bmi') ? $('rev-bmi').value.trim() : (state.activeRecord.bmi || ''),
+      blood_pressure: dynBP || $('rev-bp')?.value.trim() || state.activeRecord.blood_pressure,
+      pulse: $('rev-pulse') ? $('rev-pulse').value.trim() : (state.activeRecord.pulse || ''),
+      waist_circumference: $('rev-waist') ? $('rev-waist').value.trim() : (state.activeRecord.waist_circumference || ''),
+      spinal_caliper_atr: $('rev-atr') ? $('rev-atr').value.trim() : (state.activeRecord.spinal_caliper_atr || ''),
+      exam_date: $('rev-exam-date') ? $('rev-exam-date').value.trim() : (state.activeRecord.exam_date || ''),
+      vital_signs_status: $('rev-vital-signs-status') ? $('rev-vital-signs-status').value.trim() : (state.activeRecord.vital_signs_status || ''),
+      vital_signs_details: $('rev-vital-signs-details') ? $('rev-vital-signs-details').value.trim() : (state.activeRecord.vital_signs_details || ''),
+      gait_status: $('rev-gait-status') ? $('rev-gait-status').value.trim() : (state.activeRecord.gait_status || ''),
+      gait_details: $('rev-gait-details') ? $('rev-gait-details').value.trim() : (state.activeRecord.gait_details || ''),
+      vaccinated_for_age: $('rev-vaccinated') ? $('rev-vaccinated').value.trim() : (state.activeRecord.vaccinated_for_age || ''),
+      immunization_status: $('rev-vaccinated') ? $('rev-vaccinated').value.trim() : (state.activeRecord.immunization_status || ''),
+      current_medication: $('rev-medications') ? $('rev-medications').value.trim() : (state.activeRecord.current_medication || ''),
+      known_allergies: $('rev-allergies') ? $('rev-allergies').value.trim() : (state.activeRecord.known_allergies || ''),
+      family_adults_count: $('rev-fam-adults') ? $('rev-fam-adults').value.trim() : (state.activeRecord.family_adults_count || ''),
+      family_minors_count: $('rev-fam-minors') ? $('rev-fam-minors').value.trim() : (state.activeRecord.family_minors_count || ''),
+      dob: $('rev-dob') ? $('rev-dob').value.trim() : (state.activeRecord.dob || ''),
+      blood_group: $('rev-blood-group') ? $('rev-blood-group').value.trim() : (state.activeRecord.blood_group || ''),
+      class_and_section: dynClassSec || ($('rev-class-and-section') ? $('rev-class-and-section').value.trim() : (state.activeRecord.class_and_section || '')),
+      otoscope_right_ear: $('rev-ent-rear') ? $('rev-ent-rear').value.trim() : (state.activeRecord.otoscope_right_ear || ''),
+      otoscope_left_ear: $('rev-ent-lear') ? $('rev-ent-lear').value.trim() : (state.activeRecord.otoscope_left_ear || ''),
+      sys_nose: $('rev-ent-nose') ? $('rev-ent-nose').value.trim() : (state.activeRecord.sys_nose || ''),
+      sys_throat: $('rev-ent-throat') ? $('rev-ent-throat').value.trim() : (state.activeRecord.sys_throat || ''),
+      sys_other_systems: $('rev-sys-others') ? $('rev-sys-others').value.trim() : (state.activeRecord.sys_other_systems || ''),
+      dental_abnormality: $('rev-dental-abnormality') ? $('rev-dental-abnormality').value.trim() : (state.activeRecord.dental_abnormality || ''),
+      examination_details: (state.activeRecord?.examination_details && !state.activeRecord.examination_details.startsWith('BMI:')) ? state.activeRecord.examination_details : (state.activeRecord?.examination_details || 'Clinical screening recorded.'),
+      doctor_advice: $('rev-doctor-advice')?.value.trim() || state.activeRecord.doctor_advice || '',
+      referral_details: $('rev-referral')?.value.trim() || state.activeRecord.referral_details,
+      reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Draft review saved.',
+      structured_record: fullStructured,
+      status: 'needs_review'
+    };
+
+    // Safeguard: Preserve original AI extraction separately
+    if (state.activeRecord.original_ai_extraction && Object.keys(state.activeRecord.original_ai_extraction).length > 0) {
+      updates.original_ai_extraction = state.activeRecord.original_ai_extraction;
+    }
+
+    await api.reviewRecord(state.activeRecord.id, updates, state.doctorName);
+    await api.unlockRecord(state.activeRecord.id, state.doctorName).catch(() => { });
+    toast('Draft review saved (record remains in To check).');
+    go('records');
+  } catch (err) {
+    toast('Failed to save draft: ' + err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ==========================================================================
+// 7. Patient Records Screen (Organized by Club / Organization)
+// ==========================================================================
+
+export async function renderRecords() {
+  // Guard: Don't render records without authentication
+  const authToken = localStorage.getItem('auth_token');
+  if (!authToken) {
+    console.warn('[renderRecords] No auth token found, redirecting to landing');
+    go('landing');
+    return;
+  }
+  applyRoleBasedUI();
+
+  // Fast path: render cached state immediately to eliminate white flash/flicker
+  const populateOrgSelect = () => {
+    const orgSelect = $('records-org-filter');
+    if (orgSelect) {
+      const currentVal = state.selectedCampId || 'all';
+      const isWorker = getCurrentUserRole() === 'worker';
+      orgSelect.innerHTML = `
+        <option value="all">🏢 All Camps & Organizations (${(state.records || []).length} records total)</option>
+        ${(state.camps || []).map(c => {
+          const count = isWorker
+            ? (state.records || []).filter(r => r.camp_id === c.id).length
+            : (c.total_scanned || 0);
+          return `
+          <option value="${c.id}" ${c.id === currentVal ? 'selected' : ''}>
+            ${escapeHtml(c.name)} (${count} records filed)
+          </option>`;
+        }).join('')}
+      `;
+      if (currentVal && currentVal !== 'all') {
+        orgSelect.value = currentVal;
+      }
+    }
+  };
+
+  if (state.records && state.records.length > 0) {
+    populateOrgSelect();
+    filterRecords();
+  } else {
+    const container = $('records-full-list');
+    if (container && !container.innerHTML.trim()) {
+      container.innerHTML = `
         <div style="padding:32px 16px;text-align:center;color:var(--mute);">
           <div style="display:inline-block;width:22px;height:22px;border:2.5px solid var(--line);border-top-color:var(--teal);border-radius:50%;animation:spin 0.8s linear infinite;margin-bottom:10px;"></div>
           <div style="font-size:13px;font-weight:600;">Loading patient records…</div>
         </div>
       `;
-      }
-    }
-
-    try {
-      const records = await api.getRecords(null, null);
-      state.records = records || [];
-      populateOrgSelect();
-      filterRecords();
-    } catch (err) {
-      console.error('Error fetching records:', err);
     }
   }
 
-  export function onRecordsOrgChange() {
-    const orgSelect = $('records-org-filter');
-    const selectedOrg = orgSelect ? orgSelect.value : 'all';
-    state.selectedCampId = selectedOrg !== 'all' ? selectedOrg : null;
+  try {
+    const records = await api.getRecords(null, null);
+    state.records = records || [];
+    populateOrgSelect();
     filterRecords();
+  } catch (err) {
+    console.error('Error fetching records:', err);
   }
+}
 
-  export function downloadActiveOrgExcel() {
-    const orgSelect = $('records-org-filter');
-    const selectedOrg = orgSelect ? orgSelect.value : (state.selectedCampId || 'all');
-    if (selectedOrg && selectedOrg !== 'all') {
-      exportCampExcel(selectedOrg);
-    } else {
-      exportExcel();
+export function onRecordsOrgChange() {
+  const orgSelect = $('records-org-filter');
+  const selectedOrg = orgSelect ? orgSelect.value : 'all';
+  state.selectedCampId = selectedOrg !== 'all' ? selectedOrg : null;
+  filterRecords();
+}
+
+export function downloadActiveOrgExcel() {
+  const orgSelect = $('records-org-filter');
+  const selectedOrg = orgSelect ? orgSelect.value : (state.selectedCampId || 'all');
+  if (selectedOrg && selectedOrg !== 'all') {
+    exportCampExcel(selectedOrg);
+  } else {
+    exportExcel();
+  }
+}
+
+export function setRecordsFilter(filter) {
+  state.recordsFilter = filter;
+  ['rf-all', 'rf-warn', 'rf-ok', 'rf-highrisk'].forEach(id => {
+    const el = $(id);
+    if (el) el.classList.remove('active');
+  });
+  if (filter === 'all' && $('rf-all')) $('rf-all').classList.add('active');
+  if (filter === 'needs_review' && $('rf-warn')) $('rf-warn').classList.add('active');
+  if (filter === 'reviewed' && $('rf-ok')) $('rf-ok').classList.add('active');
+  if (filter === 'high_risk' && $('rf-highrisk')) $('rf-highrisk').classList.add('active');
+  filterRecords();
+}
+
+export function filterRecords() {
+  const query = ($('records-search')?.value || '').toLowerCase().trim();
+  const filter = state.recordsFilter;
+  const orgSelect = $('records-org-filter');
+  const selectedOrg = orgSelect ? orgSelect.value : (state.selectedCampId || 'all');
+  const container = $('records-full-list');
+  if (!container) return;
+
+  const filtered = state.records.filter(r => {
+    // Org filter
+    if (selectedOrg !== 'all' && r.camp_id !== selectedOrg) return false;
+
+    // Search query
+    const nameMatch = (r.person_name || '').toLowerCase().includes(query) ||
+      (r.camp_name || '').toLowerCase().includes(query) ||
+      (r.id || '').toLowerCase().includes(query);
+    if (!nameMatch) return false;
+
+    // Status / Risk filter
+    if (filter === 'needs_review' && r.status !== 'needs_review') return false;
+    if (filter === 'reviewed' && r.status !== 'reviewed') return false;
+    if (filter === 'high_risk') {
+      const h = parseFloat(r.height);
+      const w = parseFloat(r.weight);
+      const bmi = (h > 40 && w > 2) ? (w / ((h / 100) * (h / 100))) : null;
+      const bp = (r.blood_pressure || '').split('/');
+      const sys = bp[0] ? parseInt(bp[0], 10) : null;
+      const dia = bp[1] ? parseInt(bp[1], 10) : null;
+      const hasHighBmi = bmi !== null && bmi >= 25.0;
+      const hasHighBp = (sys !== null && sys >= 140) || (dia !== null && dia >= 90);
+      const refStr = (r.referral_details || '').trim().toLowerCase();
+      const hasReferral = Boolean(refStr.length > 0 && !['none', 'nil', 'na', 'normal', 'no', 'nad'].includes(refStr));
+      const hasUncertain = Boolean(r.uncertain_fields && r.uncertain_fields.length > 0);
+      if (!hasHighBmi && !hasHighBp && !hasReferral && !hasUncertain) return false;
     }
+    return true;
+  });
+
+  // Update org count and download button text
+  const orgCountEl = $('records-org-count');
+  if (orgCountEl) {
+    orgCountEl.textContent = `${filtered.length} records filed`;
   }
 
-  export function setRecordsFilter(filter) {
-    state.recordsFilter = filter;
-    ['rf-all', 'rf-warn', 'rf-ok', 'rf-highrisk'].forEach(id => {
-      const el = $(id);
-      if (el) el.classList.remove('active');
-    });
-    if (filter === 'all' && $('rf-all')) $('rf-all').classList.add('active');
-    if (filter === 'needs_review' && $('rf-warn')) $('rf-warn').classList.add('active');
-    if (filter === 'reviewed' && $('rf-ok')) $('rf-ok').classList.add('active');
-    if (filter === 'high_risk' && $('rf-highrisk')) $('rf-highrisk').classList.add('active');
-    filterRecords();
-  }
-
-  export function filterRecords() {
-    const query = ($('records-search')?.value || '').toLowerCase().trim();
-    const filter = state.recordsFilter;
-    const orgSelect = $('records-org-filter');
-    const selectedOrg = orgSelect ? orgSelect.value : (state.selectedCampId || 'all');
-    const container = $('records-full-list');
-    if (!container) return;
-
-    const filtered = state.records.filter(r => {
-      // Org filter
-      if (selectedOrg !== 'all' && r.camp_id !== selectedOrg) return false;
-
-      // Search query
-      const nameMatch = (r.person_name || '').toLowerCase().includes(query) ||
-        (r.camp_name || '').toLowerCase().includes(query) ||
-        (r.id || '').toLowerCase().includes(query);
-      if (!nameMatch) return false;
-
-      // Status / Risk filter
-      if (filter === 'needs_review' && r.status !== 'needs_review') return false;
-      if (filter === 'reviewed' && r.status !== 'reviewed') return false;
-      if (filter === 'high_risk') {
-        const h = parseFloat(r.height);
-        const w = parseFloat(r.weight);
-        const bmi = (h > 40 && w > 2) ? (w / ((h / 100) * (h / 100))) : null;
-        const bp = (r.blood_pressure || '').split('/');
-        const sys = bp[0] ? parseInt(bp[0], 10) : null;
-        const dia = bp[1] ? parseInt(bp[1], 10) : null;
-        const hasHighBmi = bmi !== null && bmi >= 25.0;
-        const hasHighBp = (sys !== null && sys >= 140) || (dia !== null && dia >= 90);
-        const refStr = (r.referral_details || '').trim().toLowerCase();
-        const hasReferral = Boolean(refStr.length > 0 && !['none', 'nil', 'na', 'normal', 'no', 'nad'].includes(refStr));
-        const hasUncertain = Boolean(r.uncertain_fields && r.uncertain_fields.length > 0);
-        if (!hasHighBmi && !hasHighBp && !hasReferral && !hasUncertain) return false;
-      }
-      return true;
-    });
-
-    // Update org count and download button text
-    const orgCountEl = $('records-org-count');
-    if (orgCountEl) {
-      orgCountEl.textContent = `${filtered.length} records filed`;
-    }
-
-    const orgDlBtn = $('records-org-download-btn');
-    if (orgDlBtn) {
-      if (selectedOrg !== 'all') {
-        const activeCamp = state.camps.find(c => c.id === selectedOrg);
-        const shortName = activeCamp ? (activeCamp.name.length > 20 ? activeCamp.name.slice(0, 18) + '…' : activeCamp.name) : 'Club';
-        orgDlBtn.innerHTML = `
+  const orgDlBtn = $('records-org-download-btn');
+  if (orgDlBtn) {
+    if (selectedOrg !== 'all') {
+      const activeCamp = state.camps.find(c => c.id === selectedOrg);
+      const shortName = activeCamp ? (activeCamp.name.length > 20 ? activeCamp.name.slice(0, 18) + '…' : activeCamp.name) : 'Club';
+      orgDlBtn.innerHTML = `
         <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor;"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
         Download ${escapeHtml(shortName)} Excel (.xlsx)
       `;
-        orgDlBtn.title = `Download complete Excel workbook for ${activeCamp ? activeCamp.name : 'this organization'}`;
-      } else {
-        orgDlBtn.innerHTML = `
+      orgDlBtn.title = `Download complete Excel workbook for ${activeCamp ? activeCamp.name : 'this organization'}`;
+    } else {
+      orgDlBtn.innerHTML = `
         <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor;"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
         Download All Excel (.xlsx)
       `;
-        orgDlBtn.title = "Download complete Excel workbook for all organizations";
-      }
+      orgDlBtn.title = "Download complete Excel workbook for all organizations";
     }
+  }
 
-    if (filtered.length === 0) {
-      if (selectedOrg !== 'all') {
-        const activeCamp = state.camps.find(c => c.id === selectedOrg);
-        const orgName = activeCamp ? activeCamp.name : 'this organization';
-        container.innerHTML = `
+  if (filtered.length === 0) {
+    if (selectedOrg !== 'all') {
+      const activeCamp = state.camps.find(c => c.id === selectedOrg);
+      const orgName = activeCamp ? activeCamp.name : 'this organization';
+      container.innerHTML = `
         <div style="padding:28px 16px;text-align:center;color:var(--mute);background:#fff;border-radius:16px;border:1.5px dashed var(--line);margin-top:8px;">
           <p style="font-weight:700;color:var(--ink);margin-bottom:6px;font-size:15px;">No records yet for ${escapeHtml(orgName)}</p>
-          <p style="font-size:13px;color:var(--mute);margin-bottom:14px;">Scan documents directly into this organization or select another club.</p>
+          <p style="font-size:13px;color:var(--mute);margin-bottom:14px;">Scan documents directly into this camp or select another camp.</p>
           <button class="btn" style="width:auto;display:inline-block;padding:9px 18px;font-size:13px;" onclick="window.app.scanForCamp('${selectedOrg}')">
             📷 Scan First Document into ${escapeHtml(orgName)}
           </button>
         </div>
       `;
-      } else {
-        container.innerHTML = `
+    } else {
+      container.innerHTML = `
         <div style="padding:24px;text-align:center;color:var(--mute);">
           No records match your search filter.
         </div>
       `;
-      }
-      return;
     }
+    return;
+  }
 
-    const tagStyle = {
-      reviewed: ['Approved', 'tag'],
-      needs_review: ['To check', 'tag w'],
-      failed: ['Failed', 'tag err']
-    };
+  const tagStyle = {
+    reviewed: ['Approved', 'tag'],
+    needs_review: ['To check', 'tag w'],
+    failed: ['Failed', 'tag err']
+  };
 
-    container.innerHTML = filtered.map(r => {
-      const initials = (r.person_name || 'U').charAt(0).toUpperCase();
-      const tagInfo = tagStyle[r.status] || ['Reading…', 'tag r'];
-      const timeStr = formatRelativeTime(r.created_at);
-      const vitalsStr = [r.blood_pressure, r.height, r.weight].filter(Boolean).join(' · ');
+  container.innerHTML = filtered.map(r => {
+    const initials = (r.person_name || 'U').charAt(0).toUpperCase();
+    const tagInfo = tagStyle[r.status] || ['Reading…', 'tag r'];
+    const timeStr = formatRelativeTime(r.created_at);
+    const vitalsStr = [r.blood_pressure, r.height, r.weight].filter(Boolean).join(' · ');
 
-      return `
+    return `
       <div class="rec" onclick="window.app.openReview('${r.id}')">
         <span class="a">${initials}</span>
         <div>
@@ -5573,88 +6195,96 @@ function proceedToPairsScreen() {
         <span class="${tagInfo[1]}">${tagInfo[0]}</span>
       </div>
     `;
-    }).join('');
-  }
+  }).join('');
+}
 
-  // ==========================================================================
-  // 8. Comprehensive Excel Export (.xlsx) & Live Spreadsheet Preview
-  // ==========================================================================
+// ==========================================================================
+// 8. Comprehensive Excel Export (.xlsx) & Live Spreadsheet Preview
+// ==========================================================================
 
-  async function triggerDownload(url, filename = 'clinic_records_all.xlsx') {
-    try {
-      let token = (localStorage.getItem('auth_token') || localStorage.getItem('supabase_access_token') || '').trim();
-      if (!token && typeof api !== 'undefined' && typeof api.refreshAuthSession === 'function') {
-        token = (await api.refreshAuthSession()) || '';
-      }
-      if (!token) {
-        toast('Authentication required to export records.', true);
-        return;
-      }
+async function triggerDownload(url, filename = 'clinic_records_all.xlsx') {
+  try {
+    let token = (localStorage.getItem('auth_token') || localStorage.getItem('supabase_access_token') || '').trim();
+    if (!token && typeof api !== 'undefined' && typeof api.refreshAuthSession === 'function') {
+      token = (await api.refreshAuthSession()) || '';
+    }
+    if (!token) {
+      toast('Authentication required to export records.', true);
+      return;
+    }
 
-      const directUrl = url.includes('token=') ? url : (url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token));
-      const isMobile = /Android|iPhone|iPad|iPod|webOS/i.test(navigator.userAgent);
+    const directUrl = url.includes('token=') ? url : (url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token));
+    const absoluteDirectUrl = new URL(directUrl, window.location.origin).href;
+    const isMobile = /Android|iPhone|iPad|iPod|webOS/i.test(navigator.userAgent);
 
-      if (isMobile) {
-        // Mobile / Android WebView: Direct anchor navigation triggers native Android DownloadManager
-        const a = document.createElement('a');
-        a.href = directUrl;
-        a.setAttribute('download', filename);
-        a.target = '_blank';
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(() => a.remove(), 1000);
+    if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+      // React Native WebView: delegate to native Linking/DownloadManager so .xlsx actually saves to device
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'DOWNLOAD_FILE',
+        url: absoluteDirectUrl,
+        filename
+      }));
+    } else if (isMobile) {
+      // Mobile browser: Direct anchor navigation
+      const a = document.createElement('a');
+      a.href = directUrl;
+      a.setAttribute('download', filename);
+      a.target = '_blank';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 1000);
+    } else {
+      // Desktop browsers: Blob download via anchor
+      const headers = { 'Authorization': `Bearer ${token}` };
+      const res = await fetch(url, { headers });
+      if (res.ok) {
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.setAttribute('download', filename);
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => {
+          if (link.parentNode) link.parentNode.removeChild(link);
+          URL.revokeObjectURL(blobUrl);
+        }, 1500);
       } else {
-        // Desktop browsers: Blob download via anchor
-        const headers = { 'Authorization': `Bearer ${token}` };
-        const res = await fetch(url, { headers });
-        if (res.ok) {
-          const blob = await res.blob();
-          const blobUrl = URL.createObjectURL(blob);
-          const link = document.createElement('a');
-          link.href = blobUrl;
-          link.setAttribute('download', filename);
-          link.style.display = 'none';
-          document.body.appendChild(link);
-          link.click();
-          setTimeout(() => {
-            if (link.parentNode) link.parentNode.removeChild(link);
-            URL.revokeObjectURL(blobUrl);
-          }, 1500);
-        } else {
-          window.open(directUrl, '_blank');
-        }
+        window.open(directUrl, '_blank');
       }
-
-      toast('📥 Spreadsheet download started!');
-    } catch (err) {
-      console.error('[Download] Failed to download export:', err);
-      toast('Download failed. Tap Download button to retry.', true);
     }
+
+    toast('📥 Spreadsheet download started!');
+  } catch (err) {
+    console.error('[Download] Failed to download export:', err);
+    toast('Download failed. Tap Download button to retry.', true);
   }
+}
 
-  let currentExcelSheet = 'records';
-  let excelSearchQuery = '';
+let currentExcelSheet = 'records';
+let excelSearchQuery = '';
 
-  export function exportExcel(campId = null, onlyReviewed = false) {
-    const targetCampId = campId || null;
-    const camp = targetCampId ? state.camps.find(x => x.id === targetCampId) : null;
-    const formType = $('export-form-type-select')?.value || (camp && camp.target_group) || null;
-    const rawName = camp ? camp.name : (formType ? `${formType.toUpperCase()}_Records` : 'All_Organizations');
-    const safeName = rawName.replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_') || 'Health_Records';
-    const filename = `${safeName}_Health_Records.xlsx`;
+export function exportExcel(campId = null, onlyReviewed = false) {
+  const targetCampId = campId || null;
+  const camp = targetCampId ? state.camps.find(x => x.id === targetCampId) : null;
+  const formType = $('export-form-type-select')?.value || (camp && camp.target_group) || null;
+  const rawName = camp ? camp.name : (formType ? `${formType.toUpperCase()}_Records` : 'All_Organizations');
+  const safeName = rawName.replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_') || 'Health_Records';
+  const filename = `${safeName}_Health_Records.xlsx`;
 
-    // Navigate user to the interactive Excel Sheet Viewer (manual download only)
-    go('export');
+  // Navigate user to the interactive Excel Sheet Viewer (manual download only)
+  go('export');
 
-    // Update Ribbon Title
-    const ribTitle = $('excel-ribbon-filename');
-    if (ribTitle) ribTitle.textContent = `${filename} (Live In-App Viewer)`;
+  // Update Ribbon Title
+  const ribTitle = $('excel-ribbon-filename');
+  if (ribTitle) ribTitle.textContent = `${filename} (Live In-App Viewer)`;
 
-    // Show prominent confirmation banner with manual download button
-    const banner = $('excel-download-banner');
-    if (banner) {
-      banner.style.display = 'block';
-      banner.innerHTML = `
+  // Show prominent confirmation banner with manual download button
+  const banner = $('excel-download-banner');
+  if (banner) {
+    banner.style.display = 'block';
+    banner.innerHTML = `
       <div style="display:flex;align-items:flex-start;gap:12px;">
         <span style="font-size:26px;line-height:1;">📊</span>
         <div style="flex:1;min-width:0;">
@@ -5668,34 +6298,34 @@ function proceedToPairsScreen() {
         </div>
       </div>
     `;
-    }
-
-    // Sync select if campId specified
-    const sel = $('export-camp-select');
-    if (sel && targetCampId) {
-      sel.value = targetCampId;
-    }
-    renderExcelPreview(currentExcelSheet);
   }
 
-  export function exportCampExcel(campId) {
-    const camp = state.camps.find(x => x.id === campId);
-    const rawName = camp ? camp.name : 'Organization';
-    const safeName = rawName.replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_') || 'Organization';
-    const filename = `${safeName}_Health_Records.xlsx`;
+  // Sync select if campId specified
+  const sel = $('export-camp-select');
+  if (sel && targetCampId) {
+    sel.value = targetCampId;
+  }
+  renderExcelPreview(currentExcelSheet);
+}
 
-    go('export');
+export function exportCampExcel(campId) {
+  const camp = state.camps.find(x => x.id === campId);
+  const rawName = camp ? camp.name : 'Organization';
+  const safeName = rawName.replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_') || 'Organization';
+  const filename = `${safeName}_Health_Records.xlsx`;
 
-    const sel = $('export-camp-select');
-    if (sel) sel.value = campId;
+  go('export');
 
-    const ribTitle = $('excel-ribbon-filename');
-    if (ribTitle) ribTitle.textContent = `${filename} (Live In-App Viewer)`;
+  const sel = $('export-camp-select');
+  if (sel) sel.value = campId;
 
-    const banner = $('excel-download-banner');
-    if (banner) {
-      banner.style.display = 'block';
-      banner.innerHTML = `
+  const ribTitle = $('excel-ribbon-filename');
+  if (ribTitle) ribTitle.textContent = `${filename} (Live In-App Viewer)`;
+
+  const banner = $('excel-download-banner');
+  if (banner) {
+    banner.style.display = 'block';
+    banner.innerHTML = `
       <div style="display:flex;align-items:flex-start;gap:12px;">
         <span style="font-size:26px;line-height:1;">📊</span>
         <div style="flex:1;min-width:0;">
@@ -5709,31 +6339,31 @@ function proceedToPairsScreen() {
         </div>
       </div>
     `;
-    }
-    renderExcelPreview('records');
   }
+  renderExcelPreview('records');
+}
 
-  export function exportAdultExcel(campId = null) {
-    toast('Adult workflows are retired. Opening Paediatric Health Records.');
-    return exportPaediatricExcel(campId);
-  }
+export function exportAdultExcel(campId = null) {
+  toast('Adult workflows are retired. Opening Paediatric Health Records.');
+  return exportPaediatricExcel(campId);
+}
 
-  export function exportPaediatricExcel(campId = null) {
-    const targetCampId = campId || ($('export-camp-select')?.value || null);
-    const camp = targetCampId ? state.camps.find(x => x.id === targetCampId) : null;
-    const safeCampName = camp ? camp.name.replace(/[^a-zA-Z0-9_\-]/g, '_') : (targetCampId || 'all');
-    const filename = `Paediatric_Health_Records_${safeCampName}.xlsx`;
+export function exportPaediatricExcel(campId = null) {
+  const targetCampId = campId || ($('export-camp-select')?.value || null);
+  const camp = targetCampId ? state.camps.find(x => x.id === targetCampId) : null;
+  const safeCampName = camp ? camp.name.replace(/[^a-zA-Z0-9_\-]/g, '_') : (targetCampId || 'all');
+  const filename = `Paediatric_Health_Records_${safeCampName}.xlsx`;
 
-    go('export');
-    const ribTitle = $('excel-ribbon-filename');
-    if (ribTitle) ribTitle.textContent = `${filename} (Live In-App Viewer)`;
-    const fTypeSel = $('export-form-type-select');
-    if (fTypeSel) fTypeSel.value = 'paediatric';
+  go('export');
+  const ribTitle = $('excel-ribbon-filename');
+  if (ribTitle) ribTitle.textContent = `${filename} (Live In-App Viewer)`;
+  const fTypeSel = $('export-form-type-select');
+  if (fTypeSel) fTypeSel.value = 'paediatric';
 
-    const banner = $('excel-download-banner');
-    if (banner) {
-      banner.style.display = 'block';
-      banner.innerHTML = `
+  const banner = $('excel-download-banner');
+  if (banner) {
+    banner.style.display = 'block';
+    banner.innerHTML = `
       <div style="display:flex;align-items:flex-start;gap:12px;">
         <span style="font-size:26px;line-height:1;">📊</span>
         <div style="flex:1;min-width:0;">
@@ -5747,103 +6377,103 @@ function proceedToPairsScreen() {
         </div>
       </div>
     `;
-    }
-    renderExcelPreview(currentExcelSheet);
   }
+  renderExcelPreview(currentExcelSheet);
+}
 
-  export function executeExport() {
-    const campSelect = $('export-camp-select');
-    const campId = (campSelect && campSelect.value) ? campSelect.value : null;
-    const onlyReviewed = $('export-only-reviewed')?.checked || false;
-    const formType = $('export-form-type-select')?.value || 'paediatric';
-    const camp = campId ? state.camps.find(x => x.id === campId) : null;
-    const rawName = camp ? camp.name : (formType ? `${formType.toUpperCase()}_Records` : 'All_Organizations');
-    const safeName = rawName.replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_') || 'Health_Records';
-    const url = formType === 'paediatric'
-      ? api.getPaediatricExportUrl(campId, onlyReviewed)
-      : api.getExportUrl(campId, onlyReviewed, 'xlsx', formType);
-    const filename = `${safeName}_Health_Records.xlsx`;
+export function executeExport() {
+  const campSelect = $('export-camp-select');
+  const campId = (campSelect && campSelect.value) ? campSelect.value : null;
+  const onlyReviewed = $('export-only-reviewed')?.checked || false;
+  const formType = $('export-form-type-select')?.value || 'paediatric';
+  const camp = campId ? state.camps.find(x => x.id === campId) : null;
+  const rawName = camp ? camp.name : (formType ? `${formType.toUpperCase()}_Records` : 'All_Organizations');
+  const safeName = rawName.replace(/[^a-zA-Z0-9_\-]/g, '_').replace(/_+/g, '_') || 'Health_Records';
+  const url = formType === 'paediatric'
+    ? api.getPaediatricExportUrl(campId, onlyReviewed)
+    : api.getExportUrl(campId, onlyReviewed, 'xlsx', formType);
+  const filename = `${safeName}_Health_Records.xlsx`;
 
-    // Manual user action -> trigger download
-    triggerDownload(url, filename);
+  // Manual user action -> trigger download
+  triggerDownload(url, filename);
+}
+
+export function toggleExcelFullscreen() {
+  const win = $('excel-window-el');
+  const btn = $('excel-fs-btn');
+  if (!win) return;
+  const isFs = win.classList.toggle('fullscreen');
+  if (btn) {
+    btn.textContent = isFs ? '✕ Minimize' : '⛶ Fullscreen';
   }
+}
 
-  export function toggleExcelFullscreen() {
-    const win = $('excel-window-el');
-    const btn = $('excel-fs-btn');
-    if (!win) return;
-    const isFs = win.classList.toggle('fullscreen');
-    if (btn) {
-      btn.textContent = isFs ? '✕ Minimize' : '⛶ Fullscreen';
-    }
+export function switchExcelSheetTab(sheetKey) {
+  currentExcelSheet = sheetKey;
+  const tRec = $('extab-records');
+  const tAttr = $('extab-attributes');
+  const tCmp = $('extab-camps');
+  if (tRec) tRec.classList.toggle('active', sheetKey === 'records');
+  if (tAttr) tAttr.classList.toggle('active', sheetKey === 'attributes');
+  if (tCmp) tCmp.classList.toggle('active', sheetKey === 'camps');
+  renderExcelPreview(sheetKey);
+}
+
+export function filterExcelPreview() {
+  excelSearchQuery = ($('excel-search-input')?.value || '').trim().toLowerCase();
+  renderExcelPreview(currentExcelSheet);
+}
+
+export function onExportFilterChanged() {
+  const sel = $('export-camp-select');
+  const campId = sel ? sel.value : '';
+  const ribTitle = $('excel-ribbon-filename');
+  if (ribTitle) {
+    ribTitle.textContent = campId ? `clinic_records_${campId}.xlsx (Live Viewer)` : 'clinic_records_all.xlsx (Live Viewer)';
   }
+  renderExcelPreview(currentExcelSheet);
+}
 
-  export function switchExcelSheetTab(sheetKey) {
-    currentExcelSheet = sheetKey;
-    const tRec = $('extab-records');
-    const tAttr = $('extab-attributes');
-    const tCmp = $('extab-camps');
-    if (tRec) tRec.classList.toggle('active', sheetKey === 'records');
-    if (tAttr) tAttr.classList.toggle('active', sheetKey === 'attributes');
-    if (tCmp) tCmp.classList.toggle('active', sheetKey === 'camps');
-    renderExcelPreview(sheetKey);
-  }
+export function showAllCampsInExcel() {
+  const sel = $('export-camp-select');
+  if (sel) sel.value = '';
+  const fType = $('export-form-type-select');
+  if (fType) fType.value = '';
+  const onlyRev = $('export-only-reviewed');
+  if (onlyRev) onlyRev.checked = false;
+  excelSearchQuery = '';
+  const sInput = $('excel-search-input');
+  if (sInput) sInput.value = '';
+  const ribTitle = $('excel-ribbon-filename');
+  if (ribTitle) ribTitle.textContent = 'All_Clinical_Records.xlsx (Live In-App Viewer)';
+  renderExcelPreview('records');
+}
 
-  export function filterExcelPreview() {
-    excelSearchQuery = ($('excel-search-input')?.value || '').trim().toLowerCase();
-    renderExcelPreview(currentExcelSheet);
-  }
+export async function renderExcelPreview(sheetName = currentExcelSheet) {
+  const container = $('excel-grid-container');
+  if (!container) return;
 
-  export function onExportFilterChanged() {
-    const sel = $('export-camp-select');
-    const campId = sel ? sel.value : '';
-    const ribTitle = $('excel-ribbon-filename');
-    if (ribTitle) {
-      ribTitle.textContent = campId ? `clinic_records_${campId}.xlsx (Live Viewer)` : 'clinic_records_all.xlsx (Live Viewer)';
-    }
-    renderExcelPreview(currentExcelSheet);
-  }
+  const selCampId = $('export-camp-select')?.value || null;
+  const selCampObj = selCampId ? state.camps.find(c => c.id === selCampId) : null;
+  const explicitFormType = $('export-form-type-select')?.value || null;
+  const activeFormType = explicitFormType || (selCampObj && selCampObj.target_group) || 'adult';
+  const onlyApproved = $('export-only-reviewed')?.checked || false;
+  const campsCountEl = $('excel-camps-count');
+  if (campsCountEl) campsCountEl.textContent = state.camps.length;
 
-  export function showAllCampsInExcel() {
-    const sel = $('export-camp-select');
-    if (sel) sel.value = '';
-    const fType = $('export-form-type-select');
-    if (fType) fType.value = '';
-    const onlyRev = $('export-only-reviewed');
-    if (onlyRev) onlyRev.checked = false;
-    excelSearchQuery = '';
-    const sInput = $('excel-search-input');
-    if (sInput) sInput.value = '';
-    const ribTitle = $('excel-ribbon-filename');
-    if (ribTitle) ribTitle.textContent = 'All_Clinical_Records.xlsx (Live In-App Viewer)';
-    renderExcelPreview('records');
-  }
-
-  export async function renderExcelPreview(sheetName = currentExcelSheet) {
-    const container = $('excel-grid-container');
-    if (!container) return;
-
-    const selCampId = $('export-camp-select')?.value || null;
-    const selCampObj = selCampId ? state.camps.find(c => c.id === selCampId) : null;
-    const explicitFormType = $('export-form-type-select')?.value || null;
-    const activeFormType = explicitFormType || (selCampObj && selCampObj.target_group) || 'adult';
-    const onlyApproved = $('export-only-reviewed')?.checked || false;
-    const campsCountEl = $('excel-camps-count');
-    if (campsCountEl) campsCountEl.textContent = state.camps.length;
-
-    // Auto-fetch fresh records if state.records is empty
-    if (!state.records || state.records.length === 0) {
+  // Auto-fetch fresh records if state.records is empty
+  if (!state.records || state.records.length === 0) {
     try {
-        const fresh = await api.getRecords();
-        if (fresh && fresh.records) {
-          state.records = fresh.records;
-        }
-      } catch (_) {}
-    }
+      const fresh = await api.getRecords();
+      if (fresh && fresh.records) {
+        state.records = fresh.records;
+      }
+    } catch (_) { }
+  }
 
-    if (sheetName === 'attributes') {
-      // ── Sheet 2: Form Structure & Attributes Dictionary ────────────────────
-      container.innerHTML = `
+  if (sheetName === 'attributes') {
+    // ── Sheet 2: Form Structure & Attributes Dictionary ────────────────────
+    container.innerHTML = `
       <div style="padding:24px;text-align:center;color:var(--mute);">
         <div style="font-size:24px;animation:spin 1s linear infinite;display:inline-block;">⏳</div>
         <p style="font-size:13px;margin-top:6px;">Loading ${activeFormType.toUpperCase()} form attributes &amp; clinical data dictionary…</p>
@@ -5851,82 +6481,82 @@ function proceedToPairsScreen() {
     `;
 
     try {
-        const resp = await api.getFormAttributes(activeFormType);
-        const attrs = (resp && resp.attributes) ? resp.attributes : [];
-        const attrCountEl = $('excel-attributes-count');
-        if (attrCountEl) attrCountEl.textContent = attrs.length;
+      const resp = await api.getFormAttributes(activeFormType);
+      const attrs = (resp && resp.attributes) ? resp.attributes : [];
+      const attrCountEl = $('excel-attributes-count');
+      if (attrCountEl) attrCountEl.textContent = attrs.length;
 
-        if (!attrs.length) {
-          container.innerHTML = `<div style="padding:30px;text-align:center;color:var(--mute);">No attributes found for ${escapeHtml(activeFormType)} form.</div>`;
-          return;
-        }
+      if (!attrs.length) {
+        container.innerHTML = `<div style="padding:30px;text-align:center;color:var(--mute);">No attributes found for ${escapeHtml(activeFormType)} form.</div>`;
+        return;
+      }
 
-        const headers = ["Attribute Key", "Clinical Label", "Page", "Section", "Data Type", "Recorded By", "Required", "Excel Header", "Validation Rule"];
-        let html = `<table class="excel-table"><thead><tr>`;
-        html += `<th class="col-corner">#</th>`;
-        headers.forEach((h, idx) => {
-          const colLetter = String.fromCharCode(65 + (idx % 26));
-          html += `<th>
+      const headers = ["Attribute Key", "Clinical Label", "Page", "Section", "Data Type", "Recorded By", "Required", "Excel Header", "Validation Rule"];
+      let html = `<table class="excel-table"><thead><tr>`;
+      html += `<th class="col-corner">#</th>`;
+      headers.forEach((h, idx) => {
+        const colLetter = String.fromCharCode(65 + (idx % 26));
+        html += `<th>
           <div class="excel-th-box">
             <span class="excel-th-letter">${colLetter}</span>
             <span class="excel-th-title">${escapeHtml(h)}</span>
           </div>
         </th>`;
-        });
-        html += `</tr></thead><tbody>`;
+      });
+      html += `</tr></thead><tbody>`;
 
-        attrs.forEach((a, idx) => {
-          html += `<tr>`;
-          html += `<td class="row-num">${idx + 1}</td>`;
-          html += `<td><code>${escapeHtml(a.key || '')}</code></td>`;
-          html += `<td><b>${escapeHtml(a.label || '')}</b></td>`;
-          html += `<td style="text-align:center;">P${a.page_number || 1}</td>`;
-          html += `<td>${escapeHtml(a.section_title || '')}</td>`;
-          html += `<td><span class="tag" style="font-size:10px;background:#F1F5F9;color:#334155;">${escapeHtml(a.type || '')}</span></td>`;
-          html += `<td>${escapeHtml((a.writer || '').toUpperCase())}</td>`;
-          html += `<td style="text-align:center;"><span class="tag ${a.required ? 'e' : ''}" style="font-size:10px;">${a.required ? 'Mandatory' : 'Optional'}</span></td>`;
-          html += `<td>${escapeHtml(a.export_column || a.key || '')}</td>`;
-          html += `<td><small style="color:var(--mute);">${escapeHtml(a.validation || 'None')}</small></td>`;
-          html += `</tr>`;
-        });
+      attrs.forEach((a, idx) => {
+        html += `<tr>`;
+        html += `<td class="row-num">${idx + 1}</td>`;
+        html += `<td><code>${escapeHtml(a.key || '')}</code></td>`;
+        html += `<td><b>${escapeHtml(a.label || '')}</b></td>`;
+        html += `<td style="text-align:center;">P${a.page_number || 1}</td>`;
+        html += `<td>${escapeHtml(a.section_title || '')}</td>`;
+        html += `<td><span class="tag" style="font-size:10px;background:#F1F5F9;color:#334155;">${escapeHtml(a.type || '')}</span></td>`;
+        html += `<td>${escapeHtml((a.writer || '').toUpperCase())}</td>`;
+        html += `<td style="text-align:center;"><span class="tag ${a.required ? 'e' : ''}" style="font-size:10px;">${a.required ? 'Mandatory' : 'Optional'}</span></td>`;
+        html += `<td>${escapeHtml(a.export_column || a.key || '')}</td>`;
+        html += `<td><small style="color:var(--mute);">${escapeHtml(a.validation || 'None')}</small></td>`;
+        html += `</tr>`;
+      });
 
-        html += `</tbody></table>`;
-        container.innerHTML = html;
-      } catch (e) {
-        container.innerHTML = `<div style="padding:30px;text-align:center;color:var(--err);">Failed to load attributes: ${escapeHtml(e.message || String(e))}</div>`;
-      }
+      html += `</tbody></table>`;
+      container.innerHTML = html;
+    } catch (e) {
+      container.innerHTML = `<div style="padding:30px;text-align:center;color:var(--err);">Failed to load attributes: ${escapeHtml(e.message || String(e))}</div>`;
+    }
 
-    } else if (sheetName === 'records') {
-      // ── Sheet 1: Clinical Records ──────────────────────────────────────────
-      let list = state.records.slice();
-      if (selCampId) {
-        list = list.filter(r => r.camp_id === selCampId);
-      }
-      if (onlyApproved) {
-        list = list.filter(r => r.status === 'reviewed' || r.status === 'approved');
-      }
-      if (activeFormType === 'paediatric') {
-        list = list.filter(r => r.target_group === 'paediatric' || (selCampObj && selCampObj.target_group === 'paediatric') || r.is_paediatric);
-      } else if (activeFormType === 'adult' && explicitFormType) {
-        list = list.filter(r => r.target_group !== 'paediatric' && (!selCampObj || selCampObj.target_group !== 'paediatric'));
-      }
+  } else if (sheetName === 'records') {
+    // ── Sheet 1: Clinical Records ──────────────────────────────────────────
+    let list = state.records.slice();
+    if (selCampId) {
+      list = list.filter(r => r.camp_id === selCampId);
+    }
+    if (onlyApproved) {
+      list = list.filter(r => r.status === 'reviewed' || r.status === 'approved');
+    }
+    if (activeFormType === 'paediatric') {
+      list = list.filter(r => r.target_group === 'paediatric' || (selCampObj && selCampObj.target_group === 'paediatric') || r.is_paediatric);
+    } else if (activeFormType === 'adult' && explicitFormType) {
+      list = list.filter(r => r.target_group !== 'paediatric' && (!selCampObj || selCampObj.target_group !== 'paediatric'));
+    }
 
-      if (excelSearchQuery) {
-        list = list.filter(r => {
-          const pName = (r.person_name || '').toLowerCase();
-          const rId = (r.id || '').toLowerCase();
-          const cName = (r.camp_name || '').toLowerCase();
-          const bp = (r.blood_pressure || '').toLowerCase();
-          return pName.includes(excelSearchQuery) || rId.includes(excelSearchQuery) || cName.includes(excelSearchQuery) || bp.includes(excelSearchQuery);
-        });
-      }
+    if (excelSearchQuery) {
+      list = list.filter(r => {
+        const pName = (r.person_name || '').toLowerCase();
+        const rId = (r.id || '').toLowerCase();
+        const cName = (r.camp_name || '').toLowerCase();
+        const bp = (r.blood_pressure || '').toLowerCase();
+        return pName.includes(excelSearchQuery) || rId.includes(excelSearchQuery) || cName.includes(excelSearchQuery) || bp.includes(excelSearchQuery);
+      });
+    }
 
-      const recordsCountEl = $('excel-records-count');
-      if (recordsCountEl) recordsCountEl.textContent = list.length;
+    const recordsCountEl = $('excel-records-count');
+    if (recordsCountEl) recordsCountEl.textContent = list.length;
 
-      if (list.length === 0) {
-        const total = (state.records || []).length;
-        container.innerHTML = `
+    if (list.length === 0) {
+      const total = (state.records || []).length;
+      container.innerHTML = `
         <div style="padding:28px 16px;text-align:center;color:var(--mute);">
           <div style="font-size:32px;margin-bottom:8px;">📋</div>
           <b style="color:var(--text);font-size:14px;display:block;">No records match the current spreadsheet filter</b>
@@ -5942,208 +6572,261 @@ function proceedToPairsScreen() {
           `}
         </div>
       `;
-        return;
+      return;
+    }
+
+    const isPaediatric = activeFormType === 'paediatric';
+    const headers = isPaediatric ? [
+      "Record ID", "School / Camp", "Class & Sec", "Admission ID", "Student Name", "Status",
+      "Age", "Gender", "Blood Group", "Parent / Contact", "Height (cm)", "Weight (kg)",
+      "BMI", "BMI Centile", "Blood Pressure", "BP Centile", "Pulse", "ATR Caliper (°)",
+      "Gait", "Otoscopy Right", "Otoscopy Left", "Nose", "Throat",
+      "Vaccinated", "Current Meds", "Family Members", "Other Systems",
+      "Vision OD", "Vision OS", "Dental Status", "Dental Abnormality",
+      "Admin / Clinical Advice", "Referral Specialist", "Screening Alerts"
+    ] : [
+      "Record ID", "Camp Name", "Person Name", "Review Status", "Age", "Gender",
+      "Blood Pressure", "Pulse", "Height", "Weight", "BMI", "RBS (mg/dL)", "Waist",
+      "Known Allergies", "Surgery / Hospital", "Medications", "Social History",
+      "Family Diabetes", "Family HTN", "RS Exam", "CVS Exam", "Vision Right",
+      "Vision Left", "Dental Status", "Specialist Referral", "Reviewed By", "Date"
+    ];
+
+    let html = `<table class="excel-table"><thead><tr>`;
+    html += `<th class="col-corner">#</th>`;
+    headers.forEach((h, idx) => {
+      const colLetter = idx < 26
+        ? String.fromCharCode(65 + idx)
+        : String.fromCharCode(64 + Math.floor(idx / 26)) + String.fromCharCode(65 + (idx % 26));
+      html += `<th>
+        <div class="excel-th-box">
+          <span class="excel-th-letter">${colLetter}</span>
+          <span class="excel-th-title">${escapeHtml(h)}</span>
+        </div>
+      </th>`;
+    });
+    html += `</tr></thead><tbody>`;
+
+    list.forEach((r, rowIdx) => {
+      const sr = r.structured_record || {};
+      const p = sr.personal_information || {};
+      const m = sr.medical_history || {};
+      const f = sr.family_history || {};
+      const h = sr.health_assessment || {};
+      const s = sr.system_examination || {};
+      const vis = sr.vision || sr.vision_assessment || {};
+      const den = sr.dental || sr.dental_assessment || {};
+      const ref = sr.referral || {};
+      const paed = sr.paediatric_growth || {};
+      const pscreen = sr.paediatric_screening || {};
+
+      const getVal = (grp, key, fallback = '') => {
+        if (!grp || !grp[key]) return fallback;
+        const v = grp[key];
+        if (typeof v === 'object' && v !== null) return v.value !== undefined && v.value !== null ? v.value : fallback;
+        return v || fallback;
+      };
+
+      const hVal = getVal(h, 'height_cm', r.height || '');
+      const wVal = getVal(h, 'weight_kg', r.weight || '');
+      let bmi = '';
+      try {
+        const hm = parseFloat(String(hVal).replace(/[^\d.]/g, ''));
+        const wm = parseFloat(String(wVal).replace(/[^\d.]/g, ''));
+        if (hm > 0 && wm > 0) {
+          const hMeters = hm > 30 ? hm / 100 : hm;
+          bmi = (wm / (hMeters * hMeters)).toFixed(1);
+        }
+      } catch { }
+
+      const getRichVal = (grp, key, fallback = '') => {
+        if (!grp || !grp[key]) return fallback;
+        const v = grp[key];
+        if (typeof v === 'object' && v !== null) {
+          const val = v.value !== undefined && v.value !== null ? String(v.value).trim() : '';
+          const det = String(v.details || v.notes || v.relationship || '').trim();
+          if (det && (!val || /^(abnormal|yes|present|other[s]?)$/i.test(val))) return det;
+          if (val && det && !val.toLowerCase().includes(det.toLowerCase())) return `${val} — ${det}`;
+          return val || det || fallback;
+        }
+        return String(v || fallback);
+      };
+      const recordAge = parseFloat(getVal(p, 'age', r.age || ''));
+      const recordSex = String(getVal(p, 'gender', r.gender || '')).toUpperCase().startsWith('F') ? 'F' : 'M';
+      const rowCtx = {
+        isPaed: true,
+        age: (!isNaN(recordAge) && recordAge > 0) ? recordAge : null,
+        sexNorm: recordSex,
+        record: r
+      };
+
+      let rowVals = [];
+      let rowAbnKeys = [];
+      if (isPaediatric) {
+        const atrVal = getVal(paed, 'atr_degrees', getVal(paed, 'spinal_caliper_atr', getVal(h, 'atr_degrees', r.spinal_caliper_atr || '')));
+        const alerts = r.paediatric_alerts || pscreen.alerts || [];
+        const alertsStr = Array.isArray(alerts) ? alerts.join(', ') : (alerts || 'None');
+        const bmiDisplay = getVal(h, 'bmi', getVal(paed, 'bmi', r.bmi || bmi));
+        const famAdults = getVal(f, 'family_adults_count', r.family_adults_count || '');
+        const famMinors = getVal(f, 'family_minors_count', r.family_minors_count || '');
+        let famTotal = getVal(f, 'immediate_family_count', r.immediate_family_count || '');
+        if (!famTotal && (famAdults !== '' || famMinors !== '')) {
+          famTotal = `${famAdults || '0'}A / ${famMinors || '0'}C`;
+        }
+        rowVals = [
+          r.id,
+          r.camp_name || 'School Camp',
+          r.class_and_section || getVal(p, 'class_and_section', ''),
+          r.admission_id || getVal(p, 'admission_id', ''),
+          getVal(p, 'full_name', r.person_name || 'Student'),
+          r.status === 'reviewed' || r.status === 'approved' ? 'Approved' : 'To check',
+          getVal(p, 'age', r.age || ''),
+          getVal(p, 'gender', r.gender || ''),
+          getVal(p, 'blood_group', r.blood_group || ''),
+          getVal(p, 'parent_or_spouse', r.parent_guardian_name || ''),
+          hVal,
+          wVal,
+          bmiDisplay,
+          getVal(paed, 'bmi_centile', r.bmi_centile || pscreen.bmi_centile || ''),
+          getVal(h, 'blood_pressure_mmhg', r.blood_pressure || ''),
+          getVal(paed, 'bp_percentile', r.bp_percentile || pscreen.bp_percentile || ''),
+          getVal(h, 'pulse_bpm', r.pulse || ''),
+          atrVal,
+          getRichVal(h, 'gait_status', getRichVal(s, 'gait_status', r.gait_status || getVal(sr, 'gait_status', 'Normal'))),
+          r.otoscopy_right || getRichVal(s, 'otoscope_right_ear', getVal(sr, 'otoscope_right_ear', 'Not Recorded')),
+          r.otoscopy_left || getRichVal(s, 'otoscope_left_ear', getVal(sr, 'otoscope_left_ear', 'Not Recorded')),
+          r.sys_nose || getRichVal(s, 'sys_nose', getRichVal(s, 'nose', getVal(sr, 'sys_nose', 'Not Recorded'))),
+          r.sys_throat || getRichVal(s, 'sys_throat', getRichVal(s, 'throat', getVal(sr, 'sys_throat', 'Not Recorded'))),
+          getRichVal(m, 'vaccinated_for_age', getRichVal(m, 'immunization_status', r.vaccinated_for_age || r.immunization_status || 'Not Recorded')),
+          getRichVal(m, 'current_previous_medications', getRichVal(m, 'current_medication', r.current_medication || 'None')),
+          famTotal,
+          getVal(s, 'sys_other_systems', getVal(s, 'others', getVal(sr, 'sys_other_systems', r.sys_other_systems || 'NAD'))),
+          getVal(vis, 'distant_vision_right', getVal(vis, 'right_eye', '6/6')),
+          getVal(vis, 'distant_vision_left', getVal(vis, 'left_eye', '6/6')),
+          getVal(den, 'normal', getVal(den, 'dental_status', 'Normal')),
+          getVal(den, 'dental_abnormality', getVal(den, 'abnormality', r.dental_abnormality || r.dental_caries || 'None')),
+          getVal(ref, 'doctor_advice', r.doctor_advice || getVal(sr, 'doctor_advice', 'None')),
+          getVal(ref, 'specialist_referred_to', r.referral_details || 'None'),
+          alertsStr
+        ];
+        rowAbnKeys = [
+          null, null, null, null, null, null,
+          null, null, null, null, null, null,
+          'bmi', null, 'bp', null, null, 'atr',
+          'gait_status', 'otoscope_right_ear', 'otoscope_left_ear', 'sys_nose', 'sys_throat',
+          'vaccinated_for_age', 'medications', null, 'sys_other_systems',
+          'distant_vision_right', 'distant_vision_left', 'dental_status', 'dental_abnormality',
+          'doctor_advice', 'referral', null
+        ];
+      } else {
+        rowVals = [
+          r.id,
+          r.camp_name || 'Camp',
+          getVal(p, 'full_name', r.person_name || 'Patient'),
+          r.status === 'reviewed' || r.status === 'approved' ? 'Approved' : 'To check',
+          getVal(p, 'age', r.age || ''),
+          getVal(p, 'gender', r.gender || ''),
+          getVal(h, 'blood_pressure_mmhg', r.blood_pressure || ''),
+          getVal(h, 'pulse_bpm', ''),
+          hVal,
+          wVal,
+          bmi,
+          getVal(h, 'random_blood_sugar_mgdl', ''),
+          getVal(h, 'waist_circumference_cm', ''),
+          getVal(m, 'known_allergies', 'None'),
+          getVal(m, 'previous_surgery_hospitalization', 'None'),
+          getVal(m, 'current_previous_medications', 'None'),
+          getVal(m, 'social_history', 'None'),
+          getVal(f, 'diabetes', 'No'),
+          getVal(f, 'hypertension', 'No'),
+          getVal(s, 'respiratory_system', r.examination_details || 'Normal'),
+          getVal(s, 'cardiovascular_system', 'Normal'),
+          getVal(vis, 'distant_vision_right', '6/6'),
+          getVal(vis, 'distant_vision_left', '6/6'),
+          getVal(den, 'normal', 'Normal'),
+          getVal(ref, 'specialist_referred_to', r.referral_details || 'None'),
+          r.reviewed_by || '',
+          r.created_at ? r.created_at.substring(0, 10) : ''
+        ];
       }
 
-      const isPaediatric = activeFormType === 'paediatric';
-      const headers = isPaediatric ? [
-        "Record ID", "School / Camp", "Class & Sec", "Admission ID", "Student Name", "Status",
-        "Age", "Gender", "Blood Group", "Parent / Contact", "Height (cm)", "Weight (kg)",
-        "BMI", "BMI Centile", "Blood Pressure", "BP Centile", "Pulse", "ATR Caliper (°)",
-        "Gait", "Otoscopy Right", "Otoscopy Left", "Vision OD", "Vision OS", "Dental Caries",
-        "Referral Specialist", "Screening Alerts"
-      ] : [
-        "Record ID", "Camp Name", "Person Name", "Review Status", "Age", "Gender",
-        "Blood Pressure", "Pulse", "Height", "Weight", "BMI", "RBS (mg/dL)", "Waist",
-        "Known Allergies", "Surgery / Hospital", "Medications", "Social History",
-        "Family Diabetes", "Family HTN", "RS Exam", "CVS Exam", "Vision Right",
-        "Vision Left", "Dental Status", "Specialist Referral", "Reviewed By", "Date"
-      ];
-
-      let html = `<table class="excel-table"><thead><tr>`;
-      html += `<th class="col-corner">#</th>`;
-      headers.forEach((h, idx) => {
-        const colLetter = String.fromCharCode(65 + (idx % 26));
-        html += `<th>
-        <div class="excel-th-box">
-          <span class="excel-th-letter">${colLetter}</span>
-          <span class="excel-th-title">${escapeHtml(h)}</span>
-        </div>
-      </th>`;
-      });
-      html += `</tr></thead><tbody>`;
-
-      list.forEach((r, rowIdx) => {
-        const sr = r.structured_record || {};
-        const p = sr.personal_information || {};
-        const m = sr.medical_history || {};
-        const f = sr.family_history || {};
-        const h = sr.health_assessment || {};
-        const s = sr.system_examination || {};
-        const vis = sr.vision || sr.vision_assessment || {};
-        const den = sr.dental || sr.dental_assessment || {};
-        const ref = sr.referral || {};
-        const paed = sr.paediatric_growth || {};
-        const pscreen = sr.paediatric_screening || {};
-
-        const getVal = (grp, key, fallback = '') => {
-          if (!grp || !grp[key]) return fallback;
-          const v = grp[key];
-          if (typeof v === 'object' && v !== null) return v.value !== undefined && v.value !== null ? v.value : fallback;
-          return v || fallback;
-        };
-
-        const hVal = getVal(h, 'height_cm', r.height || '');
-        const wVal = getVal(h, 'weight_kg', r.weight || '');
-        let bmi = '';
-    try {
-          const hm = parseFloat(String(hVal).replace(/[^\d.]/g, ''));
-          const wm = parseFloat(String(wVal).replace(/[^\d.]/g, ''));
-          if (hm > 0 && wm > 0) {
-            const hMeters = hm > 30 ? hm / 100 : hm;
-            bmi = (wm / (hMeters * hMeters)).toFixed(1);
-          }
-        } catch { }
-
-        let rowVals = [];
-        if (isPaediatric) {
-          const atrVal = getVal(paed, 'spinal_caliper_atr', r.spinal_caliper_atr || '');
-          const alerts = r.paediatric_alerts || pscreen.alerts || [];
-          const alertsStr = Array.isArray(alerts) ? alerts.join(', ') : (alerts || 'None');
-          rowVals = [
-            r.id,
-            r.camp_name || 'School Camp',
-            r.class_and_section || getVal(p, 'class_and_section', ''),
-            r.admission_id || getVal(p, 'admission_id', ''),
-            getVal(p, 'full_name', r.person_name || 'Student'),
-            r.status === 'reviewed' || r.status === 'approved' ? 'Approved' : 'To check',
-            getVal(p, 'age', r.age || ''),
-            getVal(p, 'gender', r.gender || ''),
-            getVal(p, 'blood_group', r.blood_group || ''),
-            getVal(p, 'parent_or_spouse', r.parent_guardian_name || ''),
-            hVal,
-            wVal,
-            getVal(paed, 'bmi', bmi),
-            getVal(paed, 'bmi_centile', r.bmi_centile || pscreen.bmi_centile || ''),
-            getVal(h, 'blood_pressure_mmhg', r.blood_pressure || ''),
-            getVal(paed, 'bp_percentile', r.bp_percentile || pscreen.bp_percentile || ''),
-            getVal(h, 'pulse_bpm', r.pulse || ''),
-            atrVal,
-            r.gait_status || getVal(sr, 'gait_status', 'Normal'),
-            r.otoscopy_right || getVal(sr, 'otoscope_right_ear', 'Normal'),
-            r.otoscopy_left || getVal(sr, 'otoscope_left_ear', 'Normal'),
-            getVal(vis, 'right_eye', '6/6'),
-            getVal(vis, 'left_eye', '6/6'),
-            r.dental_caries || getVal(den, 'dental_abnormality', 'None'),
-            getVal(ref, 'specialist_referred_to', r.referral_details || 'None'),
-            alertsStr
-          ];
-        } else {
-          rowVals = [
-            r.id,
-            r.camp_name || 'Camp',
-            getVal(p, 'full_name', r.person_name || 'Patient'),
-            r.status === 'reviewed' || r.status === 'approved' ? 'Approved' : 'To check',
-            getVal(p, 'age', r.age || ''),
-            getVal(p, 'gender', r.gender || ''),
-            getVal(h, 'blood_pressure_mmhg', r.blood_pressure || ''),
-            getVal(h, 'pulse_bpm', ''),
-            hVal,
-            wVal,
-            bmi,
-            getVal(h, 'random_blood_sugar_mgdl', ''),
-            getVal(h, 'waist_circumference_cm', ''),
-            getVal(m, 'known_allergies', 'None'),
-            getVal(m, 'previous_surgery_hospitalization', 'None'),
-            getVal(m, 'current_previous_medications', 'None'),
-            getVal(m, 'social_history', 'None'),
-            getVal(f, 'diabetes', 'No'),
-            getVal(f, 'hypertension', 'No'),
-            getVal(s, 'respiratory_system', r.examination_details || 'Normal'),
-            getVal(s, 'cardiovascular_system', 'Normal'),
-            getVal(vis, 'distant_vision_right', '6/6'),
-            getVal(vis, 'distant_vision_left', '6/6'),
-            getVal(den, 'normal', 'Normal'),
-            getVal(ref, 'specialist_referred_to', r.referral_details || 'None'),
-            r.reviewed_by || '',
-            r.created_at ? r.created_at.substring(0, 10) : ''
-          ];
+      html += `<tr>`;
+      html += `<td class="row-num">${rowIdx + 1}</td>`;
+      rowVals.forEach((val, cIdx) => {
+        let cellContent = escapeHtml(String(val || ''));
+        const statusIdx = isPaediatric ? 5 : 3;
+        if (cIdx === statusIdx) {
+          const isApp = val === 'Approved';
+          cellContent = `<span class="tag ${isApp ? '' : 'w'}" style="font-size:10.5px;padding:2px 8px;">${cellContent}</span>`;
         }
-
-        html += `<tr>`;
-        html += `<td class="row-num">${rowIdx + 1}</td>`;
-        rowVals.forEach((val, cIdx) => {
-          let cellContent = escapeHtml(String(val || ''));
-          const statusIdx = isPaediatric ? 5 : 3;
-          if (cIdx === statusIdx) {
-            const isApp = val === 'Approved';
-            cellContent = `<span class="tag ${isApp ? '' : 'w'}" style="font-size:10.5px;padding:2px 8px;">${cellContent}</span>`;
-          }
-          if (isPaediatric && cIdx === 17 && parseFloat(String(val)) >= 5) {
-            cellContent = `<span class="tag e" style="font-size:10px;">ATR ${cellContent}°</span>`;
-          }
-          html += `<td>${cellContent}</td>`;
-        });
-        html += `</tr>`;
+        if (isPaediatric && cIdx === 17 && parseFloat(String(val)) >= 5) {
+          cellContent = `<span class="tag e" style="font-size:10px;">ATR ${cellContent}°</span>`;
+        }
+        const abnKey = rowAbnKeys[cIdx];
+        const isCellAbn = abnKey ? isFieldAbnormal(abnKey, val, rowCtx) : false;
+        const cellStyle = isCellAbn ? ' style="background:#FEF2F2;color:#991B1B;font-weight:700;"' : '';
+        html += `<td${cellStyle}>${cellContent}</td>`;
       });
+      html += `</tr>`;
+    });
 
-      html += `</tbody></table>`;
-      container.innerHTML = html;
+    html += `</tbody></table>`;
+    container.innerHTML = html;
 
-    } else {
-      // ── Sheet 3: Camps Summary Table ──────────────────────────────────────
-      const campsCountEl = $('excel-camps-count');
-      if (campsCountEl) campsCountEl.textContent = state.camps.length;
+  } else {
+    // ── Sheet 3: Camps Summary Table ──────────────────────────────────────
+    const campsCountEl = $('excel-camps-count');
+    if (campsCountEl) campsCountEl.textContent = state.camps.length;
 
-      let html = `<table class="excel-table"><thead><tr>`;
-      html += `<th class="col-corner">#</th>`;
-      const campHeaders = ["Camp ID", "Camp Name", "Target Group", "Date", "Target Quota", "Total Scanned", "To Check", "Reviewed", "Progress %", "Created At"];
-      campHeaders.forEach((h, idx) => {
-        const colLetter = String.fromCharCode(65 + (idx % 26));
-        html += `<th>
+    let html = `<table class="excel-table"><thead><tr>`;
+    html += `<th class="col-corner">#</th>`;
+    const campHeaders = ["Camp ID", "Camp Name", "Target Group", "Date", "Target Quota", "Total Scanned", "To Check", "Reviewed", "Progress %", "Created At"];
+    campHeaders.forEach((h, idx) => {
+      const colLetter = String.fromCharCode(65 + (idx % 26));
+      html += `<th>
         <div class="excel-th-box">
           <span class="excel-th-letter">${colLetter}</span>
           <span class="excel-th-title">${escapeHtml(h)}</span>
         </div>
       </th>`;
-      });
-      html += `</tr></thead><tbody>`;
+    });
+    html += `</tr></thead><tbody>`;
 
-      state.camps.forEach((c, idx) => {
-        const isPaed = c.target_group === 'paediatric';
-        html += `<tr>`;
-        html += `<td class="row-num">${idx + 1}</td>`;
-        html += `<td>${escapeHtml(c.id)}</td>`;
-        html += `<td><b>${escapeHtml(c.name)}</b></td>`;
-        html += `<td><span class="tag" style="font-size:10px;background:${isPaed ? '#E0F2FE;color:#0284C7' : '#FCE7F3;color:#BE185D'};">${isPaed ? 'Paediatric' : 'Adult'}</span></td>`;
-        html += `<td>${escapeHtml(c.date_str || '')}</td>`;
-        html += `<td>${c.expected_records || 100}</td>`;
-        html += `<td>${c.total_scanned || 0}</td>`;
-        html += `<td>${c.to_check || 0}</td>`;
-        html += `<td>${c.reviewed || 0}</td>`;
-        html += `<td>${Math.round(c.progress_pct || 0)}%</td>`;
-        html += `<td>${(c.created_at || '').substring(0, 10)}</td>`;
-        html += `</tr>`;
-      });
+    state.camps.forEach((c, idx) => {
+      const isPaed = c.target_group === 'paediatric';
+      html += `<tr>`;
+      html += `<td class="row-num">${idx + 1}</td>`;
+      html += `<td>${escapeHtml(c.id)}</td>`;
+      html += `<td><b>${escapeHtml(c.name)}</b></td>`;
+      html += `<td><span class="tag" style="font-size:10px;background:${isPaed ? '#E0F2FE;color:#0284C7' : '#FCE7F3;color:#BE185D'};">${isPaed ? 'Paediatric' : 'Adult'}</span></td>`;
+      html += `<td>${escapeHtml(c.date_str || '')}</td>`;
+      html += `<td>${c.expected_records || 100}</td>`;
+      html += `<td>${c.total_scanned || 0}</td>`;
+      html += `<td>${c.to_check || 0}</td>`;
+      html += `<td>${c.reviewed || 0}</td>`;
+      html += `<td>${Math.round(c.progress_pct || 0)}%</td>`;
+      html += `<td>${(c.created_at || '').substring(0, 10)}</td>`;
+      html += `</tr>`;
+    });
 
-      html += `</tbody></table>`;
-      container.innerHTML = html;
-    }
+    html += `</tbody></table>`;
+    container.innerHTML = html;
   }
+}
 
-  function populateExportSelects() {
-    const sel = $('export-camp-select');
-    if (sel) {
-      const curVal = sel.value;
-      sel.innerHTML = `
+function populateExportSelects() {
+  const sel = $('export-camp-select');
+  if (sel) {
+    const curVal = sel.value;
+    sel.innerHTML = `
       <option value="" ${!curVal ? 'selected' : ''}>All Health Camps (All Records)</option>
       ${state.camps.map(c => `<option value="${c.id}" ${curVal === c.id ? 'selected' : ''}>${escapeHtml(c.name)} (${c.total_scanned || 0} records)</option>`).join('')}
     `;
-    }
+  }
 
-    const container = $('export-camps-list');
-    if (container) {
-      container.innerHTML = state.camps.map(c => `
+  const container = $('export-camps-list');
+  if (container) {
+    container.innerHTML = state.camps.map(c => `
       <div class="camp" style="display:flex;justify-content:space-between;align-items:center;">
         <div>
           <b>${escapeHtml(c.name)}</b><br>
@@ -6156,83 +6839,96 @@ function proceedToPairsScreen() {
         </div>
       </div>
     `).join('');
-    }
-
-    // Render the live spreadsheet preview
-    renderExcelPreview(currentExcelSheet);
   }
 
-  // ==========================================================================
-  // 9. Camp Creation Modal
-  // ==========================================================================
+  // Render the live spreadsheet preview
+  renderExcelPreview(currentExcelSheet);
+}
 
-  export function openNewCampModal() {
-    const ov = $('ov');
-    if (ov) {
-      ov.classList.add('on');
-      if ($('cn')) $('cn').value = '';
-      if ($('ci')) $('ci').value = '120';
-      if ($('cd')) $('cd').value = 'Today';
-      if ($('cerr')) $('cerr').textContent = '';
-    }
+// ==========================================================================
+// 9. Camp Creation Modal
+// ==========================================================================
+
+export function openNewCampModal() {
+  const ov = $('ov');
+  if (ov) {
+    ov.classList.add('on');
+    if ($('cn')) $('cn').value = '';
+    if ($('ci')) $('ci').value = '120';
+    if ($('cd')) $('cd').value = 'Today';
+    if ($('cerr')) $('cerr').textContent = '';
+  }
+}
+
+export function closeNewCampModal() {
+  const ov = $('ov');
+  if (ov) ov.classList.remove('on');
+}
+
+export async function saveNewCamp() {
+  const name = $('cn')?.value.trim();
+  const quota = parseInt($('ci')?.value, 10) || 100;
+  const dateStr = $('cd')?.value.trim() || 'Today';
+  const err = $('cerr');
+
+  if (!name) {
+    if (err) err.textContent = 'Please enter a health camp name.';
+    return;
+  }
+  if (quota <= 0) {
+    if (err) err.textContent = 'Expected records quota must be at least 1.';
+    return;
   }
 
-  export function closeNewCampModal() {
-    const ov = $('ov');
-    if (ov) ov.classList.remove('on');
+  try {
+    const created = await api.createCamp(name, quota, dateStr);
+    closeNewCampModal();
+    state.selectedCampId = created.id;
+    await renderHome();
+    toast(`Health camp "${created.name}" created!`);
+  } catch (ex) {
+    if (err) err.textContent = 'Failed to create camp: ' + ex.message;
   }
+}
 
-  export async function saveNewCamp() {
-    const name = $('cn')?.value.trim();
-    const quota = parseInt($('ci')?.value, 10) || 100;
-    const dateStr = $('cd')?.value.trim() || 'Today';
-    const err = $('cerr');
+// ==========================================================================
+// 10. Settings & Demo Controls
+// ==========================================================================
 
-    if (!name) {
-      if (err) err.textContent = 'Please enter a health camp name.';
-      return;
+export async function renderSettings() {
+  try {
+    const status = await api.getStatus();
+    const activeRoleNow = getCurrentUserRole() || '';
+    const isWorkerNow = activeRoleNow === 'worker';
+    const doc = state.doctorName || localStorage.getItem('clinic_doctor_name') || (isWorkerNow ? 'Field Worker' : 'Camp Admin');
+    const email = localStorage.getItem('clinic_doctor_email') || (isWorkerNow ? 'Joined via Camp Code' : 'admin@organization.org');
+    const initial = doc.replace(/^Dr\.?\s*/i, '').charAt(0) || (isWorkerNow ? 'W' : 'A');
+
+    if ($('settings-doctor-name')) $('settings-doctor-name').textContent = doc;
+    if ($('settings-doctor-email')) $('settings-doctor-email').textContent = isWorkerNow && email.endsWith('@worker.camp') ? 'Joined via Camp Code' : email;
+    if ($('settings-doctor-av')) $('settings-doctor-av').textContent = initial.toUpperCase();
+    if ($('settings-doctor-role')) {
+      $('settings-doctor-role').textContent = isWorkerNow ? 'Field Worker' : (activeRoleNow === 'community_admin' ? 'Admin' : 'Member');
     }
-    if (quota <= 0) {
-      if (err) err.textContent = 'Expected records quota must be at least 1.';
-      return;
+    if (isWorkerNow) {
+      if ($('settings-doctor-scans')) $('settings-doctor-scans').textContent = String((state.records || []).length);
+      if ($('settings-doctor-camps')) $('settings-doctor-camps').textContent = String((state.camps || []).length);
+      const wCamp = (state.camps || [])[0];
+      if ($('settings-community-name')) $('settings-community-name').textContent = wCamp ? wCamp.name : 'No Camp Joined';
     }
 
-    try {
-      const created = await api.createCamp(name, quota, dateStr);
-      closeNewCampModal();
-      state.selectedCampId = created.id;
-      await renderHome();
-      toast(`Health camp "${created.name}" created!`);
-    } catch (ex) {
-      if (err) err.textContent = 'Failed to create camp: ' + ex.message;
-    }
-  }
-
-  // ==========================================================================
-  // 10. Settings & Demo Controls
-  // ==========================================================================
-
-  export async function renderSettings() {
-    try {
-      const status = await api.getStatus();
-      const doc = state.doctorName || localStorage.getItem('clinic_doctor_name') || 'Physician';
-      const email = localStorage.getItem('clinic_doctor_email') || 'physician@hospital.org';
-      const initial = doc.replace(/^Dr\.?\s*/i, '').charAt(0) || 'D';
-
-      if ($('settings-doctor-name')) $('settings-doctor-name').textContent = doc;
-      if ($('settings-doctor-email')) $('settings-doctor-email').textContent = email;
-      if ($('settings-doctor-av')) $('settings-doctor-av').textContent = initial.toUpperCase();
-
-      // Fetch Doctor Profile & Community Data from backend API
-    try {
+    // Fetch Doctor Profile & Community Data from backend API (Doctors / non-passwordless users)
+    const isCampCodeWorker = isWorkerNow && String(state.user?.id || '').startsWith('wrk_');
+    if (!isCampCodeWorker) {
+      try {
         const profile = await api.getDoctorProfile();
         if (profile) {
           state.doctorProfile = profile;
           const name = profile.full_name || doc;
           const pEmail = profile.email || email;
-          const spec = profile.specialization || 'General Physician';
+          const spec = profile.specialization || 'Camp Administrator';
           const commName = profile.community_name || 'Primary Healthcare Outreach';
-          const pInitial = name.replace(/^Dr\.?\s*/i, '').charAt(0) || 'D';
+          const pInitial = name.replace(/^Dr\.?\s*/i, '').charAt(0) || 'A';
 
           if ($('settings-doctor-name')) $('settings-doctor-name').textContent = name;
           if ($('settings-doctor-email')) $('settings-doctor-email').textContent = pEmail;
@@ -6240,14 +6936,25 @@ function proceedToPairsScreen() {
           if ($('settings-doctor-spec')) $('settings-doctor-spec').textContent = spec;
           if ($('settings-community-name')) $('settings-community-name').textContent = commName;
 
+          const activeRoleNow = getCurrentUserRole() || profile.community_role || '';
+          if ($('settings-doctor-role')) {
+            $('settings-doctor-role').textContent = activeRoleNow === 'worker' ? 'Field Worker' : (activeRoleNow === 'community_admin' ? 'Admin' : 'Member');
+          }
+
           if ($('settings-doctor-scans')) $('settings-doctor-scans').textContent = (profile.total_scans || 0).toLocaleString();
           if ($('settings-doctor-reviews')) $('settings-doctor-reviews').textContent = (profile.total_reviews || 0).toLocaleString();
           if ($('settings-doctor-camps')) $('settings-doctor-camps').textContent = (profile.camps_count || 0).toLocaleString();
 
+          if (profile.community_id) localStorage.setItem('clinic_community_id', profile.community_id);
+          if (profile.community_code) localStorage.setItem('clinic_community_code', profile.community_code);
+          if (commName) localStorage.setItem('clinic_community_name', commName);
+
           if ($('settings-hub-title')) $('settings-hub-title').textContent = commName;
-          if ($('settings-hub-code-sub')) $('settings-hub-code-sub').textContent = `Camp Code: ${profile.community_code || 'CAMP-2026'}`;
-          if ($('team-modal-active-code')) $('team-modal-active-code').textContent = profile.community_code || 'CAMP-2026';
-          if ($('team-modal-hub-sub')) $('team-modal-hub-sub').textContent = `${commName} • Manage team & physicians`;
+          if ($('settings-hub-code-sub')) $('settings-hub-code-sub').textContent = `Workspace Code: ${profile.community_code || 'HEALTH-2026'}`;
+          if ($('settings-team-sub')) $('settings-team-sub').textContent = `${(state.camps || []).length} active camp(s) · Generate codes & manage team`;
+          if ($('comm-active-name')) $('comm-active-name').textContent = commName;
+          if ($('comm-active-code')) $('comm-active-code').textContent = profile.community_code || 'HEALTH-2026';
+          if ($('team-modal-hub-sub')) $('team-modal-hub-sub').textContent = `${commName} · Share camp codes & view workers`;
 
           if ($('home-doctor-name')) $('home-doctor-name').textContent = name;
           if ($('home-avatar')) $('home-avatar').textContent = pInitial.toUpperCase();
@@ -6255,360 +6962,282 @@ function proceedToPairsScreen() {
       } catch (pErr) {
         console.warn('Could not load doctor profile from API:', pErr);
       }
+    }
 
-      if (status) {
-        if ($('settings-ai-provider')) {
-          $('settings-ai-provider').textContent = status.ai_provider || 'Vision AI (Active)';
-        }
-        if ($('settings-ai-status')) {
-          $('settings-ai-status').textContent = status.ai_configured ? 'Active API' : 'Unconfigured';
-          $('settings-ai-status').className = status.ai_configured ? 'tag ok' : 'tag w';
-        }
-        if ($('settings-supabase-status')) {
-          $('settings-supabase-status').textContent = status.supabase_configured ? 'Connected' : 'Unconfigured';
-          $('settings-supabase-status').className = status.supabase_configured ? 'tag ok' : 'tag w';
-        }
-        if ($('settings-sqlite-status')) {
-          $('settings-sqlite-status').textContent = 'Synced';
-          $('settings-sqlite-status').className = 'tag ok';
-        }
+    applyRoleBasedUI();
+
+    if (status) {
+      if ($('settings-ai-provider')) {
+        $('settings-ai-provider').textContent = status.ai_provider || 'Vision AI (Active)';
       }
-
-      // Safeguard 3: Gate billing and usage telemetry strictly for authorized admin roles
-      const userRole = (getCurrentUserRole() || '').toLowerCase();
-      const commRole = (
-        state.activeCommunity?.role ||
-        state.doctorProfile?.community_role ||
-        localStorage.getItem('clinic_community_role') ||
-        ''
-      ).toLowerCase();
-      const isAdmin = userRole === 'community_admin' || commRole === 'community_admin';
-
-      if (isAdmin) {
-        // Phase 4: Fetch Usage Telemetry
-    try {
-          const usage = await api.getUsage();
-          if (usage) {
-            if ($('billing-plan-name')) $('billing-plan-name').textContent = (usage.plan_tier ? usage.plan_tier.toUpperCase() : 'STANDARD') + ' PLAN';
-            if ($('billing-renews-on')) $('billing-renews-on').textContent = `Renews on: ${usage.renews_on ? usage.renews_on.slice(0, 10) : 'Next Month'}`;
-            if ($('billing-papers-included')) $('billing-papers-included').textContent = (usage.papers_included || 0).toLocaleString();
-            if ($('billing-papers-used')) $('billing-papers-used').textContent = (usage.papers_used || 0).toLocaleString();
-            if ($('billing-papers-remaining')) $('billing-papers-remaining').textContent = (usage.papers_remaining || 0).toLocaleString();
-
-            const pct = Math.min(100, Math.round(((usage.papers_used || 0) / (usage.papers_included || 1)) * 100));
-            if ($('billing-usage-pct')) $('billing-usage-pct').textContent = `${pct}%`;
-            if ($('billing-progress-bar')) $('billing-progress-bar').style.width = `${pct}%`;
-
-            if ($('billing-rollover-info')) $('billing-rollover-info').textContent = `Rollover: ${(usage.papers_rollover || 0).toLocaleString()} (max 2,500)`;
-            if ($('billing-daily-cap-info')) $('billing-daily-cap-info').textContent = `Daily Cap: 2,000 / day`;
-          }
-        } catch (uErr) {
-          console.warn('Could not load usage telemetry:', uErr);
-        }
-
-        // Step 5: Fetch AI Token & Cost Breakdown Ledger
-    try {
-          const ledger = await api.getUsageLedger(1, 30);
-          const ledgerList = $('billing-ledger-list');
-          if (ledgerList) {
-            const rows = (ledger && ledger.rows) ? ledger.rows : [];
-            if (rows.length === 0) {
-              ledgerList.innerHTML = `<p style="color:var(--mute);font-size:12px;text-align:center;padding:12px 0;">No AI token transactions metered yet.</p>`;
-            } else {
-              ledgerList.innerHTML = rows.map(r => {
-                const isExtract = r.action === 'extract_call';
-                const costFormatted = (r.cost_rs !== null && r.cost_rs !== undefined) ? `₹${parseFloat(r.cost_rs).toFixed(2)}` : '₹0.00';
-                const latencyStr = r.seconds ? `${parseFloat(r.seconds).toFixed(1)}s` : '--';
-                const dateStr = r.created_at ? r.created_at.slice(0, 16).replace('T', ' ') : '';
-                const actionBadge = isExtract
-                  ? '<span class="tag" style="background:#EFF6FF;color:#1D4ED8;font-size:10px;">AI Extract</span>'
-                  : '<span class="tag" style="background:#F1F5F9;color:#475569;font-size:10px;">Quota Reserve</span>';
-
-                return `
-                <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid #E2E8F0;border-radius:8px;background:#ffffff;font-size:12px;">
-                  <div>
-                    <div style="display:flex;align-items:center;gap:6px;">
-                      <b style="color:var(--ink);font-size:12px;">${escapeHtml(r.record_id || `Tx #${r.id}`)}</b>
-                      ${actionBadge}
-                    </div>
-                    <div style="color:var(--mute);font-size:11px;margin-top:2px;">
-                      ${dateStr} ${r.model ? `• <code>${escapeHtml(r.model)}</code>` : ''} • ${latencyStr}
-                    </div>
-                  </div>
-                  <div style="text-align:right;">
-                    <b style="color:#059669;font-size:12.5px;">${costFormatted}</b>
-                    <div style="font-size:10.5px;color:#64748B;">
-                      ${r.tokens_in || 0} in / ${r.tokens_out || 0} out
-                    </div>
-                  </div>
-                </div>
-              `;
-              }).join('');
-            }
-          }
-        } catch (lErr) {
-          console.warn('Could not load usage ledger:', lErr);
-        }
-
-        // Phase 3.2: Load held reservations for admin reconciliation
-        const heldCard = $('admin-held-reservations-card');
-        const heldList = $('held-reservations-list');
-        if (heldCard && heldList) {
-          heldCard.style.display = 'block';
-          try {
-            const heldRes = await api.getHeldReservations();
-            const items = (heldRes && heldRes.held_reservations) || [];
-            if (items.length === 0) {
-              heldList.innerHTML = `<p style="color:var(--mute);font-size:12px;text-align:center;padding:8px 0;">No held extractions pending reconciliation.</p>`;
-            } else {
-              heldList.innerHTML = items.map(it => {
-                const rid = escapeHtml(it.reservation_id || '');
-                const recId = escapeHtml(it.record_id || 'Unattached');
-                const st = escapeHtml(it.state || 'outcome_unknown');
-                const age = it.age_seconds != null ? `${Math.round(it.age_seconds / 60)}m ago` : 'N/A';
-                return `
-                  <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid #FDE68A;border-radius:8px;background:#FFFBEB;font-size:12px;gap:8px;flex-wrap:wrap;">
-                    <div>
-                      <b>${recId}</b> <span class="tag warn" style="font-size:10px;">${st}</span>
-                      <div style="color:var(--mute);font-size:11px;">Res: <code>${rid}</code> • ${age}</div>
-                    </div>
-                    <div style="display:flex;gap:6px;">
-                      <button class="btn sm" onclick="window.reconcileHeldReservation('${rid}', 'confirmed-processed')">Confirmed Processed</button>
-                      <button class="btn sm ghost" onclick="window.reconcileHeldReservation('${rid}', 'confirmed-not-processed')">Confirmed Not Processed</button>
-                    </div>
-                  </div>`;
-              }).join('');
-            }
-          } catch (hErr) {
-            heldList.innerHTML = `<p style="color:var(--mute);font-size:12px;">Could not load held reservations.</p>`;
-          }
-        }
-      } else {
-        // Clinician view: Informative display without triggering 403 requests
-        if ($('billing-plan-name')) $('billing-plan-name').textContent = 'Clinical Practice';
-        if ($('billing-plan-status')) $('billing-plan-status').textContent = 'Active';
-        if ($('billing-renews-on')) $('billing-renews-on').textContent = 'Usage and quota telemetry is managed by your community administrator.';
-        if ($('billing-papers-included')) $('billing-papers-included').textContent = 'Managed';
-        if ($('billing-papers-used')) $('billing-papers-used').textContent = 'Managed';
-        if ($('billing-papers-remaining')) $('billing-papers-remaining').textContent = 'Active';
-        if ($('billing-usage-pct')) $('billing-usage-pct').textContent = '--';
-        if ($('billing-progress-bar')) $('billing-progress-bar').style.width = '100%';
-        if ($('billing-rollover-info')) $('billing-rollover-info').textContent = 'Community Tier';
-        if ($('billing-daily-cap-info')) $('billing-daily-cap-info').textContent = 'Managed by Admin';
-
-        const ledgerList = $('billing-ledger-list');
-        if (ledgerList) {
-          ledgerList.innerHTML = `<p style="color:var(--mute);font-size:12px;text-align:center;padding:12px 0;">Organization billing telemetry is restricted to administrators.</p>`;
-        }
+      if ($('settings-ai-status')) {
+        $('settings-ai-status').textContent = status.ai_configured ? 'Active API' : 'Unconfigured';
+        $('settings-ai-status').className = status.ai_configured ? 'tag ok' : 'tag w';
       }
-    } catch (err) {
-      console.error('Error in renderSettings:', err);
+      if ($('settings-supabase-status')) {
+        $('settings-supabase-status').textContent = status.supabase_configured ? (status.supabase_available ? 'Connected' : 'Degraded') : 'Unconfigured';
+        $('settings-supabase-status').className = (status.supabase_configured && status.supabase_available) ? 'tag ok' : 'tag w';
+      }
     }
+  } catch (err) {
+    console.error('Error in renderSettings:', err);
+  }
+}
+
+export async function clearClinicCache() {
+  if (!confirm('Clear local database cache and refresh latest records from cloud?')) {
+    return;
   }
 
-  export async function clearClinicCache() {
-    if (!confirm('Clear local database cache and refresh latest records from cloud?')) {
-      return;
-    }
+  try {
+    await api.clearAllData();
+    await renderHome();
+    toast('Local database cache cleared.');
+    go('home');
+  } catch (err) {
+    toast('Failed to clear cache: ' + err.message, true);
+  }
+}
 
-    try {
-      await api.clearAllData();
-      await renderHome();
-      toast('Local database cache cleared.');
-      go('home');
-    } catch (err) {
-      toast('Failed to clear cache: ' + err.message, true);
-    }
+export async function resetDemoData() {
+  return clearClinicCache();
+}
+
+// --------------------------------------------------------------------------
+// Doctor Profile Management & Community Team Controls
+// --------------------------------------------------------------------------
+
+export function toggleEditDoctorProfile(show) {
+  const box = $('settings-profile-edit-box');
+  if (!box) return;
+  const isVisible = box.style.display !== 'none';
+  const targetState = show !== undefined ? show : !isVisible;
+  box.style.display = targetState ? 'block' : 'none';
+
+  if (targetState) {
+    const profile = state.doctorProfile || {};
+    if ($('settings-input-name')) $('settings-input-name').value = profile.full_name || $('settings-doctor-name')?.textContent || '';
+    if ($('settings-input-spec')) $('settings-input-spec').value = profile.specialization || $('settings-doctor-spec')?.textContent || '';
+  }
+}
+
+export async function saveDoctorProfile() {
+  const nameInput = $('settings-input-name');
+  const specInput = $('settings-input-spec');
+  const full_name = nameInput ? nameInput.value.trim() : '';
+  const specialization = specInput ? specInput.value.trim() : '';
+
+  if (!full_name) {
+    toast('Please enter a name', true);
+    return;
   }
 
-  export async function resetDemoData() {
-    return clearClinicCache();
-  }
-
-  // --------------------------------------------------------------------------
-  // Doctor Profile Management & Community Team Controls
-  // --------------------------------------------------------------------------
-
-  export function toggleEditDoctorProfile(show) {
-    const box = $('settings-profile-edit-box');
-    if (!box) return;
-    const isVisible = box.style.display !== 'none';
-    const targetState = show !== undefined ? show : !isVisible;
-    box.style.display = targetState ? 'block' : 'none';
-
-    if (targetState) {
-      const profile = state.doctorProfile || {};
-      if ($('settings-input-name')) $('settings-input-name').value = profile.full_name || $('settings-doctor-name')?.textContent || '';
-      if ($('settings-input-spec')) $('settings-input-spec').value = profile.specialization || $('settings-doctor-spec')?.textContent || '';
+  try {
+    const updated = await api.updateDoctorProfile({
+      full_name,
+      specialization
+    });
+    state.doctorName = (updated && updated.full_name) || full_name;
+    if (state.doctorProfile) {
+      state.doctorProfile.full_name = state.doctorName;
+      state.doctorProfile.specialization = specialization || state.doctorProfile.specialization;
     }
+    localStorage.setItem('clinic_doctor_name', state.doctorName);
+    updateDoctorDisplays();
+    toast('Admin profile updated successfully!');
+    toggleEditDoctorProfile(false);
+    await renderSettings();
+  } catch (err) {
+    toast('Failed to update profile: ' + (err.message || 'Error'), true);
+  }
+}
+
+export async function openTeamManagementModal() {
+  const modal = $('team-management-modal');
+  if (modal) modal.style.display = 'flex';
+
+  const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+  const commName = state.doctorProfile?.community_name || localStorage.getItem('clinic_community_name') || 'Organization';
+  if ($('team-modal-hub-sub')) $('team-modal-hub-sub').textContent = `${commName} · Share camp codes & view workers`;
+
+  const commRole = state.activeCommunity?.role || state.doctorProfile?.community_role;
+  const isAdmin = commRole === 'community_admin' || getCurrentUserRole() === 'community_admin';
+  const pendingWrap = $('team-pending-memberships-wrap');
+  if (pendingWrap) pendingWrap.style.display = 'none';
+
+  await Promise.all([
+    api.getCamps().then(c => { if (Array.isArray(c)) state.camps = c; }).catch(() => { }),
+    isAdmin ? loadPendingMemberships() : Promise.resolve()
+  ]);
+
+  renderCampJoinCodesList();
+  await loadTeamMembers();
+}
+
+export function renderCampJoinCodesList() {
+  const listEl = $('team-camps-codes-list');
+  const countEl = $('team-camps-count');
+  if (!listEl) return;
+
+  const camps = state.camps || [];
+  if (countEl) countEl.textContent = camps.length;
+
+  if (camps.length === 0) {
+    listEl.innerHTML = `<div style="padding:16px;text-align:center;color:#64748B;font-size:12.5px;">No active camps yet. Tap + New Camp to create one.</div>`;
+    return;
   }
 
-  export async function saveDoctorProfile() {
-    const nameInput = $('settings-input-name');
-    const specInput = $('settings-input-spec');
-    const full_name = nameInput ? nameInput.value.trim() : '';
-    const specialization = specInput ? specInput.value.trim() : '';
+  listEl.innerHTML = camps.map(c => {
+    const code = c.camp_code || 'PENDING';
+    const escId = escapeHtml(c.id).replace(/'/g, "\\'");
+    const escCode = escapeHtml(code).replace(/'/g, "\\'");
+    const scans = Number(c.total_scanned || 0);
+    const target = Number(c.expected_records || 100);
+    return `
+        <div class="ios-row" style="cursor:default;padding:12px 14px;gap:10px;">
+          <div class="ios-row-body">
+            <span class="ios-row-title">${escapeHtml(c.name)}</span>
+            <span class="ios-row-sub">
+              <code style="font-weight:700;color:#0F172A;background:#F1F5F9;padding:1px 6px;border-radius:5px;letter-spacing:0.4px;">${escapeHtml(code)}</code>
+              · ${scans}/${target} forms
+            </span>
+          </div>
+          <button type="button" class="ios-chip-btn primary" onclick="window.app.copyTextValue('${escCode}', 'Camp Code')">
+            Copy
+          </button>
+          <button type="button" class="ios-chip-btn" title="Generate new camp code" onclick="window.app.rotateCampJoinCode('${escId}')">
+            ↻
+          </button>
+        </div>
+      `;
+  }).join('');
+}
 
-    if (!full_name) {
-      toast('Please enter a doctor name', true);
-      return;
+export async function rotateCampJoinCode(campId) {
+  if (!campId) return;
+  try {
+    const res = await api.rotateCampCode(campId);
+    const newCode = res?.camp_code || res?.camp?.camp_code;
+    if (newCode && Array.isArray(state.camps)) {
+      const idx = state.camps.findIndex(c => c.id === campId);
+      if (idx >= 0) state.camps[idx] = { ...state.camps[idx], camp_code: newCode };
     }
+    renderCampJoinCodesList();
+    if (typeof renderCampsList === 'function') renderCampsList();
+    toast(`New camp code: ${newCode}`);
+  } catch (err) {
+    toast(err?.data?.error || err.message || 'Could not regenerate camp code', true);
+  }
+}
 
-    try {
-      await api.updateDoctorProfile({
-        full_name,
-        specialization
-      });
-      toast('Physician profile updated successfully! 🩺');
-      toggleEditDoctorProfile(false);
-      await renderSettings();
-    } catch (err) {
-      toast('Failed to update profile: ' + (err.message || 'Error'), true);
-    }
+export function closeTeamManagementModal() {
+  const modal = $('team-management-modal');
+  if (modal) modal.style.display = 'none';
+  if (state.currentScreen === 'settings') {
+    renderSettings().catch(() => { });
+  }
+}
+
+export async function loadPendingMemberships() {
+  const wrap = $('team-pending-memberships-wrap');
+  const listEl = $('team-pending-list');
+  const countEl = $('team-pending-count');
+  if (!wrap || !listEl) return;
+
+  const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+  if (!commId) {
+    wrap.style.display = 'none';
+    return;
   }
 
-  export async function openTeamManagementModal() {
-    const modal = $('team-management-modal');
-    if (modal) modal.style.display = 'flex';
+  try {
+    const res = await api.listPendingMemberships(commId);
+    const pending = (res && res.pending_memberships) ? res.pending_memberships : (res && res.memberships ? res.memberships : []);
+    if (countEl) countEl.textContent = pending.length;
 
-    const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
-    const commRole = state.activeCommunity?.role || state.doctorProfile?.community_role;
-    const isAdmin = commRole === 'community_admin' || getCurrentUserRole() === 'community_admin';
-
-    const code = state.activeCommunity?.code || state.doctorProfile?.community_code || 'CAMP-2026';
-    if ($('team-modal-active-code')) $('team-modal-active-code').textContent = code;
-    if ($('team-invite-created-box')) $('team-invite-created-box').style.display = 'none';
-
-    const pendingWrap = $('team-pending-memberships-wrap');
-    const invitesWrap = $('team-invitations-wrap');
-
-    if (isAdmin) {
-      if (pendingWrap) pendingWrap.style.display = 'block';
-      if (invitesWrap) invitesWrap.style.display = 'block';
-      await loadPendingMemberships();
-      await loadCommunityInvites();
-    } else {
-      if (pendingWrap) pendingWrap.style.display = 'none';
-      if (invitesWrap) invitesWrap.style.display = 'none';
-    }
-
-    await loadTeamMembers();
-  }
-
-  export function closeTeamManagementModal() {
-    const modal = $('team-management-modal');
-    if (modal) modal.style.display = 'none';
-  }
-
-  export async function loadPendingMemberships() {
-    const wrap = $('team-pending-memberships-wrap');
-    const listEl = $('team-pending-list');
-    const countEl = $('team-pending-count');
-    if (!wrap || !listEl) return;
-
-    const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
-    if (!commId) {
+    if (pending.length === 0) {
       wrap.style.display = 'none';
       return;
     }
 
-    try {
-      const res = await api.listPendingMemberships(commId);
-      const pending = (res && res.pending_memberships) ? res.pending_memberships : (res && res.memberships ? res.memberships : []);
-      if (countEl) countEl.textContent = pending.length;
+    wrap.style.display = 'block';
+    listEl.innerHTML = pending.map(m => {
+      const u = m.user || {};
+      const name = u.full_name || u.name || m.user_email || 'Applicant';
+      const email = u.email || m.user_email || '';
+      const roleLabel = (m.role_id === 'community_admin' || m.role === 'community_admin') ? 'Admin' : 'Field Worker';
+      const escapedId = escapeHtml(m.id).replace(/"/g, '&quot;');
 
-      if (pending.length === 0) {
-        listEl.innerHTML = `<div style="text-align:center;padding:10px;color:#64748B;font-size:12px;background:#F8FAFC;border-radius:10px;">No pending membership requests.</div>`;
-        return;
-      }
-
-      listEl.innerHTML = pending.map(m => {
-        const u = m.user || {};
-        const name = u.full_name || u.name || m.user_email || 'Applicant';
-        const email = u.email || m.user_email || '';
-        const roleLabel = (m.role_id === 'community_admin' || m.role === 'community_admin') ? 'Community Admin' : 'Worker';
-        const dateStr = m.created_at || m.joined_at ? new Date(m.created_at || m.joined_at).toLocaleDateString() : 'Recent';
-        const escapedId = escapeHtml(m.id).replace(/"/g, '&quot;');
-
-        return `
-        <div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:12px;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <div style="min-width:0;flex:1;">
-            <b style="font-size:13px;color:#92400E;display:block;">${escapeHtml(name)}</b>
-            <div style="font-size:11.5px;color:#B45309;">
-              ${escapeHtml(email)} · Role: <b>${roleLabel}</b> · <small>${dateStr}</small>
-            </div>
+      return `
+        <div class="ios-row" style="cursor:default;padding:12px 14px;">
+          <div class="ios-row-body">
+            <span class="ios-row-title">${escapeHtml(name)}</span>
+            <span class="ios-row-sub">${escapeHtml(email)} · ${roleLabel}</span>
           </div>
           <div style="display:flex;gap:6px;">
-            <button type="button" class="btn" style="width:auto;padding:4px 10px;font-size:11.5px;background:#15803D;" onclick="window.app.reviewPendingMembership('${escapedId}', 'approve')">
-              Approve
-            </button>
-            <button type="button" class="btn ghost" style="width:auto;padding:4px 10px;font-size:11.5px;border-color:#FCA5A5;color:#DC2626;background:#fff;" onclick="window.app.reviewPendingMembership('${escapedId}', 'reject')">
-              Reject
-            </button>
+            <button type="button" class="ios-chip-btn primary" onclick="window.app.reviewPendingMembership('${escapedId}', 'approve')">Approve</button>
+            <button type="button" class="ios-chip-btn danger" onclick="window.app.reviewPendingMembership('${escapedId}', 'reject')">Reject</button>
           </div>
         </div>
       `;
-      }).join('');
-    } catch (err) {
-      console.warn('[COMMUNITY] Failed to load pending memberships:', err);
-      if (err?.status === 403) {
-        wrap.style.display = 'none';
-      }
-    }
+    }).join('');
+  } catch (err) {
+    wrap.style.display = 'none';
+  }
+}
+
+export async function reviewPendingMembership(membershipId, decision) {
+  let reason = null;
+  if (decision === 'reject') {
+    const inputReason = prompt('Rejection reason (optional):');
+    if (inputReason === null) return;
+    reason = inputReason.trim() || null;
   }
 
-  export async function reviewPendingMembership(membershipId, decision) {
-    let reason = null;
-    if (decision === 'reject') {
-      const inputReason = prompt('Rejection reason (optional):');
-      if (inputReason === null) return;
-      reason = inputReason.trim() || null;
+  try {
+    const res = await api.reviewMembership(membershipId, decision, reason);
+    if (!res.success) {
+      throw new Error(res.message || `Failed to ${decision} membership.`);
     }
+    toast(`Membership request ${decision === 'approve' ? 'approved' : 'rejected'}.`);
+    await loadPendingMemberships();
+    await loadTeamMembers();
+  } catch (err) {
+    toast(`Review failed: ${err.message || 'Error'}`, true);
+  }
+}
 
-    try {
-      const res = await api.reviewMembership(membershipId, decision, reason);
-      if (!res.success) {
-        throw new Error(res.message || `Failed to ${decision} membership.`);
-      }
-      toast(`Membership request ${decision === 'approve' ? 'approved' : 'rejected'}.`);
-      await loadPendingMemberships();
-      await loadTeamMembers();
-    } catch (err) {
-      toast(`Review failed: ${err.message || 'Error'}`, true);
-    }
+export async function loadCommunityInvites() {
+  const wrap = $('team-invitations-wrap');
+  const listEl = $('team-invites-list');
+  const countEl = $('team-invites-count');
+  if (!wrap || !listEl) return;
+
+  const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+  if (!commId) {
+    wrap.style.display = 'none';
+    return;
   }
 
-  export async function loadCommunityInvites() {
-    const wrap = $('team-invitations-wrap');
-    const listEl = $('team-invites-list');
-    const countEl = $('team-invites-count');
-    if (!wrap || !listEl) return;
+  try {
+    const res = await api.listCommunityInvites(commId);
+    const invites = (res && res.invitations) ? res.invitations : (res && res.invites ? res.invites : []);
+    if (countEl) countEl.textContent = invites.length;
 
-    const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
-    if (!commId) {
-      wrap.style.display = 'none';
+    if (invites.length === 0) {
+      listEl.innerHTML = `<div style="text-align:center;padding:10px;color:#64748B;font-size:12px;background:#F8FAFC;border-radius:10px;">No active invitations created yet.</div>`;
       return;
     }
 
-    try {
-      const res = await api.listCommunityInvites(commId);
-      const invites = (res && res.invitations) ? res.invitations : (res && res.invites ? res.invites : []);
-      if (countEl) countEl.textContent = invites.length;
+    listEl.innerHTML = invites.map(inv => {
+      const roleLabel = (inv.role_id === 'community_admin' || inv.role === 'community_admin') ? 'Community Admin' : 'Worker';
+      const uses = `${inv.use_count || 0}/${inv.max_uses || 1}`;
+      const isExpired = inv.expires_at && new Date(inv.expires_at) < new Date();
+      const statusText = inv.is_revoked ? 'Revoked' : (isExpired ? 'Expired' : 'Active');
+      const statusBg = inv.is_revoked || isExpired ? '#FEE2E2;color:#991B1B' : '#DCFCE7;color:#15803D';
+      const escapedId = escapeHtml(inv.id).replace(/"/g, '&quot;');
 
-      if (invites.length === 0) {
-        listEl.innerHTML = `<div style="text-align:center;padding:10px;color:#64748B;font-size:12px;background:#F8FAFC;border-radius:10px;">No active invitations created yet.</div>`;
-        return;
-      }
-
-      listEl.innerHTML = invites.map(inv => {
-        const roleLabel = (inv.role_id === 'community_admin' || inv.role === 'community_admin') ? 'Community Admin' : 'Worker';
-        const uses = `${inv.use_count || 0}/${inv.max_uses || 1}`;
-        const isExpired = inv.expires_at && new Date(inv.expires_at) < new Date();
-        const statusText = inv.is_revoked ? 'Revoked' : (isExpired ? 'Expired' : 'Active');
-        const statusBg = inv.is_revoked || isExpired ? '#FEE2E2;color:#991B1B' : '#DCFCE7;color:#15803D';
-        const escapedId = escapeHtml(inv.id).replace(/"/g, '&quot;');
-
-        return `
+      return `
         <div style="background:#fff;border:1px solid #E2E8F0;border-radius:12px;padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
           <div>
             <code style="font-size:12px;font-weight:700;color:#1D4ED8;">${escapeHtml(inv.code)}</code>
@@ -6626,101 +7255,238 @@ function proceedToPairsScreen() {
           </div>
         </div>
       `;
-      }).join('');
-    } catch (err) {
-      console.warn('[COMMUNITY] Failed to load invites:', err);
-      if (err?.status === 403) wrap.style.display = 'none';
+    }).join('');
+  } catch (err) {
+    console.warn('[COMMUNITY] Failed to load invites:', err);
+    if (err?.status === 403) wrap.style.display = 'none';
+  }
+}
+
+export async function revokeCommunityInviteAction(inviteId) {
+  if (!confirm('Are you sure you want to revoke this invitation code?')) return;
+  try {
+    await api.revokeCommunityInvite(inviteId);
+    toast('Invitation code revoked.');
+    await loadCommunityInvites();
+  } catch (err) {
+    toast(`Failed to revoke invitation: ${err.message || 'Error'}`, true);
+  }
+}
+
+export async function loadAdminNotifications() {
+  const role = getCurrentUserRole();
+  if (role !== 'community_admin') return null;
+  const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || localStorage.getItem('clinic_community_id') || null;
+  try {
+    const notif = await api.getCommunityNotifications(commId);
+    state.adminNotifications = notif;
+    if ($('header-notif-count') && notif && typeof notif.unread_count === 'number') {
+      $('header-notif-count').textContent = notif.unread_count;
     }
+    if ($('pulse-attention-dot') && notif) {
+      $('pulse-attention-dot').style.display = notif.unread_count > 0 ? 'inline-block' : 'none';
+    }
+    return notif;
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function openNotificationsModal() {
+  const role = getCurrentUserRole();
+  if (role !== 'community_admin') {
+    go('records');
+    return;
+  }
+  const modal = $('admin-notifications-modal');
+  const body = $('admin-notifications-body');
+  if (!modal || !body) {
+    go('records');
+    return;
+  }
+  modal.style.display = 'flex';
+  body.innerHTML = '<div style="text-align:center;padding:16px;color:#64748B;font-size:12.5px;">Loading alerts…</div>';
+  const notif = await loadAdminNotifications();
+  if (!notif) {
+    body.innerHTML = '<div style="text-align:center;padding:16px;color:#64748B;font-size:12.5px;">No notifications available right now.</div>';
+    return;
   }
 
-  export async function revokeCommunityInviteAction(inviteId) {
-    if (!confirm('Are you sure you want to revoke this invitation code?')) return;
-    try {
-      await api.revokeCommunityInvite(inviteId);
-      toast('Invitation code revoked.');
-      await loadCommunityInvites();
-    } catch (err) {
-      toast(`Failed to revoke invitation: ${err.message || 'Error'}`, true);
-    }
-  }
-
-  export async function loadTeamMembers() {
-    const listEl = $('team-members-list');
-    const countEl = $('team-members-count');
-    if (!listEl) return;
-
-    listEl.innerHTML = `<div style="text-align:center;padding:12px;color:#64748B;font-size:12.5px;">Loading team roster...</div>`;
-
-    try {
-      const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
-      const res = await api.getCommunityMembers(commId);
-      const members = (res && res.members) ? res.members : [];
-      if (countEl) countEl.textContent = members.length;
-
-      if (members.length === 0) {
-        listEl.innerHTML = `<p style="text-align:center;padding:12px;color:#64748B;font-size:12px;">No other doctors or staff found in this workspace.</p>`;
-        return;
-      }
-
-      listEl.innerHTML = members.map(m => {
-        const isCurrent = state.doctorProfile && (m.id === state.doctorProfile.id || m.email === state.doctorProfile.email);
-        const roleLabel = (m.community_role === 'community_admin') ? 'Community Admin' : 'Worker';
-        const roleBg = (m.community_role === 'community_admin') ? '#FEE2E2;color:#991B1B' : '#E0E7FF;color:#3730A3';
-        const initial = (m.full_name || 'U').replace(/^Dr\.?\s*/i, '').charAt(0) || 'U';
-
-        return `
-        <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid #E2E8F0;border-radius:12px;background:#ffffff;">
-          <div style="display:flex;align-items:center;gap:10px;">
-            <div style="width:36px;height:36px;border-radius:50%;background:#F1F5F9;display:flex;align-items:center;justify-content:center;font-weight:700;color:#0F172A;font-size:14px;">
-              ${escapeHtml(initial.toUpperCase())}
-            </div>
-            <div>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <b style="font-size:13.5px;color:#0F172A;">${escapeHtml(m.full_name || m.email)}</b>
-                ${isCurrent ? '<span style="font-size:10px;background:#E2E8F0;padding:1px 5px;border-radius:4px;color:#475569;">You</span>' : ''}
+  const parts = [];
+  if ((notif.pending_memberships || []).length > 0) {
+    parts.push(`
+        <div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:12px;padding:10px 12px;">
+          <b style="font-size:12.5px;color:#92400E;display:block;margin-bottom:6px;">⏳ Pending Membership Requests (${notif.pending_memberships_count})</b>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${notif.pending_memberships.map(m => `
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;background:#fff;padding:6px 8px;border-radius:8px;">
+                <span>User <code>${escapeHtml(String(m.user_id || '').slice(0, 12))}</code> · ${escapeHtml(m.role_id || 'worker')}</span>
+                <button class="btn" style="width:auto;padding:3px 10px;font-size:11px;" onclick="window.app.closeNotificationsModal();window.app.openTeamManagementModal();">Review</button>
               </div>
-              <div style="font-size:11.5px;color:#64748B;">
-                ${escapeHtml(m.email || '')} ${m.specialization ? `• ${escapeHtml(m.specialization)}` : ''}
-              </div>
-            </div>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span class="tag" style="background:${roleBg};font-size:10.5px;font-weight:700;border:none;">
-              ${roleLabel}
-            </span>
-            ${!isCurrent ? `
-              <button class="btn ghost" style="width:auto;padding:3px 8px;font-size:11px;color:#DC2626;border:1px solid #FCA5A5;border-radius:6px;" onclick="window.app.revokeTeamMember('${escapeHtml(m.id)}')">
-                Revoke
-              </button>
-            ` : ''}
+            `).join('')}
           </div>
         </div>
-      `;
-      }).join('');
-    } catch (err) {
-      listEl.innerHTML = `<p style="text-align:center;padding:10px;color:#DC2626;font-size:12px;">Failed to load members: ${escapeHtml(err.message || 'Error')}</p>`;
-    }
+      `);
   }
 
-  export async function sendTeamInvite() {
-    const emailInput = $('team-invite-email');
-    const roleSelect = $('team-invite-role');
-    const email = emailInput ? emailInput.value.trim() : '';
-    const role = roleSelect ? roleSelect.value : 'doctor';
-    const box = $('team-invite-created-box');
+  if ((notif.quality_alerts || []).length > 0) {
+    parts.push(`
+        <div style="background:#FEF2F2;border:1px solid #FECACA;border-radius:12px;padding:10px 12px;">
+          <b style="font-size:12.5px;color:#991B1B;display:block;margin-bottom:6px;">⚠️ Blurry / Quality-Bypassed Scans (${notif.quality_alerts_count})</b>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${notif.quality_alerts.slice(0, 5).map(q => `
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;background:#fff;padding:6px 8px;border-radius:8px;">
+                <span><b>${escapeHtml(q.person_name)}</b> · by ${escapeHtml(String(q.scanned_by).slice(0, 18))}</span>
+                <button class="btn ghost" style="width:auto;padding:3px 8px;font-size:11px;" onclick="window.app.closeNotificationsModal();window.app.openReview('${escapeHtml(q.record_id)}');">Inspect</button>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `);
+  }
 
+  parts.push(`
+      <div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;">
+        <div>
+          <b style="font-size:12.5px;color:#1E40AF;">⏳ Pending Admin Review</b>
+          <div style="font-size:11.5px;color:#3B82F6;">${notif.needs_review_count || 0} record(s) awaiting verification</div>
+        </div>
+        <button class="btn" style="width:auto;padding:5px 12px;font-size:11.5px;" onclick="window.app.closeNotificationsModal();window.app.go('records');">View</button>
+      </div>
+    `);
+  body.innerHTML = parts.join('');
+}
+
+export function closeNotificationsModal() {
+  const modal = $('admin-notifications-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+export async function loadWorkerActivity() {
+  const wrap = $('team-worker-activity-wrap');
+  const listEl = $('team-worker-activity-list');
+  if (!wrap || !listEl) return;
+  const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+  if (!commId) {
+    wrap.style.display = 'none';
+    return;
+  }
+  try {
+    const res = await api.getWorkerActivity(commId);
+    const workers = (res && res.workers) ? res.workers : [];
+    if (workers.length === 0) {
+      listEl.innerHTML = '<div style="text-align:center;padding:10px;color:#64748B;font-size:12px;background:#F8FAFC;border-radius:10px;">No scanning activity recorded yet.</div>';
+      return;
+    }
+    listEl.innerHTML = workers.map(w => {
+      const lastStr = w.last_scan_at ? w.last_scan_at.slice(0, 16).replace('T', ' ') : 'No scans yet';
+      const roleBadge = w.role === 'community_admin' ? 'Admin' : 'Worker';
+      return `
+          <div style="background:#fff;border:1px solid #E2E8F0;border-radius:10px;padding:9px 12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:3px;">
+              <b style="font-size:12.5px;color:#0F172A;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(w.full_name)} <small style="color:#64748B;font-weight:600;">(${roleBadge})</small></b>
+              <small style="font-size:10.5px;color:#64748B;white-space:nowrap;flex-shrink:0;">${escapeHtml(lastStr)}</small>
+            </div>
+            <small style="font-size:11px;color:#64748B;display:block;">Today: <b>${w.scans_today}</b> · Total: <b>${w.total_scans}</b> · To Check: <b>${w.needs_review_count}</b> · Bypassed: <b>${w.quality_bypassed_count}</b></small>
+          </div>
+        `;
+    }).join('');
+  } catch (err) {
+    console.warn('[COMMUNITY] Failed to load worker activity:', err);
+    if (err?.status === 403) wrap.style.display = 'none';
+  }
+}
+
+export async function loadTeamMembers() {
+  const listEl = $('team-members-list');
+  const countEl = $('team-members-count');
+  if (!listEl) return;
+
+  listEl.innerHTML = `<div style="text-align:center;padding:14px;color:#64748B;font-size:12.5px;">Loading team…</div>`;
+
+  try {
     const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+    const [memRes, actRes] = await Promise.all([
+      api.getCommunityMembers(commId).catch(() => ({ members: [] })),
+      api.getWorkerActivity(commId).catch(() => ({ workers: [] }))
+    ]);
+    const members = (memRes && memRes.members) ? memRes.members : [];
+    const activityByKey = new Map();
+    ((actRes && actRes.workers) || []).forEach(w => {
+      if (w.user_id) activityByKey.set(String(w.user_id).toLowerCase(), w);
+      if (w.full_name) activityByKey.set(String(w.full_name).toLowerCase(), w);
+    });
 
-    try {
-      const res = await api.createCommunityInvite({
-        community_id: commId,
-        role: role,
-        email: email || undefined
-      });
-      const invCode = res.invite_code || res.invitation?.code || res.invite?.code || 'INV-CODE';
-      if (box) {
-        box.style.display = 'block';
-        box.innerHTML = `
+    if (countEl) countEl.textContent = members.length;
+
+    if (members.length === 0) {
+      listEl.innerHTML = `<div style="text-align:center;padding:16px;color:#64748B;font-size:12.5px;">No team members or field workers joined yet. Share a Camp Code above!</div>`;
+      return;
+    }
+
+    listEl.innerHTML = members.map(m => {
+      const isCurrent = state.doctorProfile && (m.id === state.doctorProfile.id || (m.email && m.email === state.doctorProfile.email));
+      const isMemberAdmin = m.community_role === 'community_admin';
+      const roleLabel = isMemberAdmin ? 'Admin' : 'Worker';
+      const roleBg = isMemberAdmin ? '#FDF2F8;color:#BE185D' : '#ECFEFF;color:#0E7490';
+      const initial = (m.full_name || 'U').replace(/^Dr\.?\s*/i, '').charAt(0) || 'U';
+      const act = activityByKey.get(String(m.auth_id || m.id || '').toLowerCase()) || activityByKey.get(String(m.full_name || '').toLowerCase());
+      const scanStat = act ? `${act.total_scans || 0} scans (${act.scans_today || 0} today)` : '';
+
+      const subParts = [];
+      if (m.camp_name) {
+        subParts.push(`Camp: ${escapeHtml(m.camp_name)}${m.camp_code ? ` (${escapeHtml(m.camp_code)})` : ''}`);
+      } else if (m.email && !String(m.email).endsWith('@worker.camp')) {
+        subParts.push(escapeHtml(m.email));
+      } else if (m.specialization) {
+        subParts.push(escapeHtml(m.specialization));
+      }
+      if (scanStat) subParts.push(scanStat);
+
+      return `
+        <div class="ios-row" style="cursor:default;padding:12px 14px;gap:10px;">
+          <div style="width:36px;height:36px;border-radius:50%;background:${isMemberAdmin ? '#FDF2F8' : '#F1F5F9'};color:${isMemberAdmin ? '#D81B60' : '#0F172A'};display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;flex-shrink:0;">
+            ${escapeHtml(initial.toUpperCase())}
+          </div>
+          <div class="ios-row-body">
+            <span class="ios-row-title">${escapeHtml(m.full_name || m.email || 'Member')}${isCurrent ? ' <span style="font-size:10.5px;color:#64748B;font-weight:500;">(You)</span>' : ''}</span>
+            <span class="ios-row-sub">${subParts.join(' · ') || roleLabel}</span>
+          </div>
+          <span style="background:${roleBg};font-size:10.5px;font-weight:700;padding:3px 9px;border-radius:99px;flex-shrink:0;">
+            ${roleLabel}
+          </span>
+          ${!isCurrent ? `
+            <button type="button" class="ios-chip-btn danger" style="padding:4px 9px;font-size:11px;" onclick="window.app.revokeTeamMember('${escapeHtml(m.id)}')">
+              Remove
+            </button>
+          ` : ''}
+        </div>
+      `;
+    }).join('');
+  } catch (err) {
+    listEl.innerHTML = `<div style="text-align:center;padding:14px;color:#DC2626;font-size:12px;">Failed to load team: ${escapeHtml(err.message || 'Error')}</div>`;
+  }
+}
+
+export async function sendTeamInvite() {
+  const emailInput = $('team-invite-email');
+  const roleSelect = $('team-invite-role');
+  const email = emailInput ? emailInput.value.trim() : '';
+  const role = roleSelect ? roleSelect.value : 'doctor';
+  const box = $('team-invite-created-box');
+
+  const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+
+  try {
+    const res = await api.createCommunityInvite({
+      community_id: commId,
+      role: role,
+      email: email || undefined
+    });
+    const invCode = res.invite_code || res.invitation?.code || res.invite?.code || 'INV-CODE';
+    if (box) {
+      box.style.display = 'block';
+      box.innerHTML = `
         <b>✅ Invite Generated!</b>
         <div style="margin-top:4px;">Share this secure invitation code${email ? ` with <code>${escapeHtml(email)}</code>` : ''}:</div>
         <div style="font-size:15px;font-weight:800;letter-spacing:1px;font-family:monospace;margin:6px 0;color:#1D4ED8;word-break:break-all;">
@@ -6728,799 +7494,911 @@ function proceedToPairsScreen() {
         </div>
         <small style="color:#64748B;">128-bit cryptographically secure code · Valid for 72 hours.</small>
       `;
-      }
-      toast(`Invite code created!`);
-      if (emailInput) emailInput.value = '';
-      await loadCommunityInvites();
-    } catch (err) {
-      toast('Failed to generate invite: ' + (err.message || 'Error'), true);
     }
+    toast(`Invite code created!`);
+    if (emailInput) emailInput.value = '';
+    await loadCommunityInvites();
+  } catch (err) {
+    toast('Failed to generate invite: ' + (err.message || 'Error'), true);
+  }
+}
+
+export async function rotateTeamWorkspaceCode() {
+  if (!confirm('Are you sure you want to rotate the workspace join code? Prior camp codes will no longer admit new attendees.')) {
+    return;
   }
 
-  export async function rotateTeamWorkspaceCode() {
-    if (!confirm('Are you sure you want to rotate the workspace join code? Prior camp codes will no longer admit new attendees.')) {
-      return;
+  try {
+    const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+    const res = await api.rotateCommunityCode(commId);
+    const newCode = res.community?.code || res.community_code || res.new_code;
+    if (newCode) {
+      if ($('team-modal-active-code')) $('team-modal-active-code').textContent = newCode;
+      if ($('settings-hub-code-sub')) $('settings-hub-code-sub').textContent = `Community Code: ${newCode}`;
+      if ($('comm-active-code')) $('comm-active-code').textContent = newCode;
+      localStorage.setItem('clinic_community_code', newCode);
+      if (state.doctorProfile) state.doctorProfile.community_code = newCode;
     }
+    toast('Workspace Join Code rotated successfully! 🔄');
+  } catch (err) {
+    toast('Failed to rotate code: ' + (err.message || 'Error'), true);
+  }
+}
 
-    try {
-      const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
-      const res = await api.rotateCommunityCode(commId);
-      const newCode = res.community_code || res.new_code;
-      if (newCode) {
-        if ($('team-modal-active-code')) $('team-modal-active-code').textContent = newCode;
-        if ($('settings-hub-code-sub')) $('settings-hub-code-sub').textContent = `Camp Code: ${newCode}`;
-        if (state.doctorProfile) state.doctorProfile.community_code = newCode;
-      }
-      toast('Workspace Join Code rotated successfully! 🔄');
-    } catch (err) {
-      toast('Failed to rotate code: ' + (err.message || 'Error'), true);
-    }
+export async function revokeTeamMember(doctorId) {
+  if (!doctorId) return;
+  if (!confirm('Revoke access for this team member? They will be removed from this workspace.')) {
+    return;
   }
 
-  export async function revokeTeamMember(doctorId) {
-    if (!doctorId) return;
-    if (!confirm('Revoke access for this physician/staff member? They will be removed from this workspace.')) {
-      return;
-    }
+  try {
+    const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
+    await api.revokeCommunityMember(commId, doctorId);
+    toast('Member access revoked.');
+    await loadTeamMembers();
+  } catch (err) {
+    toast('Failed to revoke access: ' + (err.message || 'Error'), true);
+  }
+}
 
-    try {
-      const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || state.doctorProfile?.community_id;
-      await api.revokeCommunityMember(commId, doctorId);
-      toast('Physician access revoked.');
-      await loadTeamMembers();
-    } catch (err) {
-      toast('Failed to revoke access: ' + (err.message || 'Error'), true);
-    }
+// ==========================================================================
+// Signature Pad Controller & Camp Analytics
+// ==========================================================================
+
+let signatureCanvas = null;
+let signatureCtx = null;
+let isDrawingSignature = false;
+
+export function initSignaturePad() {
+  const canvas = $('doctor-sig-canvas');
+  if (!canvas) return;
+  signatureCanvas = canvas;
+  signatureCtx = canvas.getContext('2d');
+
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = rect.width || 340;
+  canvas.height = rect.height || 120;
+
+  signatureCtx.lineWidth = 2.5;
+  signatureCtx.lineCap = 'round';
+  signatureCtx.lineJoin = 'round';
+  signatureCtx.strokeStyle = '#D81B60';
+
+  function getPos(e) {
+    const cRect = canvas.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: (clientX - cRect.left) * (canvas.width / cRect.width),
+      y: (clientY - cRect.top) * (canvas.height / cRect.height)
+    };
   }
 
-  // ==========================================================================
-  // Signature Pad Controller & Camp Analytics
-  // ==========================================================================
-
-  let signatureCanvas = null;
-  let signatureCtx = null;
-  let isDrawingSignature = false;
-
-  export function initSignaturePad() {
-    const canvas = $('doctor-sig-canvas');
-    if (!canvas) return;
-    signatureCanvas = canvas;
-    signatureCtx = canvas.getContext('2d');
-
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width || 340;
-    canvas.height = rect.height || 120;
-
-    signatureCtx.lineWidth = 2.5;
-    signatureCtx.lineCap = 'round';
-    signatureCtx.lineJoin = 'round';
-    signatureCtx.strokeStyle = '#D81B60';
-
-    function getPos(e) {
-      const cRect = canvas.getBoundingClientRect();
-      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-      const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-      return {
-        x: (clientX - cRect.left) * (canvas.width / cRect.width),
-        y: (clientY - cRect.top) * (canvas.height / cRect.height)
-      };
-    }
-
-    function startDraw(e) {
-      e.preventDefault();
-      isDrawingSignature = true;
-      const pos = getPos(e);
-      signatureCtx.beginPath();
-      signatureCtx.moveTo(pos.x, pos.y);
-    }
-
-    function draw(e) {
-      if (!isDrawingSignature) return;
-      e.preventDefault();
-      const pos = getPos(e);
-      signatureCtx.lineTo(pos.x, pos.y);
-      signatureCtx.stroke();
-    }
-
-    function stopDraw(e) {
-      if (!isDrawingSignature) return;
-      e.preventDefault();
-      isDrawingSignature = false;
-      signatureCtx.closePath();
-      if ($('rev-doc-sign')) {
-        $('rev-doc-sign').value = `Digitally Signed by ${state.doctorName || 'Attending Physician'}`;
-      }
-    }
-
-    canvas.addEventListener('mousedown', startDraw);
-    canvas.addEventListener('mousemove', draw);
-    window.addEventListener('mouseup', stopDraw);
-
-    canvas.addEventListener('touchstart', startDraw, { passive: false });
-    canvas.addEventListener('touchmove', draw, { passive: false });
-    window.addEventListener('touchend', stopDraw, { passive: false });
+  function startDraw(e) {
+    e.preventDefault();
+    isDrawingSignature = true;
+    const pos = getPos(e);
+    signatureCtx.beginPath();
+    signatureCtx.moveTo(pos.x, pos.y);
   }
 
-  export function clearSignature() {
-    if (!signatureCanvas || !signatureCtx) {
-      signatureCanvas = $('doctor-sig-canvas');
-      if (signatureCanvas) signatureCtx = signatureCanvas.getContext('2d');
-    }
-    if (signatureCanvas && signatureCtx) {
-      signatureCtx.clearRect(0, 0, signatureCanvas.width, signatureCanvas.height);
-    }
+  function draw(e) {
+    if (!isDrawingSignature) return;
+    e.preventDefault();
+    const pos = getPos(e);
+    signatureCtx.lineTo(pos.x, pos.y);
+    signatureCtx.stroke();
+  }
+
+  function stopDraw(e) {
+    if (!isDrawingSignature) return;
+    e.preventDefault();
+    isDrawingSignature = false;
+    signatureCtx.closePath();
     if ($('rev-doc-sign')) {
-      $('rev-doc-sign').value = 'Not Signed';
+      $('rev-doc-sign').value = `Digitally Signed by ${state.doctorName || 'Camp Admin'}`;
     }
   }
 
-  export async function renderAnalytics() {
+  canvas.addEventListener('mousedown', startDraw);
+  canvas.addEventListener('mousemove', draw);
+  window.addEventListener('mouseup', stopDraw);
+
+  canvas.addEventListener('touchstart', startDraw, { passive: false });
+  canvas.addEventListener('touchmove', draw, { passive: false });
+  window.addEventListener('touchend', stopDraw, { passive: false });
+}
+
+export function clearSignature() {
+  if (!signatureCanvas || !signatureCtx) {
+    signatureCanvas = $('doctor-sig-canvas');
+    if (signatureCanvas) signatureCtx = signatureCanvas.getContext('2d');
+  }
+  if (signatureCanvas && signatureCtx) {
+    signatureCtx.clearRect(0, 0, signatureCanvas.width, signatureCanvas.height);
+  }
+  if ($('rev-doc-sign')) {
+    $('rev-doc-sign').value = 'Not Signed';
+  }
+}
+
+export async function renderAnalytics() {
+  // Guard: Don't render analytics without authentication or for Field Workers
+  const authToken = localStorage.getItem('auth_token');
+  if (!authToken) {
+    console.warn('[renderAnalytics] No auth token found, redirecting to landing');
+    go('landing');
+    return;
+  }
+  if (getCurrentUserRole() === 'worker') {
+    go('home', true);
+    return;
+  }
+
+  try {
+    // Populate Camp Filter Select dropdown cleanly every time Analytics opens
+    const select = $('analytics-camp-select');
+    if (select) {
+      const prevVal = state.analyticsCampId !== undefined ? state.analyticsCampId : (state.selectedCampId || '');
+      const camps = await api.getCamps().catch(() => []);
+      select.innerHTML = '<option value="">All Outreach Camps</option>';
+      camps.forEach(c => {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        const cnt = c.total_scanned ?? 0;
+        opt.textContent = c.name ? `${c.name} (${cnt})` : `Camp ${c.id.slice(-6)} (${cnt})`;
+        select.appendChild(opt);
+      });
+      if (prevVal && camps.some(c => c.id === prevVal)) {
+        select.value = prevVal;
+      } else {
+        select.value = '';
+      }
+    }
+
+    const selectedCampId = select ? select.value : (state.analyticsCampId ?? state.selectedCampId);
+    const data = await api.getCampAnalytics(selectedCampId || null);
+    if (!data) return;
+
+    const total = data.total_patients || 0;
+    if ($('analytics-total-kpi')) $('analytics-total-kpi').textContent = String(total);
+    if ($('analytics-reviewed-kpi')) $('analytics-reviewed-kpi').textContent = String(data.reviewed || 0);
+    if ($('analytics-pending-kpi')) $('analytics-pending-kpi').textContent = String(data.needs_review || 0);
+    if ($('analytics-patient-count')) {
+      $('analytics-patient-count').textContent = `${total} Patient${total === 1 ? '' : 's'}`;
+    }
+    if ($('analytics-empty-banner')) {
+      $('analytics-empty-banner').style.display = total === 0 ? 'block' : 'none';
+    }
+
+    // Dynamic Blood Pressure Triage Percentages (zero fake fallbacks)
+    const bpNorm = total > 0 ? Math.round(data.bp_normal_pct ?? 0) : 0;
+    const bpPre = total > 0 ? Math.round(data.bp_prehypertension_pct ?? 0) : 0;
+    const bpHtn = total > 0 ? Math.round(data.bp_hypertension_pct ?? 0) : 0;
+
+    if ($('analytics-bp-normal-pct')) $('analytics-bp-normal-pct').textContent = `${bpNorm}%`;
+    if ($('analytics-bp-normal-bar')) $('analytics-bp-normal-bar').style.width = `${bpNorm}%`;
+
+    if ($('analytics-bp-prehtn-pct')) $('analytics-bp-prehtn-pct').textContent = `${bpPre}%`;
+    if ($('analytics-bp-prehtn-bar')) $('analytics-bp-prehtn-bar').style.width = `${bpPre}%`;
+
+    if ($('analytics-bp-htn-pct')) $('analytics-bp-htn-pct').textContent = `${bpHtn}%`;
+    if ($('analytics-bp-htn-bar')) $('analytics-bp-htn-bar').style.width = `${bpHtn}%`;
+
+    // BMI Staging (zero fake fallbacks)
+    const bmiUnder = total > 0 ? Math.round(data.bmi_underweight_pct ?? 0) : 0;
+    const bmiNorm = total > 0 ? Math.round(data.bmi_normal_pct ?? 0) : 0;
+    const bmiOver = total > 0 ? Math.round(data.bmi_overweight_pct ?? 0) : 0;
+
+    if ($('analytics-bmi-under-pct')) $('analytics-bmi-under-pct').textContent = `${bmiUnder}%`;
+    if ($('analytics-bmi-under-bar')) $('analytics-bmi-under-bar').style.width = `${bmiUnder}%`;
+
+    if ($('analytics-bmi-normal-pct')) $('analytics-bmi-normal-pct').textContent = `${bmiNorm}%`;
+    if ($('analytics-bmi-normal-bar')) $('analytics-bmi-normal-bar').style.width = `${bmiNorm}%`;
+
+    if ($('analytics-bmi-over-pct')) $('analytics-bmi-over-pct').textContent = `${bmiOver}%`;
+    if ($('analytics-bmi-over-bar')) $('analytics-bmi-over-bar').style.width = `${bmiOver}%`;
+
+    // Dental, Vision, ATR & Pallor prevalence
+    const dentalPct = total > 0 ? Math.round(data.dental_caries_pct ?? 0) : 0;
+    const visionPct = total > 0 ? Math.round(data.vision_deficit_pct ?? 0) : 0;
+    const atrPct = total > 0 ? Math.round(data.atr_flagged_pct ?? 0) : 0;
+    const pallorCount = data.pallor_indicators?.pallor_positive || 0;
+    const pallorPct = total > 0 ? Math.round(data.pallor_positive_pct ?? ((pallorCount / total) * 100)) : 0;
+    if ($('analytics-dental-pct')) $('analytics-dental-pct').textContent = `${dentalPct}%`;
+    if ($('analytics-vision-pct')) $('analytics-vision-pct').textContent = `${visionPct}%`;
+    if ($('analytics-atr-pct')) $('analytics-atr-pct').textContent = `${atrPct}%`;
+    if ($('analytics-atr-sub')) {
+      const recCnt = data.atr_recorded_count || 0;
+      const flgCnt = data.atr_flagged_count || 0;
+      $('analytics-atr-sub').textContent = recCnt > 0 ? `${flgCnt}/${recCnt} flagged` : 'Scoliosis Flag';
+    }
+    if ($('analytics-pallor-pct')) $('analytics-pallor-pct').textContent = `${pallorPct}%`;
+    if ($('analytics-pallor-sub')) $('analytics-pallor-sub').textContent = `${pallorCount} of ${total} screened`;
+
+    // Demographics & Age Mix
+    if ($('analytics-avg-age')) {
+      $('analytics-avg-age').textContent = data.avg_age > 0 ? `Avg Age: ${data.avg_age} yrs` : 'Avg Age: --';
+    }
+    const demoBox = $('analytics-demographics-chips');
+    if (demoBox) {
+      const gDist = data.gender_distribution || {};
+      const aDist = data.age_distribution || {};
+      const chips = [
+        ...Object.entries(gDist).filter(([, v]) => v > 0).map(([k, v]) => `<span class="tag" style="background:#F1F5F9;color:#0F172A;font-size:11px;">${escapeHtml(k)}: <b>${v}</b></span>`),
+        ...Object.entries(aDist).filter(([, v]) => v > 0).map(([k, v]) => `<span class="tag" style="background:#EEF2FF;color:#3730A3;font-size:11px;">Age ${escapeHtml(k)}: <b>${v}</b></span>`)
+      ];
+      demoBox.innerHTML = chips.length > 0 ? chips.join('') : '<span>No demographic data yet.</span>';
+    }
+
+    // Daily Intake Volume
+    const dailyBox = $('analytics-daily-volume');
+    if (dailyBox) {
+      const dv = Array.isArray(data.daily_volume) ? data.daily_volume.slice(-6) : [];
+      dailyBox.innerHTML = dv.length > 0
+        ? dv.map(d => `<span class="tag" style="background:#ECFDF5;color:#065F46;font-size:11px;">${escapeHtml(d.date)}: <b>${d.count}</b></span>`).join('')
+        : '<span>No daily volume recorded yet.</span>';
+    }
+
+    // Referral breakdown chips
+    const refBox = $('analytics-referrals-summary');
+    if (refBox) {
+      const rb = data.referral_breakdown || {};
+      const entries = Object.entries(rb).filter(([k, v]) => v > 0 && k !== 'No Referral Required');
+      if (entries.length === 0) {
+        refBox.innerHTML = '<span>No specialty referrals recorded yet.</span>';
+      } else {
+        refBox.innerHTML = entries
+          .map(([k, v]) => `<span class="tag" style="background:#EFF6FF;color:#1E40AF;font-size:11px;">${escapeHtml(k)}: <b>${v}</b></span>`)
+          .join('');
+      }
+    }
+  } catch (err) {
+    console.warn('[Analytics] Error rendering camp statistics:', err);
+  }
+}
+
+export async function onAnalyticsCampChanged() {
+  const select = $('analytics-camp-select');
+  state.analyticsCampId = select ? select.value : '';
+  await renderAnalytics();
+}
+
+export async function eraseActiveRecord() {
+  if (!state.activeRecord) return;
+  const pName = state.activeRecord.person_name || 'this patient';
+  if (!confirm(`Permanently erase clinical intake record for "${pName}"? Under the DPDP Act, all patient data and associated document images will be permanently erased.`)) {
+    return;
+  }
+  try {
+    await api.eraseRecord(state.activeRecord.id);
+    toast('Patient data erased in compliance with DPDP Act.');
+    await renderHome();
+    go('home');
+  } catch (err) {
+    toast('Error erasing record: ' + err.message, true);
+  }
+}
+
+export async function syncSupabaseCloud() {
+  toast('Syncing records to Supabase Cloud…');
+  const t0 = performance.now();
+  try {
+    const res = await api.syncSupabase();
+    const s = (res && res.synced) || {};
+    const cCount = s.camps ?? 0;
+    const rCount = s.records ?? 0;
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
+    toast(`Synced ${cCount} camp(s) and ${rCount} record(s) in ${elapsedSec}s!`);
+  } catch (err) {
+    toast(err?.data?.error || err.message || 'Supabase sync failed.', true);
+  }
+}
+
+// ==========================================================================
+// Utilities
+// ==========================================================================
+
+function escapeHtml(str) {
+  if (!str) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function formatRelativeTime(isoString) {
+  if (!isoString) return 'recently';
+  try {
+    const date = new Date(isoString);
+    const now = new Date();
+    const diffSec = Math.floor((now - date) / 1000);
+    if (diffSec < 60) return 'just now';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return `${Math.floor(diffSec / 86400)}d ago`;
+  } catch {
+    return 'recently';
+  }
+}
+
+// ── Phase 4: Offline Queue Badge & Status helpers ────────────────────────
+function _updateOfflineBadge(count) {
+  // Update the floating offline banner badge
+  const badge = document.getElementById('offline-queue-badge');
+  if (badge) badge.textContent = count > 0 ? `${count} pending` : '';
+  // Also update any persistent icon in the header if present
+  const headerBadge = document.getElementById('header-offline-badge');
+  if (headerBadge) {
+    headerBadge.textContent = count > 0 ? String(count) : '';
+    headerBadge.style.display = count > 0 ? 'inline-flex' : 'none';
+  }
+}
+
+function showOfflineQueueStatus() {
+  offlineQueue.length().then((n) => {
+    if (n === 0) {
+      toast('✅ Offline queue is empty — all scans uploaded.');
+    } else {
+      toast(`📵 ${n} scan(s) encrypted in offline queue. Will auto-sync on network restore.`);
+    }
+  });
+}
+
+async function onRealtimeCampUpdate(event) {
+  if (!event) return;
+  const currentCampId = state.selectedCampId;
+  if (!currentCampId || event.camp_id === currentCampId) {
     try {
-      // Populate Camp Filter Select dropdown
-      const select = $('analytics-camp-select');
-      if (select && select.options.length <= 1) {
-        const camps = await api.getCamps().catch(() => []);
-        camps.forEach(c => {
-          const opt = document.createElement('option');
-          opt.value = c.id;
-          opt.textContent = c.name ? `${c.name} (${c.location || 'Outreach'})` : `Camp ${c.id.slice(-6)}`;
-          select.appendChild(opt);
-        });
-        if (state.selectedCampId) {
-          select.value = state.selectedCampId;
+      const [campsRes, statsRes] = await Promise.all([
+        api.getCamps().catch(() => []),
+        api.getStats().catch(() => null)
+      ]);
+      if (Array.isArray(campsRes)) {
+        state.camps = campsRes;
+        renderCampsList();
+        const activeCamp = state.camps.find(c => c.id === currentCampId) || state.camps[0];
+        if (activeCamp) {
+          const toCheckBadge = $('bento-tocheck-badge');
+          if (toCheckBadge) toCheckBadge.textContent = `${activeCamp.to_check || 0} to check`;
         }
       }
-
-      const selectedCampId = select ? select.value : state.selectedCampId;
-      const data = await api.getCampAnalytics(selectedCampId || null);
-      if (!data) return;
-
-      const total = data.total_patients || 0;
-      if ($('analytics-patient-count')) {
-        $('analytics-patient-count').textContent = `${total} Patient${total === 1 ? '' : 's'}`;
+      if (statsRes) {
+        state.stats = statsRes;
+        if ($('kpi-scanned')) $('kpi-scanned').textContent = statsRes.total_scanned ?? 0;
+        if ($('kpi-tocheck')) $('kpi-tocheck').textContent = statsRes.to_check ?? 0;
+        if ($('kpi-verified')) $('kpi-verified').textContent = statsRes.reviewed ?? 0;
+        if ($('header-notif-count')) $('header-notif-count').textContent = statsRes.to_check ?? 0;
       }
-
-      // Dynamic Blood Pressure Triage Percentages
-      let bpNorm = 0, bpPre = 0, bpHtn = 0;
-      if (total > 0 && data.bp_classification) {
-        const normCount = data.bp_classification['Normal (<120/80)'] || 0;
-        const preCount = data.bp_classification['Elevated (120-129/<80)'] || 0;
-        const htnCount = (data.bp_classification['Stage 1 (130-139/80-89)'] || 0) + (data.bp_classification['Stage 2 (>=140/>=90)'] || 0);
-        bpNorm = Math.round((normCount / total) * 100);
-        bpPre = Math.round((preCount / total) * 100);
-        bpHtn = Math.round((htnCount / total) * 100);
-      } else {
-        bpNorm = Math.round(data.bp_normal_pct ?? 62);
-        bpPre = Math.round(data.bp_prehypertension_pct ?? 24);
-        bpHtn = Math.round(data.bp_hypertension_pct ?? 14);
-      }
-
-      if ($('analytics-bp-normal-pct')) $('analytics-bp-normal-pct').textContent = `${bpNorm}%`;
-      if ($('analytics-bp-normal-bar')) $('analytics-bp-normal-bar').style.width = `${bpNorm}%`;
-
-      if ($('analytics-bp-prehtn-pct')) $('analytics-bp-prehtn-pct').textContent = `${bpPre}%`;
-      if ($('analytics-bp-prehtn-bar')) $('analytics-bp-prehtn-bar').style.width = `${bpPre}%`;
-
-      if ($('analytics-bp-htn-pct')) $('analytics-bp-htn-pct').textContent = `${bpHtn}%`;
-      if ($('analytics-bp-htn-bar')) $('analytics-bp-htn-bar').style.width = `${bpHtn}%`;
-
-      // BMI Staging
-      const bmiUnder = Math.round(data.bmi_underweight_pct ?? 14);
-      const bmiNorm = Math.round(data.bmi_normal_pct ?? 58);
-      const bmiOver = Math.round(data.bmi_overweight_pct ?? 28);
-
-      if ($('analytics-bmi-under-pct')) $('analytics-bmi-under-pct').textContent = `${bmiUnder}%`;
-      if ($('analytics-bmi-under-bar')) $('analytics-bmi-under-bar').style.width = `${bmiUnder}%`;
-
-      if ($('analytics-bmi-normal-pct')) $('analytics-bmi-normal-pct').textContent = `${bmiNorm}%`;
-      if ($('analytics-bmi-normal-bar')) $('analytics-bmi-normal-bar').style.width = `${bmiNorm}%`;
-
-      if ($('analytics-bmi-over-pct')) $('analytics-bmi-over-pct').textContent = `${bmiOver}%`;
-      if ($('analytics-bmi-over-bar')) $('analytics-bmi-over-bar').style.width = `${bmiOver}%`;
-
-      // Dental & Vision screening prevalence
-      if (total > 0 && data.dental_screening) {
-        const cariesCount = data.dental_screening.caries_identified || 0;
-        const dentalPct = Math.round((cariesCount / total) * 100);
-        if ($('analytics-dental-pct')) $('analytics-dental-pct').textContent = `${dentalPct}%`;
-      } else {
-        if ($('analytics-dental-pct')) $('analytics-dental-pct').textContent = `${Math.round(data.dental_caries_pct ?? 34)}%`;
-      }
-
-      if (total > 0 && data.vision_screening) {
-        const deficitCount = (data.vision_screening.refraction_deficit || 0) + (data.vision_screening.cataract_suspect || 0);
-        const visionPct = Math.round((deficitCount / total) * 100);
-        if ($('analytics-vision-pct')) $('analytics-vision-pct').textContent = `${visionPct}%`;
-      } else {
-        if ($('analytics-vision-pct')) $('analytics-vision-pct').textContent = `${Math.round(data.vision_deficit_pct ?? 18)}%`;
-      }
-    } catch (err) {
-      console.warn('[Analytics] Error rendering camp statistics:', err);
-    }
-  }
-
-  export async function onAnalyticsCampChanged() {
-    await renderAnalytics();
-  }
-
-  export async function eraseActiveRecord() {
-    if (!state.activeRecord) return;
-    const pName = state.activeRecord.person_name || 'this patient';
-    if (!confirm(`Permanently erase clinical intake record for "${pName}"? Under the DPDP Act, all patient data and associated document images will be permanently erased.`)) {
-      return;
-    }
-    try {
-      await api.eraseRecord(state.activeRecord.id);
-      toast('Patient data erased in compliance with DPDP Act.');
-      await renderHome();
-      go('home');
-    } catch (err) {
-      toast('Error erasing record: ' + err.message, true);
-    }
-  }
-
-  export async function syncSupabaseCloud() {
-    toast('Syncing offline records to Supabase Cloud…');
-    try {
-      const res = await api.syncSupabase();
-      toast('Synced to Supabase Cloud successfully!');
-    } catch (err) {
-      toast(err.message || 'Supabase credentials not configured in backend/.env', true);
-    }
-  }
-
-  // ==========================================================================
-  // Utilities
-  // ==========================================================================
-
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
-  }
-
-  function formatRelativeTime(isoString) {
-    if (!isoString) return 'recently';
-    try {
-      const date = new Date(isoString);
-      const now = new Date();
-      const diffSec = Math.floor((now - date) / 1000);
-      if (diffSec < 60) return 'just now';
-      if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-      if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-      return `${Math.floor(diffSec / 86400)}d ago`;
-    } catch {
-      return 'recently';
-    }
-  }
-
-  // ── Phase 4: Offline Queue Badge & Status helpers ────────────────────────
-  function _updateOfflineBadge(count) {
-    // Update the floating offline banner badge
-    const badge = document.getElementById('offline-queue-badge');
-    if (badge) badge.textContent = count > 0 ? `${count} pending` : '';
-    // Also update any persistent icon in the header if present
-    const headerBadge = document.getElementById('header-offline-badge');
-    if (headerBadge) {
-      headerBadge.textContent = count > 0 ? String(count) : '';
-      headerBadge.style.display = count > 0 ? 'inline-flex' : 'none';
-    }
-  }
-
-  function showOfflineQueueStatus() {
-    offlineQueue.length().then((n) => {
-      if (n === 0) {
-        toast('✅ Offline queue is empty — all scans uploaded.');
-      } else {
-        toast(`📵 ${n} scan(s) encrypted in offline queue. Will auto-sync on network restore.`);
-      }
-    });
-  }
-
-  async function onRealtimeCampUpdate(event) {
-    if (!event) return;
-    const currentCampId = state.selectedCampId;
-    if (!currentCampId || event.camp_id === currentCampId) {
-    try {
-        const [campsRes, statsRes] = await Promise.all([
-          api.getCamps().catch(() => []),
-          api.getStats().catch(() => null)
-        ]);
-        if (Array.isArray(campsRes)) {
-          state.camps = campsRes;
-          renderCampsList();
-          const activeCamp = state.camps.find(c => c.id === currentCampId) || state.camps[0];
-          if (activeCamp) {
-            const toCheckBadge = $('bento-tocheck-badge');
-            if (toCheckBadge) toCheckBadge.textContent = `${activeCamp.to_check || 0} to check`;
-          }
+      if (state.currentScreen === 'records') {
+        const recordsRes = await api.getRecords(currentCampId, null).catch(() => []);
+        if (Array.isArray(recordsRes)) {
+          state.records = recordsRes;
+          filterRecords();
         }
-        if (statsRes) {
-          state.stats = statsRes;
-          if ($('kpi-scanned')) $('kpi-scanned').textContent = statsRes.total_scanned ?? 0;
-          if ($('kpi-tocheck')) $('kpi-tocheck').textContent = statsRes.to_check ?? 0;
-          if ($('kpi-verified')) $('kpi-verified').textContent = statsRes.reviewed ?? 0;
-          if ($('header-notif-count')) $('header-notif-count').textContent = statsRes.to_check ?? 0;
-        }
-        if (state.currentScreen === 'records') {
-          const recordsRes = await api.getRecords(currentCampId, null).catch(() => []);
-          if (Array.isArray(recordsRes)) {
-            state.records = recordsRes;
-            filterRecords();
-          }
-        }
-        const label = event.event_type === 'RECORD_APPROVED' 
-          ? 'Record reviewed' 
-          : (event.event_type === 'INTAKE_COMPLETED' ? 'New screening recorded' : 'Camp updated');
+      }
+      if (!event.silent && (event.event_type === 'RECORD_APPROVED' || event.event_type === 'INTAKE_COMPLETED')) {
+        const label = event.event_type === 'RECORD_APPROVED' ? 'Record reviewed' : 'New screening recorded';
         toast(`⚡ Live update: ${label}`);
-      } catch (err) {
-        console.debug('[Realtime] UI update error:', err);
       }
+    } catch (err) {
+      console.debug('[Realtime] UI update error:', err);
     }
   }
+}
 
-  export function openWorkerJoinCampModal() {
-    const modal = $('worker-join-camp-modal');
-    if (modal) modal.style.display = 'flex';
-    const inp = $('worker-camp-code-input');
-    if (inp) inp.value = '';
-    const err = $('worker-camp-code-error');
-    if (err) err.textContent = '';
+export function openWorkerJoinCampModal() {
+  const modal = $('worker-join-camp-modal');
+  if (modal) modal.style.display = 'flex';
+  const inp = $('worker-camp-code-input');
+  if (inp) inp.value = '';
+  const err = $('worker-camp-code-error');
+  if (err) err.textContent = '';
+}
+
+export function closeWorkerJoinCampModal() {
+  const modal = $('worker-join-camp-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+export async function submitWorkerJoinCamp() {
+  const inp = $('worker-camp-code-input');
+  const err = $('worker-camp-code-error');
+  const code = (inp?.value || '').trim().toUpperCase();
+  if (!code) {
+    if (err) err.textContent = 'Please enter a valid camp code (e.g. CAMP-XXXXXX).';
+    return;
   }
-
-  export function closeWorkerJoinCampModal() {
-    const modal = $('worker-join-camp-modal');
-    if (modal) modal.style.display = 'none';
-  }
-
-  export async function submitWorkerJoinCamp() {
-    const inp = $('worker-camp-code-input');
-    const err = $('worker-camp-code-error');
-    const code = (inp?.value || '').trim().toUpperCase();
-    if (!code) {
-      if (err) err.textContent = 'Please enter a valid camp code (e.g. CAMP-XXXXXX).';
-      return;
+  try {
+    const res = await api.joinCamp(code);
+    if (res.community_id) {
+      localStorage.setItem('clinic_community_id', res.community_id);
     }
+    if (res.camp_id) {
+      state.selectedCampId = res.camp_id;
+    }
+    toast(res.status === 'ALREADY_MEMBER' ? `Already assigned to ${res.camp_name || 'camp'}` : `Joined ${res.camp_name || 'camp'} successfully!`);
+    closeWorkerJoinCampModal();
+    await renderHome();
+  } catch (e) {
+    if (err) err.textContent = e?.data?.error || e.message || 'Failed to join camp';
+  }
+}
+
+// Global App Export
+window.app = {
+  openWorkerJoinCampModal,
+  closeWorkerJoinCampModal,
+  submitWorkerJoinCamp,
+  onRealtimeCampUpdate,
+  state,  // Export state so api.js can check currentScreen
+  api,
+  classifyFooterLocally,
+  showUnsupportedModal,
+  dismissUnsupportedModal,
+  renderDynamicTemplateReview,
+  switchDynamicReviewTab,
+  renderStaticReview,
+  go,
+  goBack,
+  login,
+  setLoginRole,
+  workerJoinLogin,
+  register,
+  setRegisterAccountType,
+  openCommunityModal,
+  closeCommunityModal,
+  switchCommunityTab,
+  verifyCommunityCode,
+  acceptCommunityInvite,
+  declineCommunityInvite,
+  createCommunity,
+  renderCommunityMemberships,
+  switchActiveCommunity,
+  loadUserMemberships,
+  getSavedMemberships,
+  triggerSessionTimeout,
+  unlockSession,
+  openCameraPermissionModal,
+  closeCameraPermissionModal,
+  requestCameraPermission,
+  fallbackToUploadPhoto,
+  loginDemo,
+  logout,
+  forgotPassword,
+  promptSignUp,
+  handleAuthDeepLink,
+  parseAuthCallbackParams,
+  handleResetPasswordSubmit,
+  togglePasswordVisibility,
+  clearClinicCache,
+  toggleFrame,
+  renderHome,
+  selectActiveCamp,
+  openCampPicker,
+  isReactNativeApp,
+  handleNativeScanMessage,
+  startScan,
+  retakePage,
+  backToScan,
+  closeScan,
+  flipCamera,
+  uploadPhoto,
+  captureCurrentPage,
+  onFileUploaded,
+  loadDemoSamples,
+  swapScanPages,
+  saveAndExtract,
+  openReview,
+  openRecord: openReview,
+  toggleReviewDocs,
+  switchReviewTab,
+  initSignaturePad,
+  clearSignature,
+  approveAndSaveRecord,
+  saveDraftReview,
+  onVitalsChanged,
+  updateAssessmentVitalsSummary,
+  onConsentChanged,
+  isFieldAbnormal,
+  evaluateAndApplyFieldHighlighting,
+  attachReviewFieldEventListeners,
+  updateReviewClinicalAlerts,
+  parseClinicalDate,
+  calculateCompletedAge,
+  markPhysicalExamNormal,
+  showMissingConfirmationModal,
+  closeMissingConfirmModal,
+  confirmApproveDespiteMissing,
+  promptBillConfirmation,
+  closeBillConfirmModal,
+  executeBillAndProceedToExcel,
+  toggleTorch,
+  showQualityAlertModal,
+  retryCaptureFromAlert,
+  turnOnTorchAndRetake,
+  bypassQualityAlert,
+  eraseActiveRecord,
+  syncSupabaseCloud,
+  renderRecords,
+  setRecordsFilter,
+  filterRecords,
+  exportExcel,
+  exportAdultExcel,
+  exportPaediatricExcel,
+  exportCampExcel,
+  openCampRecords,
+  scanForCamp,
+  onRecordsOrgChange,
+  downloadActiveOrgExcel,
+  executeExport,
+  toggleExcelFullscreen,
+  switchExcelSheetTab,
+  renderExcelPreview,
+  filterExcelPreview,
+  onExportFilterChanged,
+  showAllCampsInExcel,
+  renderAnalytics,
+  onAnalyticsCampChanged,
+  checkDuplicatePatient,
+  openNewCampModal,
+  closeNewCampModal,
+  saveNewCamp,
+  renderSettings,
+  toggleEditDoctorProfile,
+  saveDoctorProfile,
+  openTeamManagementModal,
+  closeTeamManagementModal,
+  renderCampJoinCodesList,
+  rotateCampJoinCode,
+  copyTextValue,
+  toggleWorkspaceJoinDrawer,
+  openNotificationsModal,
+  closeNotificationsModal,
+  loadAdminNotifications,
+  loadWorkerActivity,
+  loadTeamMembers,
+  loadPendingMemberships,
+  reviewPendingMembership,
+  loadCommunityInvites,
+  revokeCommunityInviteAction,
+  sendTeamInvite,
+  rotateTeamWorkspaceCode,
+  revokeTeamMember,
+  resetDemoData,
+  toggleTheme,
+  initTheme,
+  isDemoMode,
+  isServerDemoMode,
+  isDemoSheetAllowed,
+  applyDemoModeUI,
+  takePhotoWithCamera,
+  uploadFromGallery,
+  checkSecureContext,
+  finishSplash: () => {
+    const landing = document.getElementById('landing');
+    if (landing) {
+      document.querySelectorAll('.scr').forEach(s => {
+        s.classList.toggle('on', s.id === 'landing');
+      });
+    }
+    go('landing');
+  },
+  showOfflineQueueStatus,
+};
+
+// Initial App Boot Sequence
+function initApp() {
+  initTheme();
+  checkSecureContext();
+  applyDemoModeUI();
+
+  // Load server status & demo mode flag (/api/status is public)
+  api.getStatus().then(status => {
+    if (status && typeof status.demo_mode === 'boolean') {
+      window.SERVER_DEMO_MODE = status.demo_mode;
+      applyDemoModeUI();
+    }
+  }).catch(() => { });
+
+  // Load server quality configuration (/api/config/quality is the sole source of truth)
+  api.getQualityConfig().then(cfg => {
+    window.QUALITY_CONFIG = cfg;
+  }).catch(() => {
+    window.QUALITY_CONFIG = DEFAULT_QUALITY_FALLBACK;
+  });
+
+  updateDoctorDisplays();
+  // Don't call renderHome() on init - stay on landing page
+  // renderHome() will be called after successful login
+  initPinBoxes();
+  resetSessionIdleTimer();
+
+  // ── Phase 4: Encrypted Offline Queue + ServiceWorker ────────────────────
+  (async () => {
     try {
-      const res = await api.joinCamp(code);
-      toast(res.status === 'ALREADY_MEMBER' ? `Already assigned to ${res.camp_name || 'camp'}` : `Joined ${res.camp_name || 'camp'} successfully!`);
-      closeWorkerJoinCampModal();
-      await refreshHomeData();
-    } catch (e) {
-      if (err) err.textContent = e.message || 'Failed to join camp';
-    }
-  }
-
-  // Global App Export
-  window.app = {
-    openWorkerJoinCampModal,
-    closeWorkerJoinCampModal,
-    submitWorkerJoinCamp,
-    onRealtimeCampUpdate,
-    state,  // Export state so api.js can check currentScreen
-    api,
-    classifyFooterLocally,
-    showUnsupportedModal,
-    dismissUnsupportedModal,
-    renderDynamicTemplateReview,
-    switchDynamicReviewTab,
-    renderStaticReview,
-    go,
-    goBack,
-    login,
-    register,
-    setRegisterAccountType,
-    openCommunityModal,
-    closeCommunityModal,
-    switchCommunityTab,
-    verifyCommunityCode,
-    acceptCommunityInvite,
-    declineCommunityInvite,
-    createCommunity,
-    renderCommunityMemberships,
-    switchActiveCommunity,
-    loadUserMemberships,
-    getSavedMemberships,
-    triggerSessionTimeout,
-    unlockSession,
-    openCameraPermissionModal,
-    closeCameraPermissionModal,
-    requestCameraPermission,
-    fallbackToUploadPhoto,
-    loginDemo,
-    logout,
-    forgotPassword,
-    promptSignUp,
-    handleAuthDeepLink,
-    parseAuthCallbackParams,
-    handleResetPasswordSubmit,
-    togglePasswordVisibility,
-    clearClinicCache,
-    toggleFrame,
-    renderHome,
-    selectActiveCamp,
-    openCampPicker,
-    isReactNativeApp,
-    handleNativeScanMessage,
-    startScan,
-    retakePage,
-    backToScan,
-    closeScan,
-    flipCamera,
-    uploadPhoto,
-    captureCurrentPage,
-    onFileUploaded,
-    loadDemoSamples,
-    swapScanPages,
-    saveAndExtract,
-    openReview,
-    openRecord: openReview,
-    toggleReviewDocs,
-    switchReviewTab,
-    initSignaturePad,
-    clearSignature,
-    approveAndSaveRecord,
-    saveDraftReview,
-    onVitalsChanged,
-    updateAssessmentVitalsSummary,
-    onConsentChanged,
-    isFieldAbnormal,
-    evaluateAndApplyFieldHighlighting,
-    attachReviewFieldEventListeners,
-    updateReviewClinicalAlerts,
-    parseClinicalDate,
-    calculateCompletedAge,
-    markPhysicalExamNormal,
-    showMissingConfirmationModal,
-    closeMissingConfirmModal,
-    confirmApproveDespiteMissing,
-    promptBillConfirmation,
-    closeBillConfirmModal,
-    executeBillAndProceedToExcel,
-    toggleTorch,
-    showQualityAlertModal,
-    retryCaptureFromAlert,
-    turnOnTorchAndRetake,
-    bypassQualityAlert,
-    eraseActiveRecord,
-    syncSupabaseCloud,
-    renderRecords,
-    setRecordsFilter,
-    filterRecords,
-    exportExcel,
-    exportAdultExcel,
-    exportPaediatricExcel,
-    exportCampExcel,
-    openCampRecords,
-    scanForCamp,
-    onRecordsOrgChange,
-    downloadActiveOrgExcel,
-    executeExport,
-    toggleExcelFullscreen,
-    switchExcelSheetTab,
-    renderExcelPreview,
-    filterExcelPreview,
-    onExportFilterChanged,
-    showAllCampsInExcel,
-    renderAnalytics,
-    onAnalyticsCampChanged,
-    checkDuplicatePatient,
-    openNewCampModal,
-    closeNewCampModal,
-    saveNewCamp,
-    renderSettings,
-    toggleEditDoctorProfile,
-    saveDoctorProfile,
-    openTeamManagementModal,
-    closeTeamManagementModal,
-    loadTeamMembers,
-    loadPendingMemberships,
-    reviewPendingMembership,
-    loadCommunityInvites,
-    revokeCommunityInviteAction,
-    sendTeamInvite,
-    rotateTeamWorkspaceCode,
-    revokeTeamMember,
-    openBuyAddonModal,
-    closeBuyAddonModal,
-    buyAddonPack,
-    resetDemoData,
-    toggleTheme,
-    initTheme,
-    isDemoMode,
-    isServerDemoMode,
-    isDemoSheetAllowed,
-    applyDemoModeUI,
-    takePhotoWithCamera,
-    uploadFromGallery,
-    checkSecureContext,
-    finishSplash: () => {
-      const landing = document.getElementById('landing');
-      if (landing) {
-        document.querySelectorAll('.scr').forEach(s => {
-          s.classList.toggle('on', s.id === 'landing');
+      const { supported, queueLength } = await offlineQueue.init((evt) => {
+        // Update badge on every queue event
+        offlineQueue.length().then((n) => {
+          state.offlineQueueLength = n;
+          _updateOfflineBadge(n);
         });
-      }
-      go('landing');
-    },
-    showOfflineQueueStatus,
-  };
-
-  // Initial App Boot Sequence
-  function initApp() {
-    initTheme();
-    checkSecureContext();
-    applyDemoModeUI();
-
-    // Load server status & demo mode flag (/api/status is public)
-    api.getStatus().then(status => {
-      if (status && typeof status.demo_mode === 'boolean') {
-        window.SERVER_DEMO_MODE = status.demo_mode;
-        applyDemoModeUI();
-      }
-    }).catch(() => { });
-
-    // Load server quality configuration (/api/config/quality is the sole source of truth)
-    api.getQualityConfig().then(cfg => {
-      window.QUALITY_CONFIG = cfg;
-    }).catch(() => {
-      window.QUALITY_CONFIG = DEFAULT_QUALITY_FALLBACK;
-    });
-
-    updateDoctorDisplays();
-    // Don't call renderHome() on init - stay on landing page
-    // renderHome() will be called after successful login
-    initPinBoxes();
-    resetSessionIdleTimer();
-
-    // ── Phase 4: Encrypted Offline Queue + ServiceWorker ────────────────────
-    (async () => {
-    try {
-        const { supported, queueLength } = await offlineQueue.init((evt) => {
-          // Update badge on every queue event
-          offlineQueue.length().then((n) => {
-            state.offlineQueueLength = n;
-            _updateOfflineBadge(n);
-          });
-          if (evt.type === 'synced') {
-            toast(`✅ Queued scan #${evt.id} synced to server.`);
-          } else if (evt.type === 'drain_complete' && evt.synced > 0) {
-            toast(`📡 ${evt.synced} offline scan(s) uploaded successfully.`);
-          } else if (evt.type === 'auth_required') {
-            toast('🔒 Authentication required to sync offline scans. Please sign in.', 'warning');
-          } else if (evt.type === 'permission_error') {
-            toast(`🚫 Queued scan #${evt.id}: Permission denied. Retained in queue.`, 'error');
-          } else if (evt.type === 'validation_error') {
-            toast(`⚠️ Queued scan #${evt.id}: Validation check failed. Retained in queue.`, 'warning');
-          } else if (evt.type === 'client_error') {
-            toast(`⚠️ Queued scan #${evt.id}: Client error (${evt.status}). Retained in queue.`, 'warning');
-          } else if (evt.type === 'expired') {
-            toast(`⏱ Queued scan #${evt.id} expired (> 48 h) and was purged.`, 'warning');
-          } else if (evt.type === 'permanent_error') {
-            toast(`⚠️ Queued scan #${evt.id} needs attention. Retained in queue.`, 'warning');
-          }
-        });
-
-        if (supported) {
-          state.offlineQueueLength = queueLength;
-          _updateOfflineBadge(queueLength);
-          // Register SW and wire drain to the direct extract API call
-          await registerOfflineSupport(
-            (p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs)
-          );
-          // Drain immediately if we're online and have pending scans
-          if (navigator.onLine && queueLength > 0) {
-            offlineQueue.drain((p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs));
-          }
+        if (evt.type === 'synced') {
+          toast(`✅ Queued scan #${evt.id} synced to server.`);
+        } else if (evt.type === 'drain_complete' && evt.synced > 0) {
+          toast(`📡 ${evt.synced} offline scan(s) uploaded successfully.`);
+        } else if (evt.type === 'auth_required') {
+          toast('🔒 Authentication required to sync offline scans. Please sign in.', 'warning');
+        } else if (evt.type === 'permission_error') {
+          toast(`🚫 Queued scan #${evt.id}: Permission denied. Retained in queue.`, 'error');
+        } else if (evt.type === 'validation_error') {
+          toast(`⚠️ Queued scan #${evt.id}: Validation check failed. Retained in queue.`, 'warning');
+        } else if (evt.type === 'client_error') {
+          toast(`⚠️ Queued scan #${evt.id}: Client error (${evt.status}). Retained in queue.`, 'warning');
+        } else if (evt.type === 'expired') {
+          toast(`⏱ Queued scan #${evt.id} expired (> 48 h) and was purged.`, 'warning');
+        } else if (evt.type === 'permanent_error') {
+          toast(`⚠️ Queued scan #${evt.id} needs attention. Retained in queue.`, 'warning');
         }
-      } catch (err) {
-        console.warn('[OfflineQueue] Init error:', err);
-      }
-    })();
+      });
 
-    // Network status banner
-    function _updateNetworkBanner() {
-      const online = navigator.onLine;
-      let banner = document.getElementById('offline-network-banner');
-      if (!online) {
-        if (!banner) {
-          banner = document.createElement('div');
-          banner.id = 'offline-network-banner';
-          banner.setAttribute('role', 'alert');
-          banner.style.cssText = [
-            'position:fixed;bottom:0;left:0;right:0;z-index:9999',
-            'background:linear-gradient(90deg,#1e293b,#0f172a)',
-            'color:#f8fafc;padding:10px 18px;display:flex;align-items:center;gap:10px',
-            'font-size:13px;font-weight:600;letter-spacing:.01em;box-shadow:0 -2px 12px rgba(0,0,0,.4)',
-            'border-top:2px solid #f59e0b',
-          ].join(';');
-          banner.innerHTML = `
+      if (supported) {
+        state.offlineQueueLength = queueLength;
+        _updateOfflineBadge(queueLength);
+        // Register SW and wire drain to the direct extract API call
+        await registerOfflineSupport(
+          (p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs)
+        );
+        // Drain immediately if we're online and have pending scans
+        if (navigator.onLine && queueLength > 0) {
+          offlineQueue.drain((p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs));
+        }
+      }
+    } catch (err) {
+      console.warn('[OfflineQueue] Init error:', err);
+    }
+  })();
+
+  // Network status banner
+  function _updateNetworkBanner() {
+    const online = navigator.onLine;
+    let banner = document.getElementById('offline-network-banner');
+    if (!online) {
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'offline-network-banner';
+        banner.setAttribute('role', 'alert');
+        banner.style.cssText = [
+          'position:fixed;bottom:0;left:0;right:0;z-index:9999',
+          'background:linear-gradient(90deg,#1e293b,#0f172a)',
+          'color:#f8fafc;padding:10px 18px;display:flex;align-items:center;gap:10px',
+          'font-size:13px;font-weight:600;letter-spacing:.01em;box-shadow:0 -2px 12px rgba(0,0,0,.4)',
+          'border-top:2px solid #f59e0b',
+        ].join(';');
+        banner.innerHTML = `
           <span style="font-size:18px">📵</span>
           <span>You are offline. Scans will be <strong>encrypted &amp; queued</strong> and synced when connectivity returns.</span>
           <span id="offline-queue-badge" style="margin-left:auto;background:#f59e0b;color:#0f172a;border-radius:20px;padding:2px 10px;font-size:12px;font-weight:700"></span>`;
-          document.body.appendChild(banner);
-        }
-      } else if (banner) {
-        banner.remove();
+        document.body.appendChild(banner);
       }
+    } else if (banner) {
+      banner.remove();
     }
-    window.addEventListener('online', _updateNetworkBanner);
-    window.addEventListener('offline', _updateNetworkBanner);
-    _updateNetworkBanner();
-    // ── End Phase 4 ──────────────────────────────────────────────────────────
+  }
+  window.addEventListener('online', _updateNetworkBanner);
+  window.addEventListener('offline', _updateNetworkBanner);
+  _updateNetworkBanner();
+  // ── End Phase 4 ──────────────────────────────────────────────────────────
 
 
-    const finishSplash = () => {
-      console.log('[I2I] Finishing splash, navigating to landing');
-      if (state.currentScreen !== 'reset-password' && !state.recoveryAccessToken) {
-        go('landing');
-      }
-    };
-    window.finishSplash = finishSplash;
-    window.__docScannerFinishSplash = finishSplash;
-
-    // Navigate to landing, home, or preserve reset-password based on auth status
-    const hasAuthToken = localStorage.getItem('auth_token');
-    console.log('[I2I] InitApp complete, current screen:', state.currentScreen, 'hasAuthToken:', !!hasAuthToken);
-    if (state.currentScreen === 'reset-password' || state.recoveryAccessToken) {
-      console.log('[I2I] Preserving active password reset screen during boot sequence');
-    } else if (hasAuthToken) {
-      go('home');
-    } else {
+  const finishSplash = () => {
+    console.log('[I2I] Finishing splash, navigating to landing');
+    if (state.currentScreen !== 'reset-password' && !state.recoveryAccessToken) {
       go('landing');
     }
+  };
+  window.finishSplash = finishSplash;
+  window.__docScannerFinishSplash = finishSplash;
 
-    // Notify React Native wrapper that WebView is fully ready to receive deep links
-    if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+  const isJwtExpired = (token) => {
+    if (!token || typeof token !== 'string') return false;
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
     try {
-        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'WEBVIEW_READY' }));
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+      const payload = JSON.parse(atob(b64 + pad));
+      if (typeof payload.exp === 'number') {
+        return Date.now() >= (payload.exp * 1000) - 5000;
+      }
+    } catch (_) { }
+    return false;
+  };
+
+  // Navigate to landing, home, or preserve reset-password based on auth status
+  const hasAuthToken = localStorage.getItem('auth_token');
+  const tokenExpired = hasAuthToken && isJwtExpired(hasAuthToken);
+  console.log('[I2I] InitApp complete, current screen:', state.currentScreen, 'hasAuthToken:', !!hasAuthToken);
+  if (state.currentScreen === 'reset-password' || state.recoveryAccessToken) {
+    console.log('[I2I] Preserving active password reset screen during boot sequence');
+  } else if (hasAuthToken && !tokenExpired) {
+    go('home');
+  } else if (hasAuthToken && tokenExpired) {
+    const hasRefresh = Boolean(localStorage.getItem('refresh_token'));
+    if (hasRefresh) {
+      refreshAuthSession().then((freshToken) => {
+        if (freshToken && !isJwtExpired(freshToken)) {
+          go('home');
+        } else {
+          localStorage.removeItem('auth_token');
+          localStorage.removeItem('supabase_access_token');
+          localStorage.removeItem('refresh_token');
+          go('login');
+        }
+      }).catch(() => {
+        localStorage.removeItem('auth_token');
+        localStorage.removeItem('supabase_access_token');
+        localStorage.removeItem('refresh_token');
+        go('login');
+      });
+    } else {
+      localStorage.removeItem('auth_token');
+      localStorage.removeItem('supabase_access_token');
+      go('login');
+    }
+  } else {
+    go('landing');
+  }
+
+  // Notify React Native wrapper that WebView is fully ready to receive deep links
+  if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+    try {
+      window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'WEBVIEW_READY' }));
+    } catch (_) { }
+  }
+
+  // Check if initial page URL has callback tokens / errors (e.g. browser callback)
+  if (window.location && (window.location.hash || window.location.search)) {
+    const href = window.location.href;
+    if (href.includes('access_token=') || href.includes('error=') || href.includes('type=recovery') || href.includes('type=signup')) {
+      handleAuthDeepLink(href);
+      try {
+        window.history.replaceState(null, '', window.location.pathname);
       } catch (_) { }
     }
-
-    // Check if initial page URL has callback tokens / errors (e.g. browser callback)
-    if (window.location && (window.location.hash || window.location.search)) {
-      const href = window.location.href;
-      if (href.includes('access_token=') || href.includes('error=') || href.includes('type=recovery') || href.includes('type=signup')) {
-        handleAuthDeepLink(href);
-    try {
-          window.history.replaceState(null, '', window.location.pathname);
-        } catch (_) { }
-      }
-    }
   }
+}
 
-  // Boot sequence: play intro before application init
-  const playIntro = (cb) => {
-    if (typeof Intro !== 'undefined' && Intro.play) {
-      Intro.play({ base: 'intro/', once: 'session' }).then(cb).catch(cb);
-    } else {
-      cb();
-    }
-  };
-
-  function startApp() {
-    initApp();
-  }
-
-  function bootApplication() {
-    playIntro(startApp);
-  }
-
-  // Run boot sequence reliably
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', bootApplication);
+// Boot sequence: play intro before application init
+const playIntro = (cb) => {
+  if (typeof Intro !== 'undefined' && Intro.play) {
+    Intro.play({ base: 'intro/', once: 'session' }).then(cb).catch(cb);
   } else {
-    bootApplication();
+    cb();
+  }
+};
+
+function startApp() {
+  initApp();
+}
+
+function bootApplication() {
+  playIntro(startApp);
+}
+
+// Run boot sequence reliably
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootApplication);
+} else {
+  bootApplication();
+}
+
+
+// --- Unified AI Pipeline Settings Modal Controller ---
+window.openAISettingsModal = async function () {
+  const modal = document.getElementById('ai-settings-modal');
+  if (!modal) return;
+  modal.style.display = 'flex';
+  const input = document.getElementById('modal-ai-api-key');
+  const storedKey = localStorage.getItem('i2i_ai_api_key') || '';
+  if (input) {
+    input.value = storedKey;
+  }
+  window.updateAIKeyDetection(storedKey);
+  try {
+    const status = await api.getAIStatus();
+    if (status && status.unified_pipeline) {
+      if (!storedKey) {
+        const provEl = document.getElementById('modal-ai-active-provider');
+        if (provEl) provEl.textContent = `${status.provider_name} (Server .env)`;
+        const pModel = document.getElementById('modal-ai-primary-model');
+        if (pModel) pModel.textContent = status.primary_model || '-';
+        const fbModel = document.getElementById('modal-ai-fallback-model');
+        if (fbModel) fbModel.textContent = status.fallback_model || '-';
+      }
+    }
+  } catch (e) {
+    console.warn("Could not fetch /api/ai/status:", e);
+  }
+};
+
+window.closeAISettingsModal = function () {
+  const modal = document.getElementById('ai-settings-modal');
+  if (modal) modal.style.display = 'none';
+};
+
+window.updateAIKeyDetection = function (keyVal) {
+  const k = (keyVal || '').trim();
+  const dot = document.getElementById('modal-ai-detect-dot');
+  const label = document.getElementById('modal-ai-detect-label');
+  const provEl = document.getElementById('modal-ai-active-provider');
+  const pModel = document.getElementById('modal-ai-primary-model');
+  const fbModel = document.getElementById('modal-ai-fallback-model');
+
+  if (!k) {
+    if (dot) dot.style.background = '#94a3b8';
+    if (label) label.textContent = 'Auto-detect ready: Paste any supported AI key';
+    if (provEl) provEl.textContent = 'Using Server Default (.env)';
+    if (pModel) pModel.textContent = '-';
+    if (fbModel) fbModel.textContent = '-';
+    return;
   }
 
+  let provider = 'unknown';
+  let provName = 'Unknown Provider';
+  let primaryModel = '-';
+  let fallbackModel = '-';
 
-  // --- Unified AI Pipeline Settings Modal Controller ---
-  window.openAISettingsModal = async function () {
-    const modal = document.getElementById('ai-settings-modal');
-    if (!modal) return;
-    modal.style.display = 'flex';
-    const input = document.getElementById('modal-ai-api-key');
-    const storedKey = localStorage.getItem('i2i_ai_api_key') || '';
-    if (input) {
-      input.value = storedKey;
-    }
-    window.updateAIKeyDetection(storedKey);
-    try {
-      const status = await api.getAIStatus();
-      if (status && status.unified_pipeline) {
-        if (!storedKey) {
-          const provEl = document.getElementById('modal-ai-active-provider');
-          if (provEl) provEl.textContent = `${status.provider_name} (Server .env)`;
-          const pModel = document.getElementById('modal-ai-primary-model');
-          if (pModel) pModel.textContent = status.primary_model || '-';
-          const fbModel = document.getElementById('modal-ai-fallback-model');
-          if (fbModel) fbModel.textContent = status.fallback_model || '-';
-        }
-      }
-    } catch (e) {
-      console.warn("Could not fetch /api/ai/status:", e);
-    }
-  };
+  if (k.startsWith('sk-ant-')) {
+    provider = 'anthropic';
+    provName = 'Anthropic Claude (Auto-detected)';
+    primaryModel = 'claude-3-5-sonnet-20241022';
+    fallbackModel = 'claude-3-5-sonnet-20241022';
+  } else {
+    provName = 'Custom Key (Anthropic Claude)';
+  }
 
-  window.closeAISettingsModal = function () {
-    const modal = document.getElementById('ai-settings-modal');
-    if (modal) modal.style.display = 'none';
-  };
+  if (dot) dot.style.background = provider !== 'unknown' ? '#10B981' : '#F59E0B';
+  if (label) label.textContent = provider !== 'unknown' ? `Valid format recognized: ${provName}` : 'Custom key format entered';
+  if (provEl) provEl.textContent = provName;
+  if (pModel) pModel.textContent = primaryModel;
+  if (fbModel) fbModel.textContent = fallbackModel;
+};
 
-  window.updateAIKeyDetection = function (keyVal) {
-    const k = (keyVal || '').trim();
-    const dot = document.getElementById('modal-ai-detect-dot');
-    const label = document.getElementById('modal-ai-detect-label');
-    const provEl = document.getElementById('modal-ai-active-provider');
-    const pModel = document.getElementById('modal-ai-primary-model');
-    const fbModel = document.getElementById('modal-ai-fallback-model');
-
-    if (!k) {
-      if (dot) dot.style.background = '#94a3b8';
-      if (label) label.textContent = 'Auto-detect ready: Paste any supported AI key';
-      if (provEl) provEl.textContent = 'Using Server Default (.env)';
-      if (pModel) pModel.textContent = '-';
-      if (fbModel) fbModel.textContent = '-';
-      return;
-    }
-
-    let provider = 'unknown';
-    let provName = 'Unknown Provider';
-    let primaryModel = '-';
-    let fallbackModel = '-';
-
-    if (k.startsWith('sk-ant-')) {
-      provider = 'anthropic';
-      provName = 'Anthropic Claude (Auto-detected)';
-      primaryModel = 'claude-3-5-sonnet-20241022';
-      fallbackModel = 'claude-3-5-sonnet-20241022';
-    } else {
-      provName = 'Custom Key (Anthropic Claude)';
-    }
-
-    if (dot) dot.style.background = provider !== 'unknown' ? '#10B981' : '#F59E0B';
-    if (label) label.textContent = provider !== 'unknown' ? `Valid format recognized: ${provName}` : 'Custom key format entered';
-    if (provEl) provEl.textContent = provName;
-    if (pModel) pModel.textContent = primaryModel;
-    if (fbModel) fbModel.textContent = fallbackModel;
-  };
-
-  window.saveAISettings = function () {
-    const input = document.getElementById('modal-ai-api-key');
-    const k = input ? input.value.trim() : '';
-    if (k) {
-      localStorage.setItem('i2i_ai_api_key', k);
-      toast('AI API key activated for all future extractions! ⚡');
-    } else {
-      localStorage.removeItem('i2i_ai_api_key');
-    }
-    window.closeAISettingsModal();
-  };
-
-  window.reconcileHeldReservation = async function (reservationId, decision) {
-    try {
-      const commId = (state.activeCommunity && state.activeCommunity.id) || (state.user && state.user.org_id) || 'org_default';
-      await api.reconcileReservation({ reservation_id: reservationId, community_id: commId, decision });
-      toast('Reservation reconciled.');
-      if (typeof renderSettings === 'function') await renderSettings();
-    } catch (e) {
-      toast('Reconciliation failed: ' + (e.message || 'error'), true);
-    }
-  };
-
-  window.clearAISettings = function () {
+window.saveAISettings = function () {
+  const input = document.getElementById('modal-ai-api-key');
+  const k = input ? input.value.trim() : '';
+  if (k) {
+    localStorage.setItem('i2i_ai_api_key', k);
+    toast('AI API key activated for all future extractions! ⚡');
+  } else {
     localStorage.removeItem('i2i_ai_api_key');
-    localStorage.removeItem('i2i_ai_provider');
-    localStorage.removeItem('i2i_ai_model');
-    const input = document.getElementById('modal-ai-api-key');
-    if (input) input.value = '';
-    window.updateAIKeyDetection('');
-    toast('Reset to default server environment keys (.env)');
-    window.closeAISettingsModal();
-  };
+  }
+  window.closeAISettingsModal();
+};
+
+window.reconcileHeldReservation = async function (reservationId, decision) {
+  try {
+    const commId = (state.activeCommunity && state.activeCommunity.id) || (state.user && state.user.org_id) || 'org_default';
+    await api.reconcileReservation({ reservation_id: reservationId, community_id: commId, decision });
+    toast('Reservation reconciled.');
+    if (typeof renderSettings === 'function') await renderSettings();
+  } catch (e) {
+    toast('Reconciliation failed: ' + (e.message || 'error'), true);
+  }
+};
+
+window.clearAISettings = function () {
+  localStorage.removeItem('i2i_ai_api_key');
+  localStorage.removeItem('i2i_ai_provider');
+  localStorage.removeItem('i2i_ai_model');
+  const input = document.getElementById('modal-ai-api-key');
+  if (input) input.value = '';
+  window.updateAIKeyDetection('');
+  toast('Reset to default server environment keys (.env)');
+  window.closeAISettingsModal();
+};
 
 

@@ -173,13 +173,13 @@ def test_paediatric_excel_export_column_schema(service, paediatric_camp):
     # In camp export, Sheet 1 is named after the school camp, and Paediatric Summary is included
     assert "Paediatric Summary" in sheet_names
     assert "Form Attributes" in sheet_names
-    assert len(headers) == 59
+    assert len(headers) == 60
 
     # When exported without specific camp, default name is 'Paediatric Records'
     generic_bytes = service.generate_paediatric_excel_export()
     gen_headers, _, gen_sheets = parse_xlsx_workbook(generic_bytes)
     assert gen_sheets[0] == "Paediatric Records"
-    assert len(gen_headers) == 59
+    assert len(gen_headers) == 60
 
     # Check key columns from History (ASF-D&A-PCS-9.3)
     history_cols = [
@@ -201,7 +201,7 @@ def test_paediatric_excel_export_column_schema(service, paediatric_camp):
     assert "Past Surgeries / Illnesses" not in headers
     assert "Gait & Posture Status" not in headers
 
-    # Check key columns from Examination (ASF-D&A-PCS-9.7)
+    # Check key columns from Examination (ASF-D&A-PCS-9.7 / 11.0)
     examination_cols = [
         "Date of Examination", "Height (cm)", "Weight (kg)", "Waist Circumference (cm)",
         "BMI (kg/m²)", "Blood Pressure (mmHg)", "Pulse (bpm)", "Spinal Caliper ATR (°)",
@@ -209,7 +209,7 @@ def test_paediatric_excel_export_column_schema(service, paediatric_camp):
         "Gait Abnormality Details", "Otoscopy Right Ear", "Otoscopy Left Ear",
         "Nose", "Throat", "Skin", "Hair", "Other Systems Examination",
         "Visual Aid Status", "Vision Distant Right (OD)", "Vision Distant Left (OS)",
-        "Dental Status", "Dental Abnormality", "Dental Advice",
+        "Dental Status", "Dental Abnormality", "Dental Advice", "Doctor's Advice",
         "Specialist Referred To", "Screening Doctor Name", "Doctor Signature"
     ]
     for col in examination_cols:
@@ -496,7 +496,7 @@ def test_automatic_routing_for_school_camp(service, temp_db):
     headers, rows, sheet_names = parse_xlsx_workbook(xlsx_bytes)
 
     assert "Paediatric Summary" in sheet_names
-    assert len(headers) == 59
+    assert len(headers) == 60
     assert "Student Name" in headers
     assert "Spinal Caliper ATR (°)" in headers
     assert "Marital Status" not in headers

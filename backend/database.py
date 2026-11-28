@@ -241,10 +241,14 @@ def get_student_screening_history(student_id: str, db_path: str = DEFAULT_DB_PAT
         """, (student_id,))
         return [dict(r) for r in cursor.fetchall()]
 
-def get_db_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    """Return a configured SQLite connection with foreign keys and Row factory."""
-    conn = sqlite3.connect(db_path, timeout=30.0)
+def get_db_connection(db_path: Optional[str] = DEFAULT_DB_PATH) -> sqlite3.Connection:
+    """Return a configured SQLite connection with WAL concurrency, foreign keys, and Row factory."""
+    resolved_path = db_path or DEFAULT_DB_PATH
+    conn = sqlite3.connect(resolved_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA busy_timeout = 15000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
@@ -281,7 +285,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH, backend: Optional[str] = None) -> No
                 phone TEXT,
                 community_id TEXT,
                 community_code TEXT,
-                community_role TEXT DEFAULT 'doctor',
+                community_role TEXT DEFAULT 'worker',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -314,6 +318,15 @@ def init_db(db_path: str = DEFAULT_DB_PATH, backend: Optional[str] = None) -> No
             cursor.execute("ALTER TABLE camps ADD COLUMN camp_code TEXT;")
         if "is_archived" not in camp_cols:
             cursor.execute("ALTER TABLE camps ADD COLUMN is_archived INTEGER DEFAULT 0;")
+
+        # Backfill missing camp_code on legacy camps so every camp has a shareable join code
+        cursor.execute("SELECT id FROM camps WHERE camp_code IS NULL OR TRIM(camp_code) = '';")
+        for missing_row in cursor.fetchall():
+            new_code = "CAMP-" + "".join(secrets.choice(CAMP_CODE_CHARS) for _ in range(6))
+            try:
+                cursor.execute("UPDATE camps SET camp_code = ? WHERE id = ?;", (new_code, missing_row["id"]))
+            except Exception:
+                pass
 
         # Camp Members table
         cursor.execute("""
@@ -484,6 +497,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH, backend: Optional[str] = None) -> No
                 referral_specialist TEXT,
                 referral_reason TEXT,
                 referral_details TEXT,
+                doctor_advice TEXT,
                 paediatric_alerts TEXT DEFAULT '[]',
                 consent_given INTEGER DEFAULT 1,
                 consent_signature TEXT,
@@ -616,6 +630,8 @@ def init_db(db_path: str = DEFAULT_DB_PATH, backend: Optional[str] = None) -> No
             cursor.execute("ALTER TABLE paediatric_records ADD COLUMN template_version TEXT;")
         if "form_family" not in paed_cols:
             cursor.execute("ALTER TABLE paediatric_records ADD COLUMN form_family TEXT DEFAULT 'paediatric';")
+        if "doctor_advice" not in paed_cols:
+            cursor.execute("ALTER TABLE paediatric_records ADD COLUMN doctor_advice TEXT;")
 
         # Invites table (Single-use tokenized invites with TTL & role)
         cursor.execute("""
@@ -835,7 +851,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH, backend: Optional[str] = None) -> No
         if "community_code" not in doc_cols:
             cursor.execute("ALTER TABLE doctors ADD COLUMN community_code TEXT;")
         if "community_role" not in doc_cols:
-            cursor.execute("ALTER TABLE doctors ADD COLUMN community_role TEXT DEFAULT 'doctor';")
+            cursor.execute("ALTER TABLE doctors ADD COLUMN community_role TEXT DEFAULT 'worker';")
         if "pin_hash" not in doc_cols:
             cursor.execute("ALTER TABLE doctors ADD COLUMN pin_hash TEXT;")
         if "pin_salt" not in doc_cols:
@@ -1047,6 +1063,7 @@ def list_camps_with_stats(db_path: str = DEFAULT_DB_PATH, community_id: Optional
                 c.created_by,
                 c.community_id,
                 c.target_group,
+                c.camp_code,
                 c.created_at,
                 COUNT(r.id) AS total_scanned,
                 SUM(CASE WHEN r.status = 'needs_review' THEN 1 ELSE 0 END) AS to_check,
@@ -1079,6 +1096,7 @@ def list_camps_with_stats(db_path: str = DEFAULT_DB_PATH, community_id: Optional
                 "created_by": row["created_by"] if "created_by" in row.keys() else None,
                 "community_id": row["community_id"] if "community_id" in row.keys() else None,
                 "target_group": tg,
+                "camp_code": row["camp_code"] if "camp_code" in row.keys() else None,
                 "total_scanned": scanned,
                 "to_check": to_check,
                 "reviewed": reviewed,
@@ -1799,8 +1817,9 @@ def insert_paediatric_record(record_data: Dict[str, Any], db_path: str = DEFAULT
     sr = record_data.get("structured_record") or {}
     p_info = sr.get("personal_information") or {}
     vitals = sr.get("vitals") or {}
-    dental = sr.get("dental_assessment") or {}
-    vision = sr.get("vision_assessment") or {}
+    h_asmt = sr.get("health_assessment") or {}
+    dental = sr.get("dental_assessment") or sr.get("dental") or {}
+    vision = sr.get("vision_assessment") or sr.get("vision") or {}
     referral = sr.get("referral") or {}
     history = sr.get("medical_history") or {}
     paed = sr.get("paediatric_growth") or {}
@@ -1818,29 +1837,29 @@ def insert_paediatric_record(record_data: Dict[str, Any], db_path: str = DEFAULT
                 otoscopy_findings, oral_cavity_throat, lymph_nodes, systemic_findings,
                 vision_distant_right, vision_distant_left, color_vision, squint_strabismus,
                 dental_caries, malocclusion, oral_hygiene, examination_details, referral_specialist,
-                referral_reason, referral_details, paediatric_alerts, consent_given, consent_signature,
+                referral_reason, referral_details, doctor_advice, paediatric_alerts, consent_given, consent_signature,
                 status, missing_fields, uncertain_fields, extraction_notes, structured_record,
                 page1_preview, page2_preview, reviewer_notes, reviewed_by, reviewed_at,
                 approved_by, approved_at, scanned_by, community_id, edit_history, version,
                 confidence_scores, locked_by, locked_at, original_ai_extraction,
                 quality_warning_bypassed, quality_bypassed, template_id, template_version, form_family, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """, (
             rec_id,
             record_data["camp_id"],
             _clean_field_val(record_data.get("person_name") or p_info.get("full_name")) or "Unknown Child",
             _clean_field_val(record_data.get("age") or p_info.get("age")),
             _clean_field_val(record_data.get("gender") or p_info.get("gender")),
-            _clean_field_val(record_data.get("height") or vitals.get("height_cm")),
-            _clean_field_val(record_data.get("weight") or vitals.get("weight_kg")),
-            _clean_field_val(record_data.get("bmi") or paed.get("bmi")),
+            _clean_field_val(record_data.get("height") or vitals.get("height_cm") or h_asmt.get("height_cm")),
+            _clean_field_val(record_data.get("weight") or vitals.get("weight_kg") or h_asmt.get("weight_kg")),
+            _clean_field_val(record_data.get("bmi") or paed.get("bmi") or h_asmt.get("bmi")),
             _clean_num_val(record_data.get("bmi_centile") or paed.get("bmi_centile")),
             _clean_field_val(record_data.get("bmi_classification") or paed.get("bmi_classification")),
-            _clean_field_val(record_data.get("blood_pressure") or vitals.get("bp")),
+            _clean_field_val(record_data.get("blood_pressure") or vitals.get("bp") or h_asmt.get("blood_pressure_mmhg")),
             _clean_num_val(record_data.get("bp_percentile") or paed.get("bp_percentile")),
             _clean_field_val(record_data.get("bp_classification") or paed.get("bp_classification")),
-            _clean_field_val(record_data.get("pulse") or vitals.get("pulse")),
-            _clean_num_val(record_data.get("spinal_caliper_atr") or paed.get("spinal_caliper_atr")),
+            _clean_field_val(record_data.get("pulse") or vitals.get("pulse") or h_asmt.get("pulse_bpm")),
+            _clean_num_val(record_data.get("spinal_caliper_atr") or paed.get("spinal_caliper_atr") or paed.get("atr_degrees") or h_asmt.get("spinal_caliper_atr") or h_asmt.get("atr_degrees")),
             _clean_field_val(record_data.get("head_circumference") or vitals.get("head_circumference")),
             _clean_field_val(record_data.get("muac") or vitals.get("muac")),
             _clean_field_val(record_data.get("screening_type") or sr.get("screening_type") or "School Health Screening"),
@@ -1855,27 +1874,28 @@ def insert_paediatric_record(record_data: Dict[str, Any], db_path: str = DEFAULT
             _clean_field_val(record_data.get("address") or p_info.get("address")),
             _clean_field_val(record_data.get("birth_history") or sr.get("birth_history")),
             _clean_field_val(record_data.get("milestones") or sr.get("milestones")),
-            _clean_field_val(record_data.get("immunization_status") or sr.get("immunization_status")),
+            _clean_field_val(record_data.get("immunization_status") or sr.get("immunization_status") or history.get("vaccinated_for_age")),
             _clean_field_val(record_data.get("dietary_habits") or sr.get("dietary_habits")),
-            _clean_field_val(record_data.get("known_allergies") or history.get("allergy")),
-            _clean_field_val(record_data.get("vital_signs_status")),
-            _clean_field_val(record_data.get("gait_status") or sr.get("gait_status")),
-            _clean_field_val(record_data.get("ears_hearing_status") or sr.get("systemic_examination", {}).get("ear")),
-            _clean_field_val(record_data.get("otoscopy_findings") or sr.get("otoscopy_findings")),
-            _clean_field_val(record_data.get("oral_cavity_throat") or sr.get("systemic_examination", {}).get("throat")),
-            _clean_field_val(record_data.get("lymph_nodes") or sr.get("general_signs", {}).get("lymphadenopathy")),
-            json.dumps(record_data.get("systemic_findings") or sr.get("systemic_examination") or {}),
-            _clean_field_val(record_data.get("vision_distant_right") or vision.get("right_eye")),
-            _clean_field_val(record_data.get("vision_distant_left") or vision.get("left_eye")),
+            _clean_field_val(record_data.get("known_allergies") or history.get("known_allergies") or history.get("allergy")),
+            _clean_field_val(record_data.get("vital_signs_status") or h_asmt.get("vital_signs_status")),
+            _clean_field_val(record_data.get("gait_status") or sr.get("gait_status") or h_asmt.get("gait_status")),
+            _clean_field_val(record_data.get("ears_hearing_status") or sr.get("systemic_examination", {}).get("otoscope_right_ear") or sr.get("systemic_examination", {}).get("ear")),
+            _clean_field_val(record_data.get("otoscopy_findings") or sr.get("otoscopy_findings") or sr.get("systemic_examination", {}).get("otoscope_right_ear")),
+            _clean_field_val(record_data.get("oral_cavity_throat") or sr.get("systemic_examination", {}).get("sys_throat") or sr.get("systemic_examination", {}).get("throat")),
+            _clean_field_val(record_data.get("lymph_nodes") or h_asmt.get("lymphadenopathy") or sr.get("general_signs", {}).get("lymphadenopathy")),
+            json.dumps(record_data.get("systemic_findings") or sr.get("system_examination") or sr.get("systemic_examination") or {}),
+            _clean_field_val(record_data.get("vision_distant_right") or vision.get("distant_vision_right") or vision.get("right_eye")),
+            _clean_field_val(record_data.get("vision_distant_left") or vision.get("distant_vision_left") or vision.get("left_eye")),
             _clean_field_val(record_data.get("color_vision") or sr.get("color_vision")),
             _clean_field_val(record_data.get("squint_strabismus") or sr.get("squint_strabismus")),
-            _clean_field_val(record_data.get("dental_caries") or dental.get("dental_abnormality")),
+            _clean_field_val(record_data.get("dental_caries") or record_data.get("dental_abnormality") or dental.get("abnormality") or dental.get("dental_abnormality")),
             _clean_field_val(record_data.get("malocclusion") or sr.get("malocclusion")),
-            _clean_field_val(record_data.get("oral_hygiene") or dental.get("dental_status")),
+            _clean_field_val(record_data.get("oral_hygiene") or dental.get("normal") or dental.get("dental_status")),
             _clean_field_val(record_data.get("examination_details")),
-            _clean_field_val(record_data.get("referral_specialist") or referral.get("specialist")),
+            _clean_field_val(record_data.get("referral_specialist") or referral.get("specialist_referred_to") or referral.get("specialist")),
             _clean_field_val(record_data.get("referral_reason") or referral.get("reason")),
             _clean_field_val(record_data.get("referral_details")),
+            _clean_field_val(record_data.get("doctor_advice") or referral.get("doctor_advice") or sr.get("doctor_advice")),
             json.dumps(record_data.get("paediatric_alerts") or paed.get("paediatric_alerts") or []),
             1 if record_data.get("consent_given", True) else 0,
             _clean_field_val(record_data.get("consent_signature")),
@@ -2466,203 +2486,41 @@ def get_overall_stats(db_path: str = DEFAULT_DB_PATH) -> Dict[str, int]:
 
 # --- Camp Analytics Engine ---
 
-def get_camp_analytics(camp_id: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def get_camp_analytics(camp_id: Optional[str] = None, db_path: str = DEFAULT_DB_PATH, community_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     """Compute aggregate analytics for charts and clinical dashboard."""
     if is_postgres_mode(db_path):
         from backend.services.postgres_service import postgres_service
-        return postgres_service.get_camp_analytics(camp_id=camp_id)
+        return postgres_service.get_camp_analytics(camp_id=camp_id, community_ids=community_ids)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
-        
-        where = "WHERE camp_id = ?" if camp_id else ""
-        params = [camp_id] if camp_id else []
+        clauses = []
+        params: List[Any] = []
+        if camp_id:
+            clauses.append("r.camp_id = ?")
+            params.append(camp_id)
+        elif community_ids:
+            placeholders = ",".join("?" for _ in community_ids)
+            clauses.append(f"r.community_id IN ({placeholders})")
+            params.extend(community_ids)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        # Total counts
-        # SQL Injection Fix: Use proper WHERE clause construction
-        where_sql = "WHERE camp_id = ?" if camp_id else ""
-        query = f"""
-            SELECT 
-                COUNT(*) AS total,
-                SUM(CASE WHEN status = 'reviewed' THEN 1 ELSE 0 END) AS reviewed,
-                SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) AS needs_review,
-                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
-            FROM records {where_sql};
-        """
-        cursor.execute(query, params)
-        summary = cursor.fetchone()
-        total = summary["total"] or 0
-        reviewed = summary["reviewed"] or 0
-        needs_review = summary["needs_review"] or 0
-        failed = summary["failed"] or 0
+        cursor.execute(
+            f"""
+            SELECT r.status, r.gender, r.age, r.height, r.weight, r.blood_pressure,
+                   r.examination_details, r.referral_details, r.extraction_notes,
+                   r.structured_record, r.is_paediatric, r.target_group, r.created_at,
+                   p.spinal_caliper_atr AS spinal_caliper_atr
+            FROM records r
+            LEFT JOIN paediatric_records p ON p.id = r.id
+            {where_sql};
+            """,
+            params,
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
 
-        # Gender breakdown
-        # SQL Injection Fix: Use proper WHERE clause construction
-        query = f"""
-            SELECT 
-                COALESCE(gender, 'Unspecified') AS g,
-                COUNT(*) AS c 
-            FROM records {where_sql}
-            GROUP BY g;
-        """
-        cursor.execute(query, params)
-        gender_map = {"Male": 0, "Female": 0, "Other": 0}
-        for row in cursor.fetchall():
-            g = (row["g"] or "").capitalize()
-            if "Male" in g:
-                gender_map["Male"] += row["c"]
-            elif "Female" in g:
-                gender_map["Female"] += row["c"]
-            else:
-                gender_map["Other"] += row["c"]
-
-        # Age and BP analysis
-        # SQL Injection Fix: Use proper WHERE clause construction
-        query = f"SELECT age, blood_pressure, examination_details, referral_details, extraction_notes, created_at FROM records {where_sql};"
-        cursor.execute(query, params)
-        rows = cursor.fetchall()
-
-        age_groups = {"0-18": 0, "19-35": 0, "36-55": 0, "56+": 0}
-        valid_ages = []
-
-        bp_classes = {
-            "Normal (<120/80)": 0,
-            "Elevated (120-129/<80)": 0,
-            "Stage 1 (130-139/80-89)": 0,
-            "Stage 2 (>=140/>=90)": 0,
-            "Unspecified": 0
-        }
-
-        vision_stats = {"normal": 0, "refraction_deficit": 0, "cataract_suspect": 0}
-        dental_stats = {"healthy": 0, "caries_identified": 0}
-        pallor_stats = {"normal": 0, "pallor_positive": 0}
-        referral_counts = {
-            "Cardiology": 0,
-            "Ophthalmology": 0,
-            "Dental": 0,
-            "General Hospital": 0,
-            "No Referral Required": 0
-        }
-
-        daily_counts: Dict[str, int] = {}
-
-        for r in rows:
-            # Date volume
-            created = r["created_at"] or ""
-            d_str = created[:10] if len(created) >= 10 else "Recent"
-            daily_counts[d_str] = daily_counts.get(d_str, 0) + 1
-
-            # Age parsing with error logging
-            try:
-                raw_age = str(r["age"] or "").strip()
-                import re
-                num_match = re.search(r'\d+', raw_age)
-                if num_match:
-                    age_val = int(num_match.group(0))
-                    valid_ages.append(age_val)
-                    if age_val <= 18:
-                        age_groups["0-18"] += 1
-                    elif age_val <= 35:
-                        age_groups["19-35"] += 1
-                    elif age_val <= 55:
-                        age_groups["36-55"] += 1
-                    else:
-                        age_groups["56+"] += 1
-            except Exception as e:
-                logger.debug("Failed to parse age value '%s': %s", r.get("age"), e)
-
-            # BP classification
-            bp_str = str(r["blood_pressure"] or "").strip()
-            classified = False
-            if "/" in bp_str:
-                parts = bp_str.split("/")
-                try:
-                    import re
-                    sys_m = re.search(r'\d+', parts[0])
-                    dia_m = re.search(r'\d+', parts[1])
-                    if sys_m and dia_m:
-                        sys_val = int(sys_m.group(0))
-                        dia_val = int(dia_m.group(0))
-                        if sys_val >= 140 or dia_val >= 90:
-                            bp_classes["Stage 2 (>=140/>=90)"] += 1
-                        elif sys_val >= 130 or dia_val >= 80:
-                            bp_classes["Stage 1 (130-139/80-89)"] += 1
-                        elif sys_val >= 120 and dia_val < 80:
-                            bp_classes["Elevated (120-129/<80)"] += 1
-                        else:
-                            bp_classes["Normal (<120/80)"] += 1
-                        classified = True
-                except Exception as e:
-                    logger.debug("Failed to parse blood pressure '%s': %s", bp_str, e)
-            if not classified:
-                bp_classes["Unspecified"] += 1
-
-            # Vision, Dental, Pallor & Referral screening indicators
-            exam_text = (str(r["examination_details"] or "") + " " + str(r["extraction_notes"] or "")).lower()
-            ref_text = str(r["referral_details"] or "").lower()
-
-            # Vision
-            if "cataract" in exam_text or "cataract" in ref_text:
-                vision_stats["cataract_suspect"] += 1
-            elif any(w in exam_text or w in ref_text for w in ["vision", "eye", "blur", "refraction", "spectacles", "glasses"]):
-                vision_stats["refraction_deficit"] += 1
-            else:
-                vision_stats["normal"] += 1
-
-            # Dental
-            if any(w in exam_text or w in ref_text for w in ["dental", "caries", "teeth", "tooth", "cavity", "gum", "periodont"]):
-                dental_stats["caries_identified"] += 1
-            else:
-                dental_stats["healthy"] += 1
-
-            # Pallor / Anemia
-            if any(w in exam_text for w in ["pallor", "pale", "anemia", "anemic", "hb low"]):
-                pallor_stats["pallor_positive"] += 1
-            else:
-                pallor_stats["normal"] += 1
-
-            # Specialty Referrals
-            if any(w in ref_text for w in ["cardio", "heart", "ecg"]):
-                referral_counts["Cardiology"] += 1
-            elif any(w in ref_text for w in ["eye", "ophthalm", "vision", "cataract"]):
-                referral_counts["Ophthalmology"] += 1
-            elif any(w in ref_text for w in ["dental", "tooth", "teeth"]):
-                referral_counts["Dental"] += 1
-            elif ref_text and len(ref_text) > 3 and "no referral" not in ref_text:
-                referral_counts["General Hospital"] += 1
-            else:
-                referral_counts["No Referral Required"] += 1
-
-        avg_age = round(sum(valid_ages) / len(valid_ages), 1) if valid_ages else 0.0
-        review_rate = round((reviewed / total * 100), 1) if total > 0 else 0.0
-        abnormal_bp = bp_classes["Stage 1 (130-139/80-89)"] + bp_classes["Stage 2 (>=140/>=90)"]
-
-        # Sort daily volume
-        sorted_daily = [{"date": k, "count": v} for k, v in sorted(daily_counts.items())]
-
-        return {
-            "camp_id": camp_id,
-            "total_patients": total,
-            "reviewed": reviewed,
-            "needs_review": needs_review,
-            "failed": failed,
-            "review_rate_pct": review_rate,
-            "avg_age": avg_age,
-            "abnormal_bp_count": abnormal_bp,
-            "gender_distribution": gender_map,
-            "age_distribution": age_groups,
-            "bp_classification": bp_classes,
-            "vision_screening": vision_stats,
-            "dental_screening": dental_stats,
-            "pallor_indicators": pallor_stats,
-            "referral_breakdown": referral_counts,
-            "triage_distribution": {
-                "reviewed": reviewed,
-                "needs_review": needs_review,
-                "failed": failed
-            },
-            "daily_volume": sorted_daily
-        }
+    from backend.services.analytics_service import compute_camp_analytics_from_rows
+    return compute_camp_analytics_from_rows(rows, camp_id=camp_id)
 
 # --- Community (Organization / Workspace) Management ---
 
@@ -2813,7 +2671,7 @@ def revoke_community_member(community_id: str, doctor_id: str, db_path: str = DE
 
 # --- Doctor Profile Management ---
 
-def get_or_create_doctor(email: str, full_name: str, specialization: str = "General Physician", avatar_url: Optional[str] = None, auth_id: Optional[str] = None, community_id: Optional[str] = None, community_code: Optional[str] = None, community_role: str = "doctor", db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def get_or_create_doctor(email: str, full_name: str, specialization: str = "General Physician", avatar_url: Optional[str] = None, auth_id: Optional[str] = None, community_id: Optional[str] = None, community_code: Optional[str] = None, community_role: str = "worker", db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Retrieve or create doctor profile in local SQLite with community attribution."""
     init_db(db_path)
     now = datetime.now(timezone.utc).isoformat()
@@ -2863,8 +2721,8 @@ def get_doctor_profile(doctor_id_or_email: str, db_path: str = DEFAULT_DB_PATH) 
         cursor = conn.cursor()
         cursor.execute("""
             SELECT * FROM doctors 
-            WHERE id = ? OR LOWER(email) = LOWER(?) OR LOWER(full_name) = LOWER(?);
-        """, (doctor_id_or_email, doctor_id_or_email, doctor_id_or_email))
+            WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?) OR LOWER(full_name) = LOWER(?);
+        """, (doctor_id_or_email, doctor_id_or_email, doctor_id_or_email, doctor_id_or_email))
         row = cursor.fetchone()
         if not row:
             # Fallback for demo doctor
@@ -2905,14 +2763,24 @@ def get_doctor_profile(doctor_id_or_email: str, db_path: str = DEFAULT_DB_PATH) 
             doc["community_code"] = "HEALTH-2026"
             doc["community_members_count"] = 1
 
-        # Compute doctor activity stats
-        cursor.execute("SELECT COUNT(*) AS c FROM records WHERE scanned_by = ? OR scanned_by = ?;", (doc["full_name"], doc["id"]))
+        # Compute doctor activity stats across id, auth_id, and full_name
+        auth_id_val = doc.get("auth_id") or doc["id"]
+        cursor.execute(
+            "SELECT COUNT(*) AS c FROM records WHERE scanned_by IN (?, ?, ?);",
+            (doc["full_name"], doc["id"], auth_id_val),
+        )
         doc["total_scans"] = cursor.fetchone()["c"] or 0
 
-        cursor.execute("SELECT COUNT(*) AS c FROM records WHERE reviewed_by = ? OR reviewed_by = ?;", (doc["full_name"], doc["id"]))
+        cursor.execute(
+            "SELECT COUNT(*) AS c FROM records WHERE reviewed_by IN (?, ?, ?);",
+            (doc["full_name"], doc["id"], auth_id_val),
+        )
         doc["total_reviews"] = cursor.fetchone()["c"] or 0
 
-        cursor.execute("SELECT COUNT(DISTINCT camp_id) AS c FROM records WHERE scanned_by = ? OR reviewed_by = ?;", (doc["full_name"], doc["full_name"]))
+        cursor.execute(
+            "SELECT COUNT(DISTINCT camp_id) AS c FROM records WHERE scanned_by IN (?, ?, ?) OR reviewed_by IN (?, ?, ?);",
+            (doc["full_name"], doc["id"], auth_id_val, doc["full_name"], doc["id"], auth_id_val),
+        )
         doc["camps_count"] = cursor.fetchone()["c"] or 0
 
         return doc
@@ -3014,7 +2882,7 @@ def check_duplicate_record(camp_id: str, person_name: str, phone: Optional[str] 
 
 # --- Tokenized Invites Management ---
 
-def create_invite(community_id: str, email: Optional[str] = None, role: str = "worker", expires_hours: int = 72, created_by: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def create_invite(community_id: str, email: Optional[str] = None, role: str = "worker", expires_hours: int = 72, created_by: Optional[str] = None, db_path: str = DEFAULT_DB_PATH, code: Optional[str] = None) -> Dict[str, Any]:
     """Generate a single-use or time-bound invite token for onboarding healthcare staff."""
     init_db(db_path)
     clean_role = (role or "worker").strip().lower()
@@ -3025,7 +2893,7 @@ def create_invite(community_id: str, email: Optional[str] = None, role: str = "w
     expires_at = (now + timedelta(hours=expires_hours)).isoformat()
     inv_id = f"inv_{os.urandom(4).hex()}"
     prefix = "ADM" if clean_role == "community_admin" else "WRK"
-    code = f"INV-{prefix}-{os.urandom(3).hex().upper()}"
+    code = (code or f"INV-{prefix}-{os.urandom(3).hex().upper()}").strip().upper()
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -4514,18 +4382,24 @@ def save_private_file(
     try:
         from backend.services.supabase_service import supabase_service
         if supabase_service.is_configured():
-            supabase_service.save_file_metadata(
-                file_id=file_id,
-                org_id=org_id,
-                storage_path=storage_path,
-                file_type=file_type,
-                original_filename=filename,
-                mime_type=mime_type,
-                file_size=len(data),
-                record_id=record_id
-            )
+            import threading as _threading
+            def _bg_save_file_meta():
+                try:
+                    supabase_service.save_file_metadata(
+                        file_id=file_id,
+                        org_id=org_id,
+                        storage_path=storage_path,
+                        file_type=file_type,
+                        original_filename=filename,
+                        mime_type=mime_type,
+                        file_size=len(data),
+                        record_id=record_id
+                    )
+                except Exception as sup_file_err:
+                    logger.debug("Failed to mirror file metadata to Supabase: %s", sup_file_err)
+            _threading.Thread(target=_bg_save_file_meta, daemon=True).start()
     except Exception as sup_file_err:
-        logger.debug("Failed to mirror file metadata to Supabase: %s", sup_file_err)
+        logger.debug("Failed to start background file metadata sync: %s", sup_file_err)
 
     return file_id
 
@@ -4813,10 +4687,10 @@ def log_export_audit(
     now = datetime.now(timezone.utc).isoformat()
     scope_str = json.dumps(export_scope) if isinstance(export_scope, (dict, list)) else str(export_scope or "{}")
 
-    # If Supabase is configured, attempt Supabase insertion
+    # If Supabase is configured and backend is not forced to sqlite, attempt Supabase insertion
     try:
         from backend.services.supabase_service import supabase_service
-        if supabase_service.is_configured():
+        if os.getenv("DATABASE_BACKEND", "").strip().lower() != "sqlite" and supabase_service.is_configured():
             try:
                 from flask import g
                 user_email = getattr(g, "user_email", None) or (getattr(g, "current_user", {}).get("email") if isinstance(getattr(g, "current_user", None), dict) else None) or "admin@export.audit"

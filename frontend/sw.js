@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261119_v17_class_section_fix';
+const CACHE_VERSION = 'ink2i-v20261128_v38_excel_download_fix';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -37,7 +37,7 @@ self.addEventListener('install', (event) => {
     caches.open(CACHE_VERSION).then((cache) => {
       // Cache what we can; ignore failures for assets that may not exist yet
       return Promise.allSettled(
-        STATIC_ASSETS.map((url) => cache.add(url).catch(() => {}))
+        STATIC_ASSETS.map((url) => cache.add(url).catch(() => { }))
       );
     }).then(() => self.skipWaiting())
   );
@@ -96,8 +96,8 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
   if (url.pathname.startsWith('/api/')) return;
 
-  // HTML navigation documents: Network-first with offline cache fallback
-  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html')) {
+  // HTML, JS, and CSS documents: Network-first with offline cache fallback
+  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html') || url.pathname.endsWith('.js') || url.pathname.endsWith('.css')) {
     event.respondWith(
       (async () => {
         try {
@@ -143,7 +143,7 @@ self.addEventListener('fetch', (event) => {
               if (fullRes.ok) {
                 caches.open(CACHE_VERSION).then((c) => c.put(request.url, fullRes));
               }
-            }).catch(() => {});
+            }).catch(() => { });
           } else if (response.ok && response.type === 'basic') {
             const clone = response.clone();
             const c = await caches.open(CACHE_VERSION);

@@ -8,10 +8,12 @@ Falls back seamlessly to local SQLite if Supabase credentials are not configured
 import os
 import json
 import time
+import uuid
 import logging
 import threading
 import atexit
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 import requests
@@ -160,7 +162,7 @@ class SupabaseService:
         self._circuit_open_until = 0.0
         self._last_error = ""
 
-    def _record_failure(self, error: Exception, cooldown: float = 60.0):
+    def _record_failure(self, error: Exception, cooldown: float = 15.0):
         """Record network failure and trip circuit breaker to prevent lagging requests."""
         self._failure_count += 1
         self._last_error = str(error)
@@ -168,7 +170,7 @@ class SupabaseService:
         is_dns_or_conn = any(term in err_msg for term in (
             "NameResolutionError", "Failed to resolve", "ConnectionRefused", "Max retries exceeded", "ConnectionError"
         ))
-        trip_duration = 180.0 if is_dns_or_conn else cooldown
+        trip_duration = 45.0 if is_dns_or_conn else cooldown
         self._circuit_open_until = time.time() + trip_duration
         if self._failure_count <= 2:
             logger.warning(
@@ -212,22 +214,19 @@ class SupabaseService:
                     return dict(self._table_cache)
 
             status = {"camps": False, "records": False}
-            try:
-                r = self._session.get(f"{self.url}/rest/v1/camps?limit=1", headers=self._headers(), timeout=3)
-                status["camps"] = (r.status_code == 200)
-                if status["camps"]:
-                    self._record_success()
-            except Exception as e:
-                self._record_failure(e)
-                # Never cache failed or inconclusive checks as successful
-                self._table_cache = None
-                self._table_cache_expires_at = 0.0
-                return status
+            headers = self._headers()
+
+            def _probe(table_name: str) -> bool:
+                r = self._session.get(f"{self.url}/rest/v1/{table_name}?limit=1", headers=headers, timeout=3)
+                return r.status_code == 200
 
             try:
-                r = self._session.get(f"{self.url}/rest/v1/records?limit=1", headers=self._headers(), timeout=3)
-                status["records"] = (r.status_code == 200)
-                if status["records"]:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_camps = pool.submit(_probe, "camps")
+                    fut_records = pool.submit(_probe, "records")
+                    status["camps"] = fut_camps.result()
+                    status["records"] = fut_records.result()
+                if status["camps"] or status["records"]:
                     self._record_success()
             except Exception as e:
                 self._record_failure(e)
@@ -266,19 +265,21 @@ class SupabaseService:
                 )
             ]
 
-            # Fetch records summary to compute stats
-            rec_url = f"{self.url}/rest/v1/records?select=id,camp_id,status,person_name"
+            if not camps:
+                self._record_success()
+                return []
+
+            # Fetch minimal record columns scoped to active camp IDs
+            camp_ids = [str(c["id"]) for c in camps if c.get("id")]
+            rec_url = f"{self.url}/rest/v1/records?select=camp_id,status&status=neq.archived_mock"
             if community_id:
                 rec_url += f"&community_id=eq.{community_id}"
+            elif camp_ids and len(camp_ids) <= 100:
+                rec_url += f"&camp_id=in.({','.join(camp_ids)})"
             rec_res = self._session.get(rec_url, headers=self._headers(), timeout=5)
             rec_res.raise_for_status()
             self._record_success()
-            records = [
-                rec for rec in rec_res.json()
-                if rec.get("status") != "archived_mock" and
-                not (rec.get("person_name") or "").startswith("[PURGED") and
-                "demo" not in (rec.get("id") or "").lower()
-            ]
+            records = rec_res.json() or []
 
             # Group stats by camp_id
             stats_by_camp: Dict[str, Dict[str, int]] = {}
@@ -308,6 +309,7 @@ class SupabaseService:
                     "location": c.get("location") or "Chennai Health Camp",
                     "target_group": c.get("target_group") or "adult",
                     "community_id": c.get("community_id"),
+                    "camp_code": c.get("camp_code"),
                     "created_by": c.get("created_by"),
                     "status": c.get("status") or "active",
                     "expected_records": expected,
@@ -782,29 +784,40 @@ class SupabaseService:
             timeout=10
         )
         res.raise_for_status()
+        self._record_success()
 
-        # Child table routing
+        # Child table routing asynchronously so single-record sync finishes in 1 RTT
+        def _bg_child_upsert():
+            try:
+                child_headers = {**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"}
+                if is_paed == 0:
+                    adult_payload = self._build_adult_payload(record_data, rec_id, now)
+                    self._session.post(
+                        f"{self.url}/rest/v1/adult_records",
+                        headers=child_headers,
+                        json=adult_payload,
+                        timeout=5
+                    )
+                else:
+                    paed_payload = self._build_paediatric_payload(record_data, rec_id, now)
+                    self._session.post(
+                        f"{self.url}/rest/v1/paediatric_records",
+                        headers=child_headers,
+                        json=paed_payload,
+                        timeout=5
+                    )
+            except Exception as child_err:
+                logger.warning("Supabase child record insert notice: %s", child_err)
+
+        threading.Thread(target=_bg_child_upsert, daemon=True).start()
+
         try:
-            if is_paed == 0:
-                adult_payload = self._build_adult_payload(record_data, rec_id, now)
-                self._session.post(
-                    f"{self.url}/rest/v1/adult_records",
-                    headers={**self._headers(), "Prefer": "resolution=merge-duplicates"},
-                    json=adult_payload,
-                    timeout=5
-                )
-            else:
-                paed_payload = self._build_paediatric_payload(record_data, rec_id, now)
-                self._session.post(
-                    f"{self.url}/rest/v1/paediatric_records",
-                    headers={**self._headers(), "Prefer": "resolution=merge-duplicates"},
-                    json=paed_payload,
-                    timeout=5
-                )
-        except Exception as child_err:
-            logger.warning("Supabase child record insert notice: %s", child_err)
-
-        return self.get_record_by_id(rec_id) or {
+            inserted_rows = res.json() if res.content else []
+            if isinstance(inserted_rows, list) and inserted_rows:
+                return self._normalize_record(inserted_rows[0])
+        except Exception:
+            pass
+        return {
             **payload,
             "structured_record": _safe_json_loads(payload["structured_record"], {}),
             "missing_fields": _safe_json_loads(payload["missing_fields"], []),
@@ -985,6 +998,9 @@ class SupabaseService:
                 timeout=10
             )
             res.raise_for_status()
+            rows = res.json() if res.content else []
+            if isinstance(rows, list) and rows:
+                return self._normalize_record(rows[0])
             return self.get_record_by_id(record_id)
         except Exception as e:
             logger.error("Supabase update_record error: %s", e)
@@ -1009,14 +1025,20 @@ class SupabaseService:
                 timeout=10
             )
             res.raise_for_status()
-            try:
-                self._session.patch(f"{self.url}/rest/v1/adult_records?id=eq.{record_id}", headers=self._headers(), json={"status": "approved", "updated_at": now}, timeout=5)
-            except Exception:
-                pass
-            try:
-                self._session.patch(f"{self.url}/rest/v1/paediatric_records?id=eq.{record_id}", headers=self._headers(), json={"status": "approved", "updated_at": now}, timeout=5)
-            except Exception:
-                pass
+
+            def _bg_child_approve():
+                hdrs = {**self._headers(), "Prefer": "return=minimal"}
+                body = {"status": "approved", "updated_at": now}
+                for tbl in ("adult_records", "paediatric_records"):
+                    try:
+                        self._session.patch(f"{self.url}/rest/v1/{tbl}?id=eq.{record_id}", headers=hdrs, json=body, timeout=5)
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_bg_child_approve, daemon=True).start()
+            rows = res.json() if res.content else []
+            if isinstance(rows, list) and rows:
+                return self._normalize_record(rows[0])
             return self.get_record_by_id(record_id)
         except Exception as e:
             logger.error("Supabase approve_record error: %s", e)
@@ -1412,6 +1434,7 @@ class SupabaseService:
         user_data = {
             "full_name": full_name.strip(),
             "account_type": clean_type,
+            "role": "community_admin" if clean_type == "doctor" else "worker",
             "specialization": specialization.strip() if clean_type == "doctor" else "Outreach Worker"
         }
         if metadata:
@@ -1658,7 +1681,7 @@ class SupabaseService:
                     # If active_only, skip if the community itself is deactivated
                     if active_only and comm.get("is_active") is False:
                         continue
-                    role_id = r.get("role_id") or "doctor"
+                    role_id = r.get("role_id") or "worker"
                     results.append({
                         "membership_id": r["id"],
                         "community_id": r["community_id"],
@@ -1674,6 +1697,36 @@ class SupabaseService:
         except Exception as e:
             logger.warning("Failed to fetch community memberships from Supabase: %s", e)
             return []
+
+    def ensure_community_membership(
+        self,
+        community_id: str,
+        user_id: str,
+        role_id: str = "worker",
+        status: str = "active"
+    ) -> bool:
+        """Ensure an active membership row exists for (community_id, user_id) in Supabase."""
+        if not self.is_available() or not community_id or not user_id:
+            return False
+        try:
+            chk_url = f"{self.url}/rest/v1/community_memberships?community_id=eq.{community_id}&user_id=eq.{user_id}&select=id,status&limit=1"
+            r_chk = self._session.get(chk_url, headers=self._headers(), timeout=5)
+            if r_chk.status_code == 200 and r_chk.json():
+                return True
+            import uuid
+            payload = {
+                "id": str(uuid.uuid4()),
+                "community_id": community_id,
+                "user_id": user_id,
+                "role_id": role_id if role_id in ("community_admin", "worker") else "worker",
+                "status": status,
+                "joined_at": datetime.now(timezone.utc).isoformat()
+            }
+            r_ins = self._session.post(f"{self.url}/rest/v1/community_memberships", headers=self._headers(), json=payload, timeout=5)
+            return r_ins.status_code in (200, 201)
+        except Exception as e:
+            logger.debug("Supabase ensure_community_membership error: %s", e)
+            return False
 
     def get_user_profile(self, user_id: str) -> Optional[Dict[str, Any]]:
         """Fetch public.users profile for a given user ID."""
@@ -2520,8 +2573,76 @@ class SupabaseService:
             self._record_failure(e)
             return False
 
+    @staticmethod
+    def _to_supabase_camp_uuid(raw_id: Optional[str]) -> str:
+        """Map local SQLite camp IDs deterministically to valid UUIDs for PostgREST."""
+        val = str(raw_id or "").strip()
+        if not val or val == "camp_default":
+            return "00000000-0000-0000-0000-000000000001"
+        try:
+            return str(uuid.UUID(val))
+        except (ValueError, TypeError, AttributeError):
+            return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"i2i-camp:{val}"))
+
+    @staticmethod
+    def _to_supabase_comm_uuid(raw_id: Optional[str]) -> Optional[str]:
+        """Map non-UUID local community IDs to the verified default community UUID."""
+        val = str(raw_id or "").strip()
+        if val:
+            try:
+                return str(uuid.UUID(val))
+            except (ValueError, TypeError, AttributeError):
+                pass
+        return "8bbf2a9d-cef9-4fda-a500-c163c0baed4d"
+
+    def _bulk_upsert(self, table: str, rows: List[Dict[str, Any]], chunk_size: int = 50) -> int:
+        """Upsert rows in concurrent chunked PostgREST batches to eliminate N+1 round-trips."""
+        if not rows:
+            return 0
+        bulk_headers = {**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"}
+        endpoint = f"{self.url}/rest/v1/{table}"
+        chunks = [rows[i:i + chunk_size] for i in range(0, len(rows), chunk_size)]
+
+        def _upsert_chunk(batch: List[Dict[str, Any]]) -> int:
+            try:
+                res = self._session.post(endpoint, headers=bulk_headers, json=batch, timeout=15)
+                if res.status_code in (200, 201, 204):
+                    return len(batch)
+                logger.warning(
+                    "Bulk upsert to %s failed (%s: %s); falling back to per-row in chunk.",
+                    table, res.status_code, (res.text or "")[:160]
+                )
+            except Exception as e:
+                logger.warning("Bulk upsert to %s error (%s); falling back to per-row in chunk.", table, e)
+
+            batch_synced = 0
+            for item in batch:
+                try:
+                    r_single = self._session.post(endpoint, headers=bulk_headers, json=item, timeout=10)
+                    if r_single.status_code in (200, 201, 204):
+                        batch_synced += 1
+                    else:
+                        logger.warning(
+                            "Single upsert %s row %s failed (%s: %s)",
+                            table, item.get("id"), r_single.status_code, (r_single.text or "")[:160]
+                        )
+                except Exception as item_err:
+                    logger.warning("Failed to sync %s row %s: %s", table, item.get("id"), item_err)
+            return batch_synced
+
+        if len(chunks) == 1:
+            synced = _upsert_chunk(chunks[0])
+        else:
+            synced = 0
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+                for count in pool.map(_upsert_chunk, chunks):
+                    synced += count
+        if synced > 0:
+            self._record_success()
+        return synced
+
     def sync_from_sqlite(self, db_path: str) -> Dict[str, int]:
-        """Optionally migrate or seed existing SQLite camps & records into Supabase."""
+        """Bulk-sync SQLite camps and records into Supabase via concurrent UUID-safe upserts."""
         if not self.is_configured():
             return {"camps": 0, "records": 0}
         
@@ -2530,67 +2651,65 @@ class SupabaseService:
         except ImportError:
             import database
 
-        camps = database.list_camps_with_stats(db_path)
-        records = database.list_records(camp_id=None, limit=1000, db_path=db_path)
-        
-        camps_synced = 0
-        records_synced = 0
-        
-        for c in camps:
-            try:
-                res = self._session.post(
-                    f"{self.url}/rest/v1/camps",
-                    headers={**self._headers(), "Prefer": "resolution=merge-duplicates"},
-                    json={
-                        "id": c["id"],
-                        "name": c["name"],
-                        "date_str": c.get("date_str") or "Today",
-                        "expected_records": c.get("expected_records", 100),
-                        "created_at": c.get("created_at") or datetime.now(timezone.utc).isoformat()
-                    },
-                    timeout=10
-                )
-                if res.status_code in (200, 201):
-                    camps_synced += 1
-            except Exception as e:
-                logger.warning("Failed to sync camp %s to Supabase: %s", c["id"], e)
+        camps = database.list_camps_with_stats(db_path) or []
+        records = database.list_records(camp_id=None, limit=10000, db_path=db_path) or []
+        if isinstance(records, dict):
+            records = records.get("records", [])
 
-        for r in records:
-            try:
-                res = self._session.post(
-                    f"{self.url}/rest/v1/records",
-                    headers={**self._headers(), "Prefer": "resolution=merge-duplicates"},
-                    json={
-                        "id": r["id"],
-                        "camp_id": r["camp_id"],
-                        "person_name": r.get("person_name") or "Unknown Patient",
-                        "age": r.get("age"),
-                        "gender": r.get("gender"),
-                        "height": r.get("height"),
-                        "weight": r.get("weight"),
-                        "blood_pressure": r.get("blood_pressure"),
-                        "examination_details": r.get("examination_details"),
-                        "referral_details": r.get("referral_details"),
-                        "missing_fields": r.get("missing_fields") or [],
-                        "uncertain_fields": r.get("uncertain_fields") or [],
-                        "extraction_notes": r.get("extraction_notes"),
-                        "structured_record": r.get("structured_record") or {},
-                        "status": r.get("status") or "needs_review",
-                        "page1_preview": r.get("page1_preview"),
-                        "page2_preview": r.get("page2_preview"),
-                        "reviewer_notes": r.get("reviewer_notes"),
-                        "reviewed_by": r.get("reviewed_by"),
-                        "reviewed_at": r.get("reviewed_at"),
-                        "created_at": r.get("created_at") or datetime.now(timezone.utc).isoformat(),
-                        "updated_at": r.get("updated_at") or datetime.now(timezone.utc).isoformat()
-                    },
-                    timeout=10
-                )
-                if res.status_code in (200, 201):
-                    records_synced += 1
-            except Exception as e:
-                logger.warning("Failed to sync record %s to Supabase: %s", r["id"], e)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        camp_payloads = [
+            {
+                "id": self._to_supabase_camp_uuid(c["id"]),
+                "name": c["name"],
+                "date_str": c.get("date_str") or "Today",
+                "expected_records": c.get("expected_records", 100),
+                "community_id": self._to_supabase_comm_uuid(c.get("community_id")),
+                "location": c.get("location") or "Chennai Health Camp",
+                "target_group": c.get("target_group") or "paediatric",
+                "status": c.get("status") or "active",
+                "created_at": c.get("created_at") or now_iso,
+                "updated_at": c.get("updated_at") or c.get("created_at") or now_iso
+            }
+            for c in camps if c.get("id")
+        ]
 
+        record_payloads = [
+            {
+                "id": str(r["id"]),
+                "camp_id": self._to_supabase_camp_uuid(r["camp_id"]),
+                "community_id": self._to_supabase_comm_uuid(r.get("community_id")),
+                "person_name": r.get("person_name") or "Unknown Patient",
+                "age": str(r.get("age")) if r.get("age") is not None else None,
+                "gender": r.get("gender"),
+                "height": str(r.get("height")) if r.get("height") is not None else None,
+                "weight": str(r.get("weight")) if r.get("weight") is not None else None,
+                "blood_pressure": r.get("blood_pressure"),
+                "examination_details": r.get("examination_details"),
+                "referral_details": r.get("referral_details"),
+                "missing_fields": _to_json_str(r.get("missing_fields"), "[]"),
+                "uncertain_fields": _to_json_str(r.get("uncertain_fields"), "[]"),
+                "extraction_notes": r.get("extraction_notes"),
+                "structured_record": _to_json_str(r.get("structured_record"), "{}"),
+                "status": r.get("status") or "needs_review",
+                "page1_preview": r.get("page1_preview"),
+                "page2_preview": r.get("page2_preview"),
+                "reviewer_notes": r.get("reviewer_notes"),
+                "reviewed_by": r.get("reviewed_by"),
+                "reviewed_at": r.get("reviewed_at"),
+                "scanned_by": r.get("scanned_by"),
+                "approved_by": r.get("approved_by"),
+                "approved_at": r.get("approved_at"),
+                "is_paediatric": 1 if r.get("is_paediatric") else 0,
+                "paediatric_alerts": _to_json_str(r.get("paediatric_alerts"), "[]"),
+                "target_group": r.get("target_group") or "paediatric",
+                "created_at": r.get("created_at") or now_iso,
+                "updated_at": r.get("updated_at") or now_iso
+            }
+            for r in records if r.get("id") and r.get("camp_id")
+        ]
+
+        camps_synced = self._bulk_upsert("camps", camp_payloads, chunk_size=50)
+        records_synced = self._bulk_upsert("records", record_payloads, chunk_size=50)
         return {"camps": camps_synced, "records": records_synced}
 
 

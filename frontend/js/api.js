@@ -46,8 +46,8 @@ async function request(path, options = {}) {
     }
     
     if (!res.ok) {
-      if (res.status === 401) {
-        // Return to login screen on 401 Unauthorized
+      if (res.status === 401 || (res.status === 403 && data && data.code === 'MISSING_TENANT_IDENTITY')) {
+        // Return to login screen on 401 Unauthorized or stale token lacking tenant identity
         // BUT: Don't redirect if we're on landing page (unauthenticated is expected there)
         localStorage.removeItem('auth_token');
         localStorage.removeItem('supabase_access_token');
@@ -144,11 +144,11 @@ export async function refreshAuthSession() {
         return data.access_token;
       }
     }
+    return null;
   } catch (e) {
     console.warn('Backend session refresh error:', e);
+    return null;
   }
-
-  return localStorage.getItem('auth_token');
 }
 
 // Refresh token periodically (every 10 minutes)
@@ -157,8 +157,13 @@ if (typeof window !== 'undefined') {
 }
 
 export const api = {
+  refreshAuthSession,
   async getStatus() {
     return request('/api/status');
+  },
+
+  async getMe() {
+    return request('/api/auth/me');
   },
 
   async getRealtimeConfig() {
@@ -194,6 +199,14 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
+    });
+  },
+
+  async workerJoin(campCode, workerName = '') {
+    return request('/api/auth/worker-join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ camp_code: campCode, worker_name: workerName })
     });
   },
 
@@ -278,6 +291,14 @@ export const api = {
 
   async getCommunities() {
     return request('/api/communities');
+  },
+
+  async rotateCampCode(campId) {
+    return request(`/api/camps/${encodeURIComponent(campId)}/rotate-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
   },
 
   async getCommunityMemberships(status = null) {
@@ -447,11 +468,32 @@ export const api = {
     const extractHeaders = qualityBypassed ? { 'X-Quality-Bypassed': '1' } : {};
     if (requestId) extractHeaders['X-Request-ID'] = requestId;
 
-    return request('/api/extract', {
+    const initialRes = await request('/api/extract?async=1', {
       method: 'POST',
       body: formData,
       headers: extractHeaders
     });
+
+    if (initialRes && initialRes.async && initialRes.job_id) {
+      const deadline = Date.now() + 120000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const job = await request(`/api/extract/jobs/${encodeURIComponent(initialRes.job_id)}`);
+        if (job && job.status === 'completed' && job.result) {
+          return job.result;
+        }
+        if (job && job.status === 'failed') {
+          const errPayload = job.result || {};
+          const errObj = new Error(errPayload.error || errPayload.message || 'AI extraction failed.');
+          errObj.status = job.http_status || 422;
+          errObj.data = errPayload;
+          throw errObj;
+        }
+      }
+      throw new Error('AI extraction timed out while waiting for server processing.');
+    }
+
+    return initialRes;
   },
 
   /**
@@ -496,7 +538,7 @@ export const api = {
     });
   },
 
-  async reviewRecord(recordId, updateData, reviewer = 'Attending Physician') {
+  async reviewRecord(recordId, updateData, reviewer = 'Camp Admin') {
     const res = await request(`/api/records/${encodeURIComponent(recordId)}/review`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -547,7 +589,17 @@ export const api = {
     return request(`/api/community/members${qs}`);
   },
 
-  async inviteDoctorToCommunity(email, role = 'doctor', expiresHours = 72) {
+  async getWorkerActivity(communityId = null) {
+    const qs = communityId ? `?community_id=${encodeURIComponent(communityId)}` : '';
+    return request(`/api/community/worker-activity${qs}`);
+  },
+
+  async getCommunityNotifications(communityId = null) {
+    const qs = communityId ? `?community_id=${encodeURIComponent(communityId)}` : '';
+    return request(`/api/community/notifications${qs}`);
+  },
+
+  async inviteDoctorToCommunity(email, role = 'worker', expiresHours = 72) {
     return request('/api/community/invite', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -602,7 +654,7 @@ export const api = {
     return request('/api/admin/billing');
   },
 
-  async lockRecord(recordId, doctorName = 'Attending Physician') {
+  async lockRecord(recordId, doctorName = 'Camp Admin') {
     return request(`/api/records/${encodeURIComponent(recordId)}/lock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -610,7 +662,7 @@ export const api = {
     });
   },
 
-  async unlockRecord(recordId, doctorName = 'Attending Physician') {
+  async unlockRecord(recordId, doctorName = 'Camp Admin') {
     return request(`/api/records/${encodeURIComponent(recordId)}/unlock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -618,7 +670,7 @@ export const api = {
     });
   },
 
-  async approveRecord(recordId, approvedBy = 'Attending Physician', recordUpdates = null) {
+  async approveRecord(recordId, approvedBy = 'Camp Admin', recordUpdates = null) {
     const payload = { approved_by: approvedBy };
     if (recordUpdates && typeof recordUpdates === 'object') {
       Object.assign(payload, recordUpdates);

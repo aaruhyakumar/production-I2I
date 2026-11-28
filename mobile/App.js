@@ -17,7 +17,7 @@ import {
 import { WebView } from 'react-native-webview';
 import DocumentScanner, { ResponseType } from 'react-native-document-scanner-plugin';
 
-const DEFAULT_SERVER_URL = 'https://i2i-final.onrender.com';
+const DEFAULT_SERVER_URL = __DEV__ ? 'http://localhost:5000' : 'https://i2i-final.onrender.com';
 
 export default function App() {
   const [currentUrl, setCurrentUrl] = useState(DEFAULT_SERVER_URL);
@@ -228,6 +228,11 @@ export default function App() {
         setStatusBarHidden(false);
       } else if (data.type === 'START_NATIVE_SCAN') {
         handleNativeScan(data);
+      } else if (data.type === 'DOWNLOAD_FILE' && data.url && /^https?:\/\//i.test(data.url)) {
+        Linking.openURL(data.url).catch((err) => {
+          console.warn('File download openURL failed:', err);
+          Alert.alert('Download Failed', 'Could not open the export link in your browser.');
+        });
       } else if (data.type === 'HARDWARE_BACK_RESULT') {
         const matchesActive = activeBackIdRef.current !== null && (data.requestId === undefined || data.requestId === activeBackIdRef.current);
         if (!matchesActive) {
@@ -364,6 +369,13 @@ export default function App() {
           userAgent="Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.120 Mobile Safari/537.36"
           cameraPermissionExpires={Date.now() + 3600000}
           onOpenFileChooser={() => true}
+          onFileDownload={({ nativeEvent }) => {
+            if (nativeEvent && nativeEvent.downloadUrl && /^https?:\/\//i.test(nativeEvent.downloadUrl)) {
+              Linking.openURL(nativeEvent.downloadUrl).catch((err) => {
+                console.warn('onFileDownload openURL failed:', err);
+              });
+            }
+          }}
           onShouldStartLoadWithRequest={(request) => {
             return true;
           }}

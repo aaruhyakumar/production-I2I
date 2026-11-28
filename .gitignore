@@ -11,6 +11,8 @@ node_modules/
 
 # Databases & Local Demo Records
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 backend/clinic_records.db
@@ -52,6 +54,7 @@ Thumbs.db
 .env.*
 !.env.example
 backend/.env.render
+backend/.env.staging
 
 # Private sample and clinical data
 fixtures/

@@ -135,8 +135,8 @@ def _safe_int_env(var: str, default: int, lo: int, hi: int) -> int:
         logger.warning("Env %s=%r is not a valid integer; using default %d", var, raw, default)
         return default
 
-_ENV_MAX_EDGE    = _safe_int_env("IMAGE_MAX_EDGE_PX",  1568, 512, 4096)
-_ENV_QUALITY     = _safe_int_env("IMAGE_JPEG_QUALITY", 82,   50,  95)
+_ENV_MAX_EDGE    = _safe_int_env("IMAGE_MAX_EDGE_PX",  1400, 512, 4096)
+_ENV_QUALITY     = _safe_int_env("IMAGE_JPEG_QUALITY", 80,   50,  95)
 # Contrast enhancement is DISABLED by default until the Stage 2 benchmark
 # confirms benefit.  Set IMAGE_CONTRAST_ENHANCE=1 to enable.
 _ENV_CONTRAST_EN = os.getenv("IMAGE_CONTRAST_ENHANCE", "0").strip() in ("1", "true", "yes")
@@ -396,8 +396,8 @@ class UnifiedAIPipeline(AIService):
         provider: Optional[str] = None,
         model: Optional[str] = None,
         fallback_model: Optional[str] = None,
-        timeout_seconds: int = 60,
-        max_retries: int = 2
+        timeout_seconds: int = 45,
+        max_retries: int = 1
     ):
         self.explicit_key = (api_key or "").strip()
         self.provider = detect_ai_provider(self.explicit_key, fallback=provider)
@@ -480,9 +480,10 @@ class UnifiedAIPipeline(AIService):
                 "text": prompt
             }
         ]
+        max_output_tokens = int(os.getenv("AI_MAX_OUTPUT_TOKENS", "4000"))
         payload = {
             "model": model,
-            "max_tokens": 4000,
+            "max_tokens": max_output_tokens,
             "messages": [{"role": "user", "content": content_blocks}]
         }
 
@@ -692,13 +693,18 @@ class UnifiedAIPipeline(AIService):
         calls.append(primary_res)
 
         if not primary_res.get("success"):
-            return {
+            err_res = {
                 "success": False,
                 "error": primary_res.get("error", "Primary model call failed"),
                 "code": primary_res.get("code", "PRIMARY_CALL_FAILED"),
                 "manual_entry_allowed": True,
-                "calls": calls
+                "calls": calls,
             }
+            sc = primary_res.get("http_status") or primary_res.get("status_code")
+            if isinstance(sc, int):
+                err_res["status_code"] = sc
+                err_res["http_status"] = 422 if sc == 400 else sc
+            return err_res
 
         # 3. Parse JSON & Validate Schema
         t_norm_start = time.monotonic()
