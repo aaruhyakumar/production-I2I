@@ -435,7 +435,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     doc_row = cur.fetchone()
                     if doc_row and doc_row[0]:
                         raw_doc_role = str(doc_row[0]).strip().lower()
-                        user_role = raw_doc_role if raw_doc_role in ("community_admin", "worker") else None
+                        if raw_doc_role in ("doctor", "admin", "community_admin"):
+                            user_role = "community_admin"
+                        elif raw_doc_role == "worker":
+                            user_role = "worker"
+                        else:
+                            user_role = None
             except Exception:
                 pass
             if (not user_role or user_role in ("authenticated", "anon", "")) and (database.is_postgres_mode() or is_supabase_enabled()):
@@ -445,8 +450,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                         doc = postgres_service.get_doctor_profile(str(g.user_id))
                         if doc and doc.get("is_active", True) and doc.get("community_role"):
                             r = str(doc["community_role"]).strip().lower()
-                            if r in ("community_admin", "worker"):
-                                user_role = r
+                            if r in ("doctor", "admin", "community_admin"):
+                                user_role = "community_admin"
+                            elif r == "worker":
+                                user_role = "worker"
                     if (not user_role or user_role in ("authenticated", "anon", "")) and is_supabase_enabled():
                         mems = supabase_service.get_user_community_memberships(str(g.user_id), active_only=True)
                         for m in mems or []:
@@ -4801,8 +4808,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         with database.get_db_connection(db_path) as conn:
             cur = conn.cursor()
             existing_row = cur.execute("SELECT id, community_role, community_id, community_code FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
-            if not active_role and existing_row and existing_row["community_role"] in ("community_admin", "worker"):
-                active_role = existing_row["community_role"]
+            if not active_role and existing_row and existing_row["community_role"]:
+                db_role = str(existing_row["community_role"]).strip().lower()
+                if db_role in ("community_admin", "doctor", "admin"):
+                    active_role = "community_admin"
             if not comm and existing_row and existing_row["community_id"] and existing_row["community_id"] != "comm_default":
                 comm = database.get_community_by_id(existing_row["community_id"], db_path=db_path)
 
@@ -4815,6 +4824,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 active_role = "worker"
             elif str(user_meta.get("account_type") or "").strip().lower() == "doctor":
                 active_role = "community_admin"
+
+        # Email+password Supabase accounts without explicit user/worker metadata are Clinic Admins
+        if not active_role:
+            active_role = "community_admin"
 
         # Strict role check when client explicitly chose Admin or Field Worker on login
         if expected_role and active_role and expected_role != active_role:
