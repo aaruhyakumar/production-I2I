@@ -147,7 +147,18 @@ SCOPED_DISAMBIGUATION = {
         "wax": "Wax Impaction",
         "cerumen": "Cerumen Impaction",
         "pediculosis": "Pediculosis (Head Lice)",
-        "pityriasis alba": "Pityriasis Alba"
+        "pediculosis capitis": "Pediculosis capitis (Head lice)",
+        "pityriasis alba": "Pityriasis Alba",
+        "alopeci": "Alopecia",
+        "aga": "Androgenetic alopecia",
+        "seb derm": "Seborrheic dermatitis",
+        "tinea capitis": "Tinea capitis",
+        "xerosis": "Dry skin (Xerosis)",
+        "hyperhidrosis": "Excessive sweating (Hyperhidrosis)",
+        "epistaxis": "Epistaxis (Nosebleed)",
+        "urticaria": "Urticaria (Hives)",
+        "tonsillectomy": "Tonsillectomy",
+        "adenoidectomy": "Adenoidectomy"
     },
     "dental": {
         "caries": "Dental Caries",
