@@ -299,9 +299,11 @@ export default function App() {
             <TouchableOpacity style={styles.iconButton} onPress={handleReload}>
               <Text style={styles.iconButtonText}>🔄</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.configButton} onPress={() => setShowConfig(!showConfig)}>
-              <Text style={styles.configButtonText}>⚙️ IP</Text>
-            </TouchableOpacity>
+            {__DEV__ && (
+              <TouchableOpacity style={styles.configButton} onPress={() => setShowConfig(!showConfig)}>
+                <Text style={styles.configButtonText}>⚙️ IP</Text>
+              </TouchableOpacity>
+            )}
           </View>
         </View>
       )}
@@ -347,7 +349,7 @@ export default function App() {
           ref={webViewRef}
           source={{ uri: currentUrl }}
           style={styles.webView}
-          webviewDebuggingEnabled={true}
+          webviewDebuggingEnabled={__DEV__}
           javaScriptEnabled={true}
           domStorageEnabled={true}
           startInLoadingState={true}
@@ -359,11 +361,11 @@ export default function App() {
             canGoBackRef.current = Boolean(navState && navState.canGoBack);
           }}
           allowsBackForwardNavigationGestures={true}
-          allowFileAccess={true}
+          allowFileAccess={__DEV__}
           allowFileAccessFromFileURLs={false}
           allowUniversalAccessFromFileURLs={false}
-          originWhitelist={['*']}
-          mixedContentMode="always"
+          originWhitelist={__DEV__ ? ['*'] : ['https://i2i-final.onrender.com*', 'ink2insight://*']}
+          mixedContentMode={__DEV__ ? 'always' : 'never'}
           cacheEnabled={false}
           cacheMode="LOAD_NO_CACHE"
           userAgent="Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.120 Mobile Safari/537.36"
@@ -377,7 +379,13 @@ export default function App() {
             }
           }}
           onShouldStartLoadWithRequest={(request) => {
-            return true;
+            if (__DEV__) return true;
+            const u = (request && request.url) || '';
+            return (
+              u.startsWith('https://i2i-final.onrender.com') ||
+              u.startsWith('ink2insight://') ||
+              u === 'about:blank'
+            );
           }}
           geolocationEnabled={true}
           setBuiltInZoomControls={false}

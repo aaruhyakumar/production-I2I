@@ -153,6 +153,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             f"CRITICAL CONFIGURATION ERROR: DATABASE_BACKEND='sqlite' is forbidden when APP_ENV={app_env!r}. "
             "PostgreSQL is required outside local development/testing."
         )
+
+    app.config.setdefault("MAX_CONTENT_LENGTH", 25 * 1024 * 1024)  # 25 MB max request size
     
     # Configure CORS with strict per-environment origin control
     raw_allowed = os.environ.get("CORS_ALLOWED_ORIGINS", "")
@@ -192,8 +194,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "Content-Type",
                 "Authorization",
                 "X-Access-Token",
-                "X-User-ID",
-                "X-Doctor-ID",
                 "X-Org-ID",
                 "X-Quality-Bypassed"
             ],
@@ -371,6 +371,28 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 g.org_id = file_org
                 g.community_id = file_org
                 return None
+
+        # Check short-lived signed export ticket (?ticket=...) so full JWTs are never exposed in export URLs
+        if (path.startswith("/api/export") or (path.startswith("/api/camps/") and path.endswith("/export"))) and request.args.get("ticket"):
+            try:
+                import jwt as pyjwt
+                ticket = request.args.get("ticket")
+                sec = os.environ.get("JWT_SECRET") or os.environ.get("SUPABASE_JWT_SECRET") or app.secret_key
+                t_claims = pyjwt.decode(ticket, sec, algorithms=["HS256"], options={"verify_exp": True})
+                if t_claims.get("purpose") == "export_ticket":
+                    g.current_user = t_claims
+                    g.user_id = t_claims.get("sub")
+                    g.user_role = t_claims.get("role")
+                    g.org_id = t_claims.get("org_id")
+                    g.community_id = t_claims.get("community_id")
+                    g.community_ids = t_claims.get("community_ids", [])
+                    return None
+            except Exception:
+                return jsonify({
+                    "error": "unauthorized",
+                    "message": "Invalid or expired export download ticket.",
+                    "code": "INVALID_EXPORT_TICKET"
+                }), 401
 
         from backend.services.auth_service import get_token_from_request, safe_decode_token, extract_claims
         token = get_token_from_request()
@@ -772,6 +794,27 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         t_start = getattr(g, "t_request_start", None)
         if t_start:
             response.headers["X-Response-Time"] = f"{((time.monotonic() - t_start) * 1000):.2f}ms"
+        # Global Security Headers
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=(self)")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
+        response.headers.pop("Server", None)
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "img-src 'self' data: blob: https:; "
+            "media-src 'self' blob:; "
+            "connect-src 'self' https://*.supabase.co wss://*.supabase.co; "
+            "frame-ancestors 'none'"
+        )
+        if os.environ.get("APP_ENV", "").strip().lower() in ("staging", "production"):
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         if request.path.startswith("/api/files/"):
             response.headers["Cache-Control"] = "private, no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
@@ -1471,6 +1514,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     @app.route("/api/camps/join", methods=["POST"])
     def join_camp_route():
         """Verified worker joins camp via 11-char camp code (e.g. CAMP-XXXXXX)."""
+        client_ip = request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr or "unknown"
+        if _is_camp_code_locked(client_ip):
+            return jsonify({"error": "Too many invalid camp code attempts. Please wait 5 minutes and try again.", "code": "TOO_MANY_ATTEMPTS"}), 429
+
         data = request.get_json(silent=True) or {}
         code = (data.get("camp_code") or data.get("code") or "").strip().upper()
         if not code:
@@ -1497,6 +1544,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         caller_comms = get_caller_communities()
         real_comms = [c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES and c != "comm_default"]
         camp = database.get_camp_by_code(code, db_path=db_path)
+        if not camp:
+            _record_camp_code_failure(client_ip)
+            return jsonify({"error": f"Invalid Camp Code '{code}'.", "code": "CAMP_NOT_FOUND"}), 404
+        if bool(camp.get("is_archived")):
+            return jsonify({"error": "This camp has been archived and can no longer be joined.", "code": "CAMP_ARCHIVED"}), 403
+        _clear_camp_code_failures(client_ip)
         if camp and camp.get("community_id") in caller_comms:
             worker_comm = camp.get("community_id")
         elif real_comms:
@@ -1551,15 +1604,22 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 code_str = "ROLE_INELIGIBLE"
             return jsonify({"error": err_str, "code": code_str}), 403
         except Exception as e:
-            return jsonify({"error": str(e), "code": "JOIN_FAILED"}), 500
+            logger.exception("Camp join failed")
+            return jsonify({"error": "Could not join camp. Please verify the code and try again.", "code": "JOIN_FAILED"}), 500
 
     # --- Students API ---
     @app.route("/api/students", methods=["GET"])
     def list_students():
         """List students. Admins see whole community; workers see students in assigned camps."""
         caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Tenant identity required: caller has no authorized community memberships.",
+                "code": "MISSING_TENANT_IDENTITY"
+            }), 403
         comm_id = request.args.get("community_id") or getattr(g, "community_id", None) or getattr(g, "org_id", None)
-        if comm_id not in caller_comms and caller_comms:
+        if comm_id not in caller_comms:
             comm_id = sorted(list(caller_comms))[0]
         q = request.args.get("q") or request.args.get("search")
         students = database.list_students_by_community(comm_id, search_query=q, db_path=db_path)
@@ -4442,10 +4502,40 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "community": {"id": "comm_demo", "name": "Rotary Community Health Outreach", "code": "CAMP-2026"}
         })
 
+    # In-memory camp-code brute-force protection (per client IP)
+    _camp_code_failures = {}
+    _camp_code_lock = threading.Lock()
+
+    def _is_camp_code_locked(ip_addr: str) -> bool:
+        if app.config.get("TESTING"):
+            return False
+        now_ts = time.monotonic()
+        with _camp_code_lock:
+            attempts = [t for t in _camp_code_failures.get(ip_addr, []) if now_ts - t < 300]
+            _camp_code_failures[ip_addr] = attempts
+            return len(attempts) >= 8
+
+    def _record_camp_code_failure(ip_addr: str) -> None:
+        if app.config.get("TESTING"):
+            return
+        now_ts = time.monotonic()
+        with _camp_code_lock:
+            attempts = [t for t in _camp_code_failures.get(ip_addr, []) if now_ts - t < 300]
+            attempts.append(now_ts)
+            _camp_code_failures[ip_addr] = attempts
+
+    def _clear_camp_code_failures(ip_addr: str) -> None:
+        with _camp_code_lock:
+            _camp_code_failures.pop(ip_addr, None)
+
     @app.route("/api/auth/worker-join", methods=["POST"])
     @limiter.limit("20/minute")
     def auth_worker_join():
         """Field Worker passwordless sign-in using only a valid Camp Join Code (CAMP-XXXXXX)."""
+        client_ip = request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or request.remote_addr or "unknown"
+        if _is_camp_code_locked(client_ip):
+            return jsonify({"error": "Too many invalid camp code attempts. Please wait 5 minutes and try again.", "code": "TOO_MANY_ATTEMPTS"}), 429
+
         data = request.get_json(silent=True) or {}
         code = (data.get("camp_code") or data.get("code") or "").strip().upper()
         worker_name = (data.get("worker_name") or data.get("name") or "Field Worker").strip() or "Field Worker"
@@ -4454,7 +4544,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         camp = database.get_camp_by_code(code, db_path=db_path)
         if not camp:
+            _record_camp_code_failure(client_ip)
+            return jsonify({"error": f"Invalid Camp Code '{code}'.", "code": "CAMP_NOT_FOUND"}), 404
+        if bool(camp.get("is_archived")):
+            return jsonify({"error": "This camp has been archived and can no longer be joined.", "code": "CAMP_ARCHIVED"}), 403
+        _clear_camp_code_failures(client_ip)
+        if not camp:
+            _record_camp_code_failure(client_ip)
             return jsonify({"error": f"Invalid Camp Code '{code}'. Please check with your Doctor.", "code": "CAMP_NOT_FOUND"}), 404
+        _clear_camp_code_failures(client_ip)
         if bool(camp.get("is_archived")):
             return jsonify({"error": "This camp has been archived and can no longer be joined.", "code": "CAMP_ARCHIVED"}), 403
 
@@ -5254,9 +5352,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         try:
             res = supabase_service.sync_from_sqlite(db_path)
             return jsonify({"status": "ok", "synced": res})
-        except Exception as e:
+        except Exception:
             logger.exception("Error syncing SQLite to Supabase")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Cloud sync failed. Check server logs for details."}), 500
 
     # --- AI Extraction API ---
     @app.route("/api/extract", methods=["POST"])
@@ -5589,8 +5687,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 return jsonify({"success": True, "result": processed}), 200
             except KeyError as ke:
                 return jsonify({"success": False, "error": str(ke), "code": "TEMPLATE_NOT_FOUND"}), 404
-            except Exception as e:
-                return jsonify({"success": False, "error": str(e), "code": "NORMALIZATION_ERROR"}), 422
+            except Exception:
+                logger.exception("Payload normalization failed")
+                return jsonify({"success": False, "error": "Invalid extraction payload format.", "code": "NORMALIZATION_ERROR"}), 422
 
         # Check for image file upload
         file = request.files.get("image") or request.files.get("page") or request.files.get("student_form")
@@ -5832,6 +5931,30 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             ip_address=ip_addr,
             db_path=db_path
         )
+
+    # --- Short-Lived Export Ticket (avoids placing Bearer JWT in URL query strings) ---
+    @app.route("/api/export/ticket", methods=["POST"])
+    def create_export_ticket():
+        from flask import g
+        import jwt as pyjwt
+        if getattr(g, "user_role", None) != "community_admin":
+            return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
+        sec = os.environ.get("JWT_SECRET") or os.environ.get("SUPABASE_JWT_SECRET") or app.secret_key
+        now_ts = int(time.time())
+        payload = {
+            "purpose": "export_ticket",
+            "sub": getattr(g, "user_id", None),
+            "role": getattr(g, "user_role", None),
+            "org_id": getattr(g, "org_id", None),
+            "community_id": getattr(g, "community_id", None),
+            "community_ids": list(get_caller_communities() or []),
+            "iat": now_ts,
+            "exp": now_ts + 60,
+        }
+        ticket = pyjwt.encode(payload, sec, algorithm="HS256")
+        if isinstance(ticket, bytes):
+            ticket = ticket.decode("utf-8")
+        return jsonify({"ticket": ticket, "expires_in": 60}), 200
 
     # --- Comprehensive Excel Export (and CSV fallback) ---
     @app.route("/api/export", methods=["GET"])

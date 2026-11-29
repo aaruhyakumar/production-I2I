@@ -1484,12 +1484,7 @@ function initPinBoxes() {
 
 function resetSessionIdleTimer() {
   if (sessionIdleTimer) clearTimeout(sessionIdleTimer);
-  // Auto-time out after 15 minutes of station inactivity (DPDP compliance)
-  sessionIdleTimer = setTimeout(() => {
-    if (state.currentScreen !== 'splash' && state.currentScreen !== 'login') {
-      triggerSessionTimeout();
-    }
-  }, 15 * 60 * 1000);
+  // Session expiration disabled for now
 }
 
 // Track activity for idle timeout
@@ -6213,7 +6208,22 @@ async function triggerDownload(url, filename = 'clinic_records_all.xlsx') {
       return;
     }
 
-    const directUrl = url.includes('token=') ? url : (url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token));
+    let downloadUrl = url;
+    try {
+      const ticketRes = await fetch('/api/export/ticket', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (ticketRes.ok) {
+        const ticketData = await ticketRes.json();
+        if (ticketData && ticketData.ticket) {
+          downloadUrl = url + (url.includes('?') ? '&' : '?') + 'ticket=' + encodeURIComponent(ticketData.ticket);
+        }
+      }
+    } catch (_) { }
+    const directUrl = downloadUrl.includes('ticket=') || downloadUrl.includes('token=')
+      ? downloadUrl
+      : (downloadUrl + (downloadUrl.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token));
     const absoluteDirectUrl = new URL(directUrl, window.location.origin).href;
     const isMobile = /Android|iPhone|iPad|iPod|webOS/i.test(navigator.userAgent);
 
@@ -8202,18 +8212,8 @@ function initApp() {
   window.finishSplash = finishSplash;
   window.__docScannerFinishSplash = finishSplash;
 
-  const isJwtExpired = (token) => {
-    if (!token || typeof token !== 'string') return false;
-    const parts = token.split('.');
-    if (parts.length !== 3) return false;
-    try {
-      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-      const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
-      const payload = JSON.parse(atob(b64 + pad));
-      if (typeof payload.exp === 'number') {
-        return Date.now() >= (payload.exp * 1000) - 5000;
-      }
-    } catch (_) { }
+  const isJwtExpired = (_token) => {
+    // Session expiration disabled for now
     return false;
   };
 

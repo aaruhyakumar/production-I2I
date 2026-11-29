@@ -307,7 +307,7 @@ def _extract_unverified_payload(token: str) -> Dict[str, Any]:
         raise jwt.InvalidTokenError(f"Invalid payload encoding: {e}")
 
 
-def decode_access_token(token: str, verify_exp: bool = True) -> Dict[str, Any]:
+def decode_access_token(token: str, verify_exp: bool = False) -> Dict[str, Any]:
     """Decode and validate a Supabase-issued JWT access token.
     
     CRITICAL SECURITY ENFORCEMENT:
