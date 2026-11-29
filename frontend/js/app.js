@@ -7295,6 +7295,7 @@ export async function loadAdminNotifications() {
   const role = getCurrentUserRole();
   if (role !== 'community_admin') return null;
   const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || localStorage.getItem('clinic_community_id') || null;
+  if (!commId || /^(comm_default|comm_main_hub|org_default|comm_demo)$/i.test(commId)) return null;
   try {
     const notif = await api.getCommunityNotifications(commId);
     state.adminNotifications = notif;
@@ -8252,6 +8253,15 @@ function initApp() {
                 localStorage.setItem('clinic_community_role', 'worker');
                 if (state.currentScreen === 'home' && typeof renderHome === 'function') renderHome();
               }
+            }
+          }
+          if (me.active_community_id) {
+            const storedComm = localStorage.getItem('clinic_community_id');
+            const isLegacySlug = !storedComm || /^(comm_default|comm_main_hub|org_default|comm_demo)$/i.test(storedComm);
+            if (isLegacySlug) {
+              localStorage.setItem('clinic_community_id', me.active_community_id);
+              state.activeCommunity = { id: me.active_community_id, community_id: me.active_community_id };
+              if (typeof loadData === 'function') loadData();
             }
           }
         }

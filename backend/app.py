@@ -805,7 +805,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; "
             "worker-src 'self' blob:; "
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "font-src 'self' data: https://fonts.gstatic.com; "
@@ -4845,6 +4845,31 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             except Exception as jc_err:
                 logger.debug("Auto-join pending camp code '%s' skipped: %s", pending_camp_code, jc_err)
 
+        if not comm and active_role == "community_admin" and is_supabase_enabled():
+            try:
+                import secrets
+                doc_label = (user_meta.get("full_name") or "").strip()
+                try:
+                    uuid.UUID(doc_label)
+                    doc_label = ""
+                except (ValueError, AttributeError):
+                    pass
+                if not doc_label:
+                    doc_label = email.split("@")[0].title() if email and "@" in email else "My"
+                prov = supabase_service.create_community_atomic(
+                    name=f"{doc_label}'s Clinic",
+                    code=f"COMM-{secrets.token_hex(3).upper()}",
+                    creator_id=str(user_id),
+                    creator_name=doc_label,
+                    creator_email=email,
+                    user_role="doctor",
+                    email_verified=bool(user_data.get("email_confirmed_at") or user_data.get("confirmed_at") or True)
+                )
+                if prov and prov.get("success") and prov.get("community"):
+                    comm = prov["community"]
+            except Exception as prov_err:
+                logger.warning("Auto-provision admin workspace skipped: %s", prov_err)
+
         if not comm and active_role != "worker":
             comm = database.get_community_by_code("CAMP-2026", db_path=db_path) or {
                 "id": "comm_default",
@@ -5141,6 +5166,31 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if not user_id:
             return jsonify({"error": "unauthorized", "code": "UNAUTHORIZED"}), 401
         caller_comms = sorted(get_caller_communities())
+        if not caller_comms and getattr(g, "user_role", None) == "community_admin" and is_supabase_enabled():
+            try:
+                import secrets
+                email = current_user.get("email") or ""
+                doc_label = (current_user.get("name") or "").strip()
+                try:
+                    uuid.UUID(doc_label)
+                    doc_label = ""
+                except (ValueError, AttributeError):
+                    pass
+                if not doc_label:
+                    doc_label = email.split("@")[0].title() if email and "@" in email else "My"
+                prov = supabase_service.create_community_atomic(
+                    name=f"{doc_label}'s Clinic",
+                    code=f"COMM-{secrets.token_hex(3).upper()}",
+                    creator_id=str(user_id),
+                    creator_name=doc_label,
+                    creator_email=email,
+                    user_role="doctor",
+                    email_verified=True
+                )
+                if prov and prov.get("success"):
+                    caller_comms = sorted(get_caller_communities())
+            except Exception as prov_err:
+                logger.warning("auth_me auto-provision workspace skipped: %s", prov_err)
         real_comms = [c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES]
         active_comm = real_comms[0] if real_comms else (caller_comms[0] if caller_comms else None)
         return jsonify({
