@@ -1649,7 +1649,7 @@ export async function renderHome() {
       api.getRecords(null, null).catch(() => [])
     ]);
 
-    if (missingTenantIdentity && !state._onboardingPromptShown) {
+    if (missingTenantIdentity && !state._onboardingPromptShown && localStorage.getItem('auth_token') && state.currentScreen === 'home') {
       state._onboardingPromptShown = true;
       toast('Join or create a community workspace to start screening.', true);
       if (typeof openCommunityModal === 'function') {
@@ -8232,7 +8232,32 @@ function initApp() {
   if (state.currentScreen === 'reset-password' || state.recoveryAccessToken) {
     console.log('[I2I] Preserving active password reset screen during boot sequence');
   } else if (hasAuthToken && !tokenExpired) {
-    go('home');
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      go('home');
+    } else if (typeof api.getMe === 'function') {
+      api.getMe().then((me) => {
+        if (me && (me.user_id || me.role)) {
+          if (me.role) {
+            const r = String(me.role).toLowerCase().trim();
+            state.userRole = (r === 'worker') ? 'worker' : ((r === 'community_admin' || r === 'admin' || r === 'doctor') ? 'community_admin' : state.userRole);
+            if (state.userRole) localStorage.setItem('clinic_community_role', state.userRole);
+          }
+          go('home');
+        } else {
+          localStorage.removeItem('auth_token');
+          localStorage.removeItem('supabase_access_token');
+          localStorage.removeItem('refresh_token');
+          go('login');
+        }
+      }).catch(() => {
+        localStorage.removeItem('auth_token');
+        localStorage.removeItem('supabase_access_token');
+        localStorage.removeItem('refresh_token');
+        go('login');
+      });
+    } else {
+      go('home');
+    }
   } else if (hasAuthToken && tokenExpired) {
     const hasRefresh = Boolean(localStorage.getItem('refresh_token'));
     if (hasRefresh) {
