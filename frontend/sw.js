@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261129_v41_admin_role_norm';
+const CACHE_VERSION = 'ink2i-v20261129_v42_csp_sw_fix';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -98,7 +98,11 @@ self.addEventListener('fetch', (event) => {
 
   // HTML, JS, and CSS documents: Network-first with offline cache fallback
   if (request.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html') || url.pathname.endsWith('.js') || url.pathname.endsWith('.css')) {
-    event.respondWith(
+    if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  event.respondWith(
       (async () => {
         try {
           const response = await fetch(request);
@@ -120,6 +124,10 @@ self.addEventListener('fetch', (event) => {
         }
       })()
     );
+    return;
+  }
+
+  if (url.origin !== self.location.origin) {
     return;
   }
 

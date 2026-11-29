@@ -806,11 +806,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "Content-Security-Policy",
             "default-src 'self'; "
             "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "worker-src 'self' blob:; "
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "font-src 'self' data: https://fonts.gstatic.com; "
             "img-src 'self' data: blob: https:; "
             "media-src 'self' blob:; "
-            "connect-src 'self' https://*.supabase.co wss://*.supabase.co; "
+            "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://fonts.googleapis.com https://fonts.gstatic.com https://cdn.jsdelivr.net; "
             "frame-ancestors 'none'"
         )
         if os.environ.get("APP_ENV", "").strip().lower() in ("staging", "production"):
