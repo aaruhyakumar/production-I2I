@@ -3623,8 +3623,9 @@ export async function openReview(recordId) {
 
     const tag = $('review-status-tag');
     if (tag) {
-      tag.textContent = record.status === 'reviewed' ? 'Approved' : 'To check';
-      tag.className = record.status === 'reviewed' ? 'tag' : 'tag w';
+      const isApproved = record.status === 'reviewed' || record.status === 'approved';
+      tag.textContent = isApproved ? 'Approved' : 'To check';
+      tag.className = isApproved ? 'tag' : 'tag w';
     }
 
     // Source Document Images (Rule 10.3: Authenticated Blob URLs)
@@ -6109,7 +6110,7 @@ export function filterRecords() {
 
     // Status / Risk filter
     if (filter === 'needs_review' && r.status !== 'needs_review') return false;
-    if (filter === 'reviewed' && r.status !== 'reviewed') return false;
+    if (filter === 'reviewed' && r.status !== 'reviewed' && r.status !== 'approved') return false;
     if (filter === 'high_risk') {
       const h = parseFloat(r.height);
       const w = parseFloat(r.weight);

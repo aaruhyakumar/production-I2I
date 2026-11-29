@@ -144,6 +144,11 @@ class SupabaseService:
         self._table_cache_expires_at: float = 0.0
         self._table_cache_lock = threading.Lock()
 
+        # Short-TTL membership cache (per-request Flask g + 30s in-memory TTL)
+        self._membership_cache: Dict[tuple, tuple] = {}
+        self._membership_cache_lock = threading.Lock()
+        self._membership_cache_ttl: float = 30.0
+
         # Register clean shutdown
         atexit.register(self.close)
 
@@ -305,7 +310,7 @@ class SupabaseService:
                 stats_by_camp[cid]["scanned"] += 1
                 if rec.get("status") == "needs_review":
                     stats_by_camp[cid]["to_check"] += 1
-                elif rec.get("status") == "reviewed":
+                elif rec.get("status") in ("reviewed", "approved"):
                     stats_by_camp[cid]["reviewed"] += 1
 
             enriched = []
@@ -614,7 +619,8 @@ class SupabaseService:
         community_id: Optional[str] = None,
         query: Optional[str] = None,
         scanned_by: Optional[str] = None,
-        limit: int = 100
+        limit: int = 100,
+        include_structured: bool = False
     ) -> Optional[List[Dict[str, Any]]]:
         """List records with optional camp isolation, community isolation, and status filters."""
         if not self.is_available():
@@ -624,7 +630,11 @@ class SupabaseService:
 
         try:
             safe_limit = min(int(limit), 1000)
-            params = ["select=*,camps(name)", f"limit={safe_limit}", "order=created_at.desc"]
+            select_cols = (
+                "*,camps(name)" if include_structured
+                else "id,camp_id,person_name,age,gender,height,weight,blood_pressure,examination_details,referral_details,missing_fields,uncertain_fields,extraction_notes,status,page1_preview,page2_preview,reviewer_notes,reviewed_by,reviewed_at,scanned_by,community_id,target_group,is_paediatric,created_at,updated_at,camps(name)"
+            )
+            params = [f"select={select_cols}", f"limit={safe_limit}", "order=created_at.desc"]
             if camp_id:
                 params.append(f"camp_id=eq.{camp_id}")
             if status:
@@ -1669,6 +1679,25 @@ class SupabaseService:
         """Fetch all trusted communities for an authenticated user from Supabase."""
         return self.get_user_community_memberships(user_id, active_only=True)
 
+    def invalidate_membership_cache(self, user_id: Optional[str] = None) -> None:
+        """Invalidate cached community memberships for a user (or all users)."""
+        with self._membership_cache_lock:
+            if user_id:
+                for key in [k for k in self._membership_cache if k[0] == str(user_id)]:
+                    self._membership_cache.pop(key, None)
+            else:
+                self._membership_cache.clear()
+        try:
+            from flask import g, has_request_context
+            if has_request_context() and hasattr(g, "_sup_mem_cache"):
+                if user_id:
+                    for key in [k for k in g._sup_mem_cache if k[0] == str(user_id)]:
+                        g._sup_mem_cache.pop(key, None)
+                else:
+                    g._sup_mem_cache.clear()
+        except Exception:
+            pass
+
     def get_user_community_memberships(self, user_id: str, active_only: bool = True) -> List[Dict[str, Any]]:
         """Fetch all trusted community memberships for an authenticated user from Supabase.
         
@@ -1679,6 +1708,25 @@ class SupabaseService:
         """
         if not self.is_available() or not _is_uuid(user_id):
             return []
+
+        cache_key = (str(user_id), bool(active_only))
+        try:
+            from flask import g, has_request_context
+            if has_request_context():
+                req_cache = getattr(g, "_sup_mem_cache", None)
+                if req_cache is not None and cache_key in req_cache:
+                    return list(req_cache[cache_key])
+        except Exception:
+            pass
+
+        use_ttl_cache = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        now = time.monotonic()
+        if use_ttl_cache:
+            with self._membership_cache_lock:
+                entry = self._membership_cache.get(cache_key)
+                if entry and entry[0] > now:
+                    return list(entry[1])
+
         try:
             filter_query = "&status=eq.active" if active_only else ""
             url = f"{self.url}/rest/v1/community_memberships?user_id=eq.{user_id}{filter_query}&select=id,community_id,role_id,status,joined_at,communities(id,name,code,is_active)"
@@ -1707,6 +1755,19 @@ class SupabaseService:
                         "community_name": comm.get("name") if comm.get("name") else "Screening Community",
                         "community_code": comm.get("code") if comm.get("code") else ""
                     })
+                if use_ttl_cache:
+                    with self._membership_cache_lock:
+                        if len(self._membership_cache) > 500:
+                            self._membership_cache.clear()
+                        self._membership_cache[cache_key] = (now + self._membership_cache_ttl, list(results))
+                try:
+                    from flask import g, has_request_context
+                    if has_request_context():
+                        if not hasattr(g, "_sup_mem_cache"):
+                            g._sup_mem_cache = {}
+                        g._sup_mem_cache[cache_key] = list(results)
+                except Exception:
+                    pass
                 return results
             return []
         except Exception as e:
@@ -1813,6 +1874,7 @@ class SupabaseService:
             }
             res = self._session.post(url, headers=self._headers(), json=payload, timeout=10)
             if res.status_code == 200:
+                self.invalidate_membership_cache(creator_id)
                 comm_data = res.json()
                 return {
                     "success": True,
