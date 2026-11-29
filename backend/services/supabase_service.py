@@ -26,6 +26,17 @@ except (ImportError, ModuleNotFoundError):
 
 logger = logging.getLogger("doc_scanner.supabase")
 
+def _is_uuid(val: Optional[str]) -> bool:
+    """Return True if val is a valid UUID string (prevents PostgREST 22P02 errors on UUID columns)."""
+    if not val or not isinstance(val, str):
+        return False
+    try:
+        uuid.UUID(val.strip())
+        return True
+    except (ValueError, AttributeError):
+        return False
+
+
 def _rewrite_action_link_redirect(action_link: Optional[str], target_redirect: str) -> Optional[str]:
     """Ensure action_link query parameter redirect_to matches target_redirect instead of Supabase dashboard default."""
     if not action_link or not target_redirect:
@@ -249,6 +260,8 @@ class SupabaseService:
         """Fetch all camps with computed intake stats from Supabase."""
         if not self.is_available():
             return None
+        if community_id and not _is_uuid(community_id):
+            return []
 
         try:
             url = f"{self.url}/rest/v1/camps?select=*&order=created_at.desc"
@@ -606,6 +619,8 @@ class SupabaseService:
         """List records with optional camp isolation, community isolation, and status filters."""
         if not self.is_available():
             return None
+        if community_id and not _is_uuid(community_id):
+            return []
 
         try:
             safe_limit = min(int(limit), 1000)
@@ -1662,7 +1677,7 @@ class SupabaseService:
             active_only: If True, only returns memberships with status == 'active'.
                          If False, returns all memberships (active, pending, rejected, revoked).
         """
-        if not self.is_available():
+        if not self.is_available() or not _is_uuid(user_id):
             return []
         try:
             filter_query = "&status=eq.active" if active_only else ""
@@ -1706,7 +1721,7 @@ class SupabaseService:
         status: str = "active"
     ) -> bool:
         """Ensure an active membership row exists for (community_id, user_id) in Supabase."""
-        if not self.is_available() or not community_id or not user_id:
+        if not self.is_available() or not _is_uuid(community_id) or not _is_uuid(user_id):
             return False
         try:
             chk_url = f"{self.url}/rest/v1/community_memberships?community_id=eq.{community_id}&user_id=eq.{user_id}&select=id,status&limit=1"
@@ -1996,7 +2011,7 @@ class SupabaseService:
 
     def list_invitations(self, community_id: str, created_by: Optional[str] = None) -> List[Dict[str, Any]]:
         """List invitations for a given community, optionally filtered by creator."""
-        if not self.is_available():
+        if not self.is_available() or not _is_uuid(community_id):
             return []
         try:
             filter_query = f"?community_id=eq.{community_id}"
@@ -2262,7 +2277,7 @@ class SupabaseService:
         """List all pending community memberships for a given community in Supabase.
         Only called by authorized Community Admins.
         """
-        if not self.is_available():
+        if not self.is_available() or not _is_uuid(community_id):
             return []
         try:
             url = (

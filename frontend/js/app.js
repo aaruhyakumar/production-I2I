@@ -8232,31 +8232,39 @@ function initApp() {
   if (state.currentScreen === 'reset-password' || state.recoveryAccessToken) {
     console.log('[I2I] Preserving active password reset screen during boot sequence');
   } else if (hasAuthToken && !tokenExpired) {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      go('home');
-    } else if (typeof api.getMe === 'function') {
+    // Navigate immediately to home so page reload never flashes or gets stuck on #landing
+    go('home');
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false && typeof api.getMe === 'function') {
       api.getMe().then((me) => {
         if (me && (me.user_id || me.role)) {
           if (me.role) {
             const r = String(me.role).toLowerCase().trim();
-            state.userRole = (r === 'worker') ? 'worker' : ((r === 'community_admin' || r === 'admin' || r === 'doctor') ? 'community_admin' : state.userRole);
-            if (state.userRole) localStorage.setItem('clinic_community_role', state.userRole);
+            const isAdminSession = state.role === 'doctor' || state.userRole === 'community_admin' || localStorage.getItem('clinic_community_role') === 'community_admin';
+            if (r === 'community_admin' || r === 'admin' || r === 'doctor') {
+              if (state.userRole !== 'community_admin') {
+                state.userRole = 'community_admin';
+                localStorage.setItem('clinic_community_role', 'community_admin');
+                if (state.currentScreen === 'home' && typeof renderHome === 'function') renderHome();
+              }
+            } else if (r === 'worker' && !isAdminSession) {
+              if (state.userRole !== 'worker') {
+                state.userRole = 'worker';
+                localStorage.setItem('clinic_community_role', 'worker');
+                if (state.currentScreen === 'home' && typeof renderHome === 'function') renderHome();
+              }
+            }
           }
-          go('home');
-        } else {
+        }
+      }).catch((err) => {
+        const status = err && err.status;
+        const msg = String((err && err.message) || '');
+        if (status === 401 || /unauthorized|token_expired|invalid_token/i.test(msg)) {
           localStorage.removeItem('auth_token');
           localStorage.removeItem('supabase_access_token');
           localStorage.removeItem('refresh_token');
           go('login');
         }
-      }).catch(() => {
-        localStorage.removeItem('auth_token');
-        localStorage.removeItem('supabase_access_token');
-        localStorage.removeItem('refresh_token');
-        go('login');
       });
-    } else {
-      go('home');
     }
   } else if (hasAuthToken && tokenExpired) {
     const hasRefresh = Boolean(localStorage.getItem('refresh_token'));
