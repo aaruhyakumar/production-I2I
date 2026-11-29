@@ -285,8 +285,8 @@ export default function App() {
     <SafeAreaView style={[styles.safeArea, statusBarHidden && styles.safeAreaFullscreen]}>
       <StatusBar hidden={statusBarHidden} translucent backgroundColor="transparent" barStyle="light-content" />
 
-      {/* Top Floating Control Bar - hidden during full-screen brand intro */}
-      {!statusBarHidden && (
+      {/* Top Floating Control Bar - dev-only, hidden in production & full-screen intro */}
+      {__DEV__ && !statusBarHidden && (
         <View style={styles.topBar}>
           <View style={styles.statusIndicator}>
             <View style={[styles.statusDot, { backgroundColor: hasError ? '#EF4444' : '#10B981' }]} />
