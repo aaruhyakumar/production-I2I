@@ -438,8 +438,14 @@ export async function login() {
     state.user = res.user || null;
     state.doctorProfile = res.doctor || null;
     state.role = rawAccountType;
-    const resolvedRole = (res.user?.role || res.doctor?.community_role || '').toLowerCase();
-    state.userRole = (resolvedRole === 'community_admin' || resolvedRole === 'worker') ? resolvedRole : null;
+    const resolvedRole = (res.user?.role || res.doctor?.community_role || '').toLowerCase().trim();
+    if (resolvedRole === 'community_admin' || resolvedRole === 'admin' || resolvedRole === 'doctor' || rawAccountType === 'doctor') {
+      state.userRole = 'community_admin';
+    } else if (resolvedRole === 'worker') {
+      state.userRole = 'worker';
+    } else {
+      state.userRole = null;
+    }
     if (state.userRole) {
       localStorage.setItem('clinic_community_role', state.userRole);
     } else {
@@ -1766,8 +1772,9 @@ export function getCurrentUserRole() {
       const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
       const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
       const payload = JSON.parse(atob(b64 + pad));
-      const role = (payload.app_metadata?.role || payload.app_role || (payload.role !== 'authenticated' ? payload.role : '') || '').toLowerCase();
-      if (role === 'worker' || role === 'community_admin') return role;
+      const role = (payload.app_metadata?.role || payload.app_role || (payload.role !== 'authenticated' ? payload.role : '') || '').toLowerCase().trim();
+      if (role === 'worker') return 'worker';
+      if (role === 'community_admin' || role === 'admin' || role === 'doctor') return 'community_admin';
     }
   } catch (e) { }
   const fallback = (
@@ -1778,7 +1785,8 @@ export function getCurrentUserRole() {
     localStorage.getItem('clinic_community_role') ||
     ''
   ).toLowerCase().trim();
-  if (fallback === 'worker' || fallback === 'community_admin') return fallback;
+  if (fallback === 'worker') return 'worker';
+  if (fallback === 'community_admin' || fallback === 'admin' || fallback === 'doctor') return 'community_admin';
   return null;
 }
 
