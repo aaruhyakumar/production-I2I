@@ -17,7 +17,7 @@ import {
 import { WebView } from 'react-native-webview';
 import DocumentScanner, { ResponseType } from 'react-native-document-scanner-plugin';
 
-const DEFAULT_SERVER_URL = __DEV__ ? 'http://localhost:5000' : 'https://i2i-final.onrender.com';
+const DEFAULT_SERVER_URL = __DEV__ ? 'http://localhost:5000' : 'https://production-i2i.onrender.com';
 
 export default function App() {
   const [currentUrl, setCurrentUrl] = useState(DEFAULT_SERVER_URL);
@@ -364,7 +364,7 @@ export default function App() {
           allowFileAccess={__DEV__}
           allowFileAccessFromFileURLs={false}
           allowUniversalAccessFromFileURLs={false}
-          originWhitelist={__DEV__ ? ['*'] : ['https://i2i-final.onrender.com*', 'ink2insight://*']}
+          originWhitelist={__DEV__ ? ['*'] : ['https://production-i2i.onrender.com*', 'ink2insight://*']}
           mixedContentMode={__DEV__ ? 'always' : 'never'}
           cacheEnabled={false}
           cacheMode="LOAD_NO_CACHE"
@@ -382,7 +382,7 @@ export default function App() {
             if (__DEV__) return true;
             const u = (request && request.url) || '';
             return (
-              u.startsWith('https://i2i-final.onrender.com') ||
+              u.startsWith('https://production-i2i.onrender.com') ||
               u.startsWith('ink2insight://') ||
               u === 'about:blank'
             );
