@@ -4624,9 +4624,10 @@ export async function checkDuplicatePatient() {
       if (res && res.has_duplicate && res.existing_record) {
         alertEl.style.display = 'block';
         const ex = res.existing_record;
+        const sourceTag = res.source === 'cloud' ? ' <span style="background:#FEF3C7;color:#92400E;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;">SYNCED ACROSS DEVICES</span>' : '';
         if (alertMsg) {
           alertMsg.innerHTML = `
-            <b>Potential Duplicate:</b> Patient <b>"${escapeHtml(ex.person_name)}"</b> (Record <code>${escapeHtml(ex.id)}</code>, ${ex.gender || ''} ${ex.age ? `${ex.age}y` : ''}) was already scanned in this camp on ${ex.created_at ? ex.created_at.slice(0, 10) : 'today'}. Please verify this is not a duplicate intake.
+            <b>Potential Duplicate:</b>${sourceTag} Patient <b>"${escapeHtml(ex.person_name)}"</b> (Record <code>${escapeHtml(ex.id)}</code>, ${escapeHtml(ex.gender || '')} ${ex.age ? `${escapeHtml(String(ex.age))}y` : ''}) was already scanned in this camp on ${ex.created_at ? ex.created_at.slice(0, 10) : 'today'}. Please verify this is not a duplicate intake.
           `;
         }
       } else {
@@ -7779,7 +7780,10 @@ export async function renderAnalytics() {
     }
 
     const selectedCampId = select ? select.value : (state.analyticsCampId ?? state.selectedCampId);
-    const data = await api.getCampAnalytics(selectedCampId || null);
+    const [data, campRecords] = await Promise.all([
+      api.getCampAnalytics(selectedCampId || null),
+      api.getRecords(selectedCampId || null, null).catch(() => [])
+    ]);
     if (!data) return;
 
     const total = data.total_patients || 0;
@@ -7873,6 +7877,68 @@ export async function renderAnalytics() {
         refBox.innerHTML = entries
           .map(([k, v]) => `<span class="tag" style="background:#EFF6FF;color:#1E40AF;font-size:11px;">${escapeHtml(k)}: <b>${v}</b></span>`)
           .join('');
+      }
+    }
+
+    // Abnormal / Flagged Patients viewer
+    const abListEl = $('analytics-abnormal-list');
+    const abCountEl = $('analytics-abnormal-count');
+    if (abListEl) {
+      const recs = Array.isArray(campRecords) ? campRecords : [];
+      const isNormalVal = (v) => {
+        if (v === null || v === undefined) return true;
+        const s = String(v).trim().toLowerCase();
+        return !s || s === 'normal' || s === 'nad' || s === 'wnl' || s === 'nil' || s === 'none' || s === 'n/a' || s === 'no' || s === 'clear' || s === 'no referral required';
+      };
+      const abnormalRows = [];
+      recs.forEach(r => {
+        const reasons = [];
+        const alerts = Array.isArray(r.paediatric_alerts) ? r.paediatric_alerts : [];
+        alerts.forEach(a => {
+          const msg = typeof a === 'string' ? a : (a.message || a.label || a.type || '');
+          if (msg) reasons.push(msg);
+        });
+        if (!isNormalVal(r.dental_status) && String(r.dental_status).toLowerCase().includes('abnormal')) {
+          reasons.push(`Dental: ${r.dental_abnormality || 'Abnormal'}`);
+        } else if (!isNormalVal(r.dental_abnormality) && !isNormalVal(r.dental_caries)) {
+          reasons.push(`Dental: ${r.dental_abnormality || r.dental_caries}`);
+        }
+        if (!isNormalVal(r.gait_status) && String(r.gait_status).toLowerCase().includes('abnormal')) {
+          reasons.push(`Gait: ${r.gait_details || 'Abnormal'}`);
+        }
+        if (!isNormalVal(r.vital_signs_status) && String(r.vital_signs_status).toLowerCase().includes('abnormal')) {
+          reasons.push(`Vitals: ${r.vital_signs_details || 'Abnormal'}`);
+        }
+        const atrNum = parseFloat(r.spinal_caliper_atr);
+        if (!Number.isNaN(atrNum) && atrNum >= 5) {
+          reasons.push(`ATR ${atrNum}°`);
+        }
+        if (!isNormalVal(r.referral_details)) {
+          reasons.push(`Ref: ${r.referral_details}`);
+        }
+        if (reasons.length > 0) {
+          abnormalRows.push({ record: r, reasons: [...new Set(reasons)].slice(0, 3) });
+        }
+      });
+
+      if (abCountEl) abCountEl.textContent = `${abnormalRows.length} Flagged`;
+      if (abnormalRows.length === 0) {
+        abListEl.innerHTML = '<span>No abnormal findings recorded in this selection.</span>';
+      } else {
+        abListEl.innerHTML = abnormalRows.slice(0, 50).map(({ record, reasons }) => `
+          <div onclick="window.app.openReview('${escapeHtml(record.id)}')"
+            style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;background:#FEF2F2;border:1px solid #FECACA;cursor:pointer;">
+            <div style="min-width:0;">
+              <b style="font-size:13px;color:#7F1D1D;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                ${escapeHtml(record.person_name || 'Unknown Patient')} ${record.age ? `(${escapeHtml(String(record.age))}y)` : ''}
+              </b>
+              <span style="font-size:11px;color:#991B1B;display:block;margin-top:2px;">
+                ${reasons.map(rs => escapeHtml(rs)).join(' · ')}
+              </span>
+            </div>
+            <span style="font-size:11px;font-weight:700;color:#B91C1C;white-space:nowrap;">View →</span>
+          </div>
+        `).join('');
       }
     }
   } catch (err) {

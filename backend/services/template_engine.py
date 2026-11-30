@@ -787,10 +787,10 @@ class TemplateEngine:
                 "family": "paediatric",
                 "type": "composite",
                 "title": "Paediatric / School Health Screening Suite (2-Page Case Unit)",
-                "document_codes": ["ASF-D&A-PCS-9.3/07/25", "ASF-D&A-PCS-9.7/07/26"],
+                "document_codes": ["ASF-D&A-PCS-9.3/07/25", "ASF-D&A-PCS-9.7/07/26", "ASF-D&A-PCS-11.0/11/26"],
                 "pages_count": 2,
-                "description": "Comprehensive school paediatric screening covering Page 1 Child History & Parental Consent and Page 2 Biometrics, ATR Caliper, Otoscopy, Caries & Vision.",
-                "source_documents": ["Paediatric-History-ver 9.3.pdf", "Paediatric-Examination-ver 9.7.pdf"]
+                "description": "Comprehensive school paediatric screening covering Page 1 Child History & Parental Consent and Page 2 Biometrics, ATR Caliper, Otoscopy, Caries & Vision (v9.7 & v11.0).",
+                "source_documents": ["Paediatric-History-ver 9.3.pdf", "Paediatric-Examination-ver 9.7.pdf", "Paediatric-Examination-ver 11.pdf"]
             },
             {
                 "id": "tpl_adult_history_v9_1",
@@ -831,10 +831,10 @@ class TemplateEngine:
                 "family": "paediatric",
                 "type": "single_page",
                 "title": "Paediatric Clinical Examination (Page 2: Doctor Assessment)",
-                "document_codes": ["ASF-D&A-PCS-9.7/07/26"],
+                "document_codes": ["ASF-D&A-PCS-9.7/07/26", "ASF-D&A-PCS-11.0/11/26"],
                 "pages_count": 1,
-                "description": "Growth biometrics, Adams FBT ATR caliper degrees, otoscope right/left ear, ENT/skin/hair exam, distant vision, and caries/dental advice.",
-                "source_documents": ["Paediatric-Examination-ver 9.7.pdf"]
+                "description": "Growth biometrics, Adams FBT ATR caliper degrees, otoscope right/left ear, ENT/skin/hair exam, distant vision, and caries/dental advice (supports v9.7 & v11.0).",
+                "source_documents": ["Paediatric-Examination-ver 9.7.pdf", "Paediatric-Examination-ver 11.pdf"]
             }
         ]
 
@@ -894,9 +894,9 @@ class TemplateEngine:
                 "family": "paediatric",
                 "type": "composite",
                 "title": "Paediatric / School Health Screening Suite (2-Page Unit)",
-                "footer_codes": [h_tpl.get("footer_code"), e_tpl.get("footer_code")],
-                "version": "9.3 / 9.7",
-                "source_documents": ["Paediatric-History-ver 9.3.pdf", "Paediatric-Examination-ver 9.7.pdf"],
+                "footer_codes": [h_tpl.get("footer_code"), e_tpl.get("footer_code"), "ASF-D&A-PCS-11.0/11/26"],
+                "version": "9.3 / 9.7 / 11.0",
+                "source_documents": ["Paediatric-History-ver 9.3.pdf", "Paediatric-Examination-ver 9.7.pdf", "Paediatric-Examination-ver 11.pdf"],
                 "pages": [
                     {
                         "page_number": 1,

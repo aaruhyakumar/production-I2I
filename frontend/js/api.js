@@ -46,6 +46,18 @@ async function request(path, options = {}) {
     }
     
     if (!res.ok) {
+      if (
+        res.status === 401 &&
+        !opts._retried &&
+        !path.startsWith('/api/auth/refresh') &&
+        !path.startsWith('/api/auth/login') &&
+        localStorage.getItem('refresh_token')
+      ) {
+        const newToken = await refreshAuthSession();
+        if (newToken) {
+          return request(path, { ...options, _retried: true, headers: { ...(options.headers || {}), Authorization: `Bearer ${newToken}` } });
+        }
+      }
       if (res.status === 401 || (res.status === 403 && data && data.code === 'MISSING_TENANT_IDENTITY')) {
         // Return to login screen on 401 Unauthorized or stale token lacking tenant identity
         // BUT: Don't redirect if we're on landing page (unauthenticated is expected there)

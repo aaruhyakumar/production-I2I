@@ -622,7 +622,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 logger.debug("Failed querying doctor communities: %s", e)
 
         # 4. Only return verified communities (fail-closed if none found)
-        if is_dev_env and communities:
+        is_demo_user = str(user_id) == "doc_demo" or str(user_id or "").startswith("demo_")
+        if is_dev_env and communities and (is_demo_user or bool(app.config.get("TESTING"))):
             communities.add("comm_demo")
             communities.add("comm_main_hub")
             communities.add("org_default")
@@ -727,6 +728,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 camp = supabase_service.get_camp_by_id(camp_id)
             except Exception as e:
                 logger.warning("Supabase resolve_camp notice: %s", e)
+        if not camp and camp_id in ("camp_default", "00000000-0000-0000-0000-000000000001"):
+            caller_comms = get_caller_communities()
+            primary_comm = next(iter(caller_comms), "comm_default") if caller_comms else "comm_default"
+            return {
+                "id": "camp_default",
+                "name": "General Health Screening Camp",
+                "community_id": primary_comm,
+                "target_group": "adult",
+                "status": "active",
+            }
         return camp
 
     def resolve_camp_by_code(code: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -875,7 +886,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         # Safe GZip compression for JSON/HTML/JS/CSS responses >= 512 bytes
         if (
             200 <= response.status_code < 300
-            and not response.direct_passthrough
+            and not getattr(response, "direct_passthrough", False)
             and "Content-Encoding" not in response.headers
             and "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
             and response.mimetype in (
@@ -1472,17 +1483,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         name = data.get("name", "").strip()
         if not name:
             return jsonify({"error": "Camp name is required"}), 400
-        
-        try:
-            expected = int(data.get("expected_records", 100))
-        except (ValueError, TypeError):
-            expected = 100
-            
-        date_str = data.get("date_str", "Today").strip() or "Today"
-        location = data.get("location", "Chennai Health Camp")
-        target_group = (data.get("target_group") or "adult").strip().lower()
-        if target_group not in ("adult", "paediatric"):
-            target_group = "adult"
 
         req_comm = data.get("community_id")
         if req_comm:
@@ -1497,9 +1497,37 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             if primary and primary in caller_comms:
                 community_id = primary
             else:
-                # Prioritize valid UUID community from caller_comms
                 uuid_comms = [c for c in caller_comms if is_valid_uuid(c)]
                 community_id = uuid_comms[0] if uuid_comms else next(iter(caller_comms))
+
+        # Enforce unique camp name per community (case-insensitive across local + Supabase)
+        clean_name_lower = name.lower()
+        existing_camps = [
+            c for c in (database.list_camps_with_stats(db_path) or [])
+            if get_resource_community(c) == community_id
+        ]
+        if is_supabase_enabled() and is_valid_uuid(community_id):
+            try:
+                sup_camps = supabase_service.list_camps_with_stats(community_id=community_id) or []
+                existing_camps.extend(sup_camps)
+            except Exception:
+                pass
+        if any((c.get("name") or "").strip().lower() == clean_name_lower for c in existing_camps):
+            return jsonify({
+                "error": f"A camp named '{name}' already exists in your organization. Please choose a unique name.",
+                "code": "DUPLICATE_CAMP_NAME"
+            }), 409
+
+        try:
+            expected = int(data.get("expected_records", 100))
+        except (ValueError, TypeError):
+            expected = 100
+            
+        date_str = data.get("date_str", "Today").strip() or "Today"
+        location = data.get("location", "Chennai Health Camp")
+        target_group = (data.get("target_group") or "adult").strip().lower()
+        if target_group not in ("adult", "paediatric"):
+            target_group = "adult"
 
         user_id = getattr(g, 'user_id', None)
         created_by_uuid = str(user_id) if is_valid_uuid(user_id) else None
@@ -1581,6 +1609,24 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         name = data.get("name", "").strip()
         if not name:
             return jsonify({"error": "Camp name is required"}), 400
+
+        # Enforce unique camp name per community on rename
+        clean_name_lower = name.lower()
+        existing_camps = [
+            c for c in (database.list_camps_with_stats(db_path) or [])
+            if get_resource_community(c) == camp_comm and str(c.get("id")) != str(camp_id)
+        ]
+        if is_supabase_enabled() and is_valid_uuid(camp_comm):
+            try:
+                sup_camps = supabase_service.list_camps_with_stats(community_id=camp_comm) or []
+                existing_camps.extend([c for c in sup_camps if str(c.get("id")) != str(camp_id)])
+            except Exception:
+                pass
+        if any((c.get("name") or "").strip().lower() == clean_name_lower for c in existing_camps):
+            return jsonify({
+                "error": f"A camp named '{name}' already exists in your organization. Please choose a unique name.",
+                "code": "DUPLICATE_CAMP_NAME"
+            }), 409
         expected = int(data.get("expected_records", 100))
         date_str = data.get("date_str", "Today").strip() or "Today"
         location = data.get("location")
@@ -1937,7 +1983,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             }), 403
 
         camp_id = request.args.get("camp_id")
-        if camp_id:
+        if camp_id and camp_id not in ("camp_default", "00000000-0000-0000-0000-000000000001"):
             camp = resolve_camp(camp_id)
             if not camp:
                 return jsonify({"error": "Camp not found"}), 404
@@ -2281,6 +2327,29 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             existing_camp = postgres_service.get_camp_by_id(camp_id)
         else:
             existing_camp = database.get_camp_by_id(camp_id, db_path)
+            if not existing_camp and camp_id != "camp_default" and is_supabase_enabled():
+                sup_camp = resolve_camp(camp_id)
+                if sup_camp:
+                    sup_comm = get_resource_community(sup_camp)
+                    if sup_comm and not check_community_access(sup_comm):
+                        return jsonify({
+                            "error": "forbidden",
+                            "message": "Cross-organization access forbidden: camp does not belong to caller organization."
+                        }), 403
+                    try:
+                        database.create_camp(
+                            name=sup_camp.get("name") or "Health Screening Camp",
+                            expected_records=int(sup_camp.get("expected_records") or 100),
+                            date_str=sup_camp.get("date_str") or "Today",
+                            location=sup_camp.get("location") or "Chennai Health Camp",
+                            target_group=sup_camp.get("target_group") or "adult",
+                            camp_id=camp_id,
+                            community_id=sup_comm or payload.get("community_id"),
+                            db_path=db_path
+                        )
+                        existing_camp = database.get_camp_by_id(camp_id, db_path)
+                    except Exception as mirror_err:
+                        logger.warning("Mirror Supabase camp %s to SQLite failed: %s", camp_id, mirror_err)
 
         if existing_camp:
             camp_comm = get_resource_community(existing_camp)
@@ -2878,6 +2947,17 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         phone = data.get("phone", "")
         exclude_id = data.get("exclude_id")
         res = database.check_duplicate_record(camp_id, person_name, phone, exclude_id, db_path)
+        if not res.get("is_duplicate") and is_supabase_enabled():
+            caller_comms = get_caller_communities()
+            real_comms = [c for c in caller_comms if is_valid_uuid(c)]
+            sup_res = supabase_service.check_duplicate_record(
+                camp_id=camp_id,
+                person_name=person_name,
+                community_id=real_comms[0] if len(real_comms) == 1 else None,
+                exclude_id=exclude_id
+            )
+            if sup_res.get("is_duplicate"):
+                res = sup_res
         res["has_duplicate"] = res.get("is_duplicate", False)
         res["count"] = 1 if res["has_duplicate"] else 0
         return jsonify(res)
@@ -4975,7 +5055,25 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 if cand in ("community_admin", "worker") and not active_role:
                     active_role = cand
                 if primary_mem.get("community_id"):
-                    comm = database.get_community_by_id(primary_mem["community_id"], db_path=db_path)
+                    mem_cid = str(primary_mem["community_id"]).strip()
+                    comm = database.get_community_by_id(mem_cid, db_path=db_path)
+                    if not comm:
+                        comm = {
+                            "id": mem_cid,
+                            "name": primary_mem.get("community_name") or "Screening Community",
+                            "code": primary_mem.get("community_code") or "",
+                            "role": cand or "community_admin"
+                        }
+                        try:
+                            with database.get_db_connection(db_path) as conn:
+                                now_c = datetime.now(timezone.utc).isoformat()
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO communities (id, name, code, creator_email, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
+                                    (mem_cid, comm["name"], comm["code"] or f"COMM-{mem_cid[:6].upper()}", email, now_c, now_c)
+                                )
+                                conn.commit()
+                        except Exception as comm_sync_err:
+                            logger.debug("Mirror Supabase community to SQLite skipped: %s", comm_sync_err)
 
         # Check local database for explicit community_role if not resolved from memberships
         with database.get_db_connection(db_path) as conn:
@@ -6209,7 +6307,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
 
         camp_id = request.args.get("camp_id")
-        if camp_id:
+        if camp_id and camp_id not in ("camp_default", "00000000-0000-0000-0000-000000000001"):
             camp = resolve_camp(camp_id)
             if not camp:
                 return jsonify({"error": "Camp not found"}), 404
@@ -6307,7 +6405,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
 
         camp_id = request.args.get("camp_id")
-        if camp_id:
+        if camp_id and camp_id not in ("camp_default", "00000000-0000-0000-0000-000000000001"):
             camp = resolve_camp(camp_id)
             if not camp:
                 return jsonify({"error": "Camp not found"}), 404
@@ -6377,7 +6475,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
 
         camp_id = request.args.get("camp_id")
-        if camp_id:
+        if camp_id and camp_id not in ("camp_default", "00000000-0000-0000-0000-000000000001"):
             camp = resolve_camp(camp_id)
             if not camp:
                 return jsonify({"error": "Camp not found"}), 404
@@ -6445,15 +6543,23 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         from flask import g
         if getattr(g, "user_role", None) != "community_admin":
             return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
-        camp = resolve_camp(camp_id)
-        if not camp:
-            return jsonify({"error": "Camp not found"}), 404
-        camp_comm = get_resource_community(camp)
-        if not check_community_access(camp_comm):
-            return jsonify({
-                "error": "forbidden",
-                "message": "Cross-organization export forbidden: camp does not belong to caller organization."
-            }), 403
+        if camp_id in ("camp_default", "00000000-0000-0000-0000-000000000001"):
+            caller_comms = get_caller_communities()
+            if not caller_comms:
+                return jsonify({"error": "forbidden", "code": "MISSING_TENANT_IDENTITY"}), 403
+            primary = getattr(g, "org_id", None) or getattr(g, "community_id", None)
+            camp_comm = primary if primary in caller_comms else next(iter(caller_comms))
+            camp = {"id": "camp_default", "name": "General Health Screening Camp", "community_id": camp_comm}
+        else:
+            camp = resolve_camp(camp_id)
+            if not camp:
+                return jsonify({"error": "Camp not found"}), 404
+            camp_comm = get_resource_community(camp)
+            if not check_community_access(camp_comm):
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization export forbidden: camp does not belong to caller organization."
+                }), 403
         community_id = camp_comm
         raw_name = camp.get("name", "Organization") if camp else "Organization"
         safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', raw_name).strip('_') or f"Org_{camp_id}"

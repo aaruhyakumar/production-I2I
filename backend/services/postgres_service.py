@@ -688,9 +688,19 @@ class PostgresService:
             })
         return enriched
 
+    @staticmethod
+    def _normalize_camp_id(camp_id: Optional[str]) -> Optional[str]:
+        if not camp_id:
+            return camp_id
+        clean = str(camp_id).strip()
+        if clean == "camp_default":
+            return "00000000-0000-0000-0000-000000000001"
+        return clean
+
     def get_camp_by_id(self, camp_id: str) -> Optional[Dict[str, Any]]:
+        norm_id = self._normalize_camp_id(camp_id)
         r = self._session.get(
-            f"{self.supabase_url}/rest/v1/camps?id=eq.{camp_id}&select=*",
+            f"{self.supabase_url}/rest/v1/camps?id=eq.{norm_id}&select=*",
             headers=self._headers(),
             timeout=5
         )
@@ -1136,7 +1146,8 @@ class PostgresService:
         if tenant:
             base_params.append(f"community_id=eq.{urllib.parse.quote(tenant)}")
         if camp_id:
-            base_params.append(f"camp_id=eq.{urllib.parse.quote(str(camp_id))}")
+            norm_camp = self._normalize_camp_id(camp_id)
+            base_params.append(f"camp_id=eq.{urllib.parse.quote(str(norm_camp))}")
         if status:
             base_params.append(f"status=eq.{urllib.parse.quote(str(status))}")
         if scanned_by:
@@ -1198,7 +1209,7 @@ class PostgresService:
     def list_paediatric_records(self, camp_id: Optional[str] = None, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
         url = f"{self.supabase_url}/rest/v1/paediatric_records?select=*&order=created_at.desc"
         if camp_id:
-            url += f"&camp_id=eq.{camp_id}"
+            url += f"&camp_id=eq.{self._normalize_camp_id(camp_id)}"
         if community_id:
             url += f"&community_id=eq.{community_id}"
         r = self._session.get(url, headers=self._headers(), timeout=5)
@@ -1209,7 +1220,7 @@ class PostgresService:
     def list_adult_records(self, camp_id: Optional[str] = None, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
         url = f"{self.supabase_url}/rest/v1/adult_records?select=*&order=created_at.desc"
         if camp_id:
-            url += f"&camp_id=eq.{camp_id}"
+            url += f"&camp_id=eq.{self._normalize_camp_id(camp_id)}"
         if community_id:
             url += f"&community_id=eq.{community_id}"
         r = self._session.get(url, headers=self._headers(), timeout=5)
@@ -1534,7 +1545,10 @@ class PostgresService:
             )
             if r.status_code in (200, 201):
                 return r.json()[0] if r.json() else payload
-            logger.warning("Failed to emit camp live event: status=%s, text=%s", r.status_code, r.text)
+            if r.status_code == 404:
+                logger.debug("camp_live_events table not provisioned in Supabase; skipping realtime emit.")
+            else:
+                logger.warning("Failed to emit camp live event: status=%s, text=%s", r.status_code, r.text)
         except Exception as e:
             logger.warning("Error emitting camp live event: %s", e)
         return None

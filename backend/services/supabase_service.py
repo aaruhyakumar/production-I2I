@@ -204,10 +204,21 @@ class SupabaseService:
         self._last_error = ""
 
     def _record_failure(self, error: Exception, cooldown: float = 15.0):
-        """Record network failure and trip circuit breaker to prevent lagging requests."""
-        self._failure_count += 1
-        self._last_error = str(error)
+        """Record network/5xx failure and trip circuit breaker to prevent lagging requests.
+
+        Do NOT trip the global circuit breaker on 4xx client/schema errors (e.g. 400/404),
+        because a single malformed query must never disable Supabase for all users.
+        """
         err_msg = str(error)
+        resp = getattr(error, "response", None)
+        status_code = getattr(resp, "status_code", None)
+        if status_code is not None and 400 <= int(status_code) < 500:
+            self._last_error = err_msg
+            logger.warning("Supabase 4xx query notice (%s): %s", status_code, err_msg)
+            return
+
+        self._failure_count += 1
+        self._last_error = err_msg
         is_dns_or_conn = any(term in err_msg for term in (
             "NameResolutionError", "Failed to resolve", "ConnectionRefused", "Max retries exceeded", "ConnectionError"
         ))
@@ -432,11 +443,14 @@ class SupabaseService:
 
     def get_camp_by_id(self, camp_id: str) -> Optional[Dict[str, Any]]:
         """Fetch single camp by ID from Supabase."""
-        if not self.is_available():
+        if not self.is_available() or not camp_id:
+            return None
+        sup_camp_id = self._to_supabase_camp_uuid(camp_id) if (camp_id == "camp_default" or _is_uuid(camp_id)) else None
+        if not sup_camp_id:
             return None
         try:
             res = self._session.get(
-                f"{self.url}/rest/v1/camps?id=eq.{camp_id}&select=*&limit=1",
+                f"{self.url}/rest/v1/camps?id=eq.{sup_camp_id}&select=*&limit=1",
                 headers=self._headers(),
                 timeout=5
             )
@@ -446,7 +460,7 @@ class SupabaseService:
                 return None
             c = rows[0]
             rec_res = self._session.get(
-                f"{self.url}/rest/v1/records?camp_id=eq.{camp_id}&select=id,status",
+                f"{self.url}/rest/v1/records?camp_id=eq.{sup_camp_id}&select=id,status",
                 headers=self._headers(),
                 timeout=5
             )
@@ -498,6 +512,9 @@ class SupabaseService:
                 headers=self._headers(),
                 timeout=5
             )
+            if res.status_code == 400:
+                # camps.camp_code column is optional in some Supabase schemas
+                return None
             res.raise_for_status()
             rows = res.json()
             if not rows:
@@ -516,7 +533,8 @@ class SupabaseService:
         target_group: str = "adult",
         community_id: Optional[str] = None,
         created_by: Optional[str] = None,
-        camp_id: Optional[str] = None
+        camp_id: Optional[str] = None,
+        camp_code: Optional[str] = None
     ) -> Dict[str, Any]:
         """Create a new screening camp in Supabase."""
         if not self.is_available():
@@ -551,8 +569,7 @@ class SupabaseService:
             comm_uuid = str(uuid.UUID(str(community_id).strip()))
             payload["community_id"] = comm_uuid
         except (ValueError, TypeError):
-            # Fallback to verified default community UUID if non-UUID tenant identifier is passed
-            payload["community_id"] = "8bbf2a9d-cef9-4fda-a500-c163c0baed4d"
+            raise ValueError(f"community_id must be a valid UUID to create a camp in Supabase (got '{community_id}').")
 
         if created_by:
             try:
@@ -589,7 +606,8 @@ class SupabaseService:
 
         return {
             "id": rec_id,
-            "camp_id": record_data["camp_id"],
+            "camp_id": self._to_supabase_camp_uuid(record_data.get("camp_id")),
+            "community_id": self._to_supabase_comm_uuid(record_data.get("community_id")),
             "person_name": _clean_field_val(record_data.get("person_name") or p_info.get("full_name")) or "Unknown Patient",
             "age": str(_clean_field_val(record_data.get("age") or p_info.get("age")) or ""),
             "gender": _clean_field_val(record_data.get("gender") or p_info.get("gender")),
@@ -648,7 +666,7 @@ class SupabaseService:
 
         return {
             "id": rec_id,
-            "camp_id": record_data["camp_id"],
+            "camp_id": self._to_supabase_camp_uuid(record_data.get("camp_id")),
             "person_name": _clean_field_val(record_data.get("person_name") or p_info.get("full_name")) or "Unknown Child",
             "age": str(_clean_field_val(record_data.get("age") or p_info.get("age")) or ""),
             "gender": _clean_field_val(record_data.get("gender") or p_info.get("gender")),
@@ -671,7 +689,7 @@ class SupabaseService:
             "moc_doc_id": _clean_field_val(record_data.get("moc_doc_id") or p_info.get("moc_doc_id")),
             "dob": _clean_field_val(record_data.get("dob") or p_info.get("dob")),
             "blood_group": _clean_field_val(record_data.get("blood_group") or p_info.get("blood_group")),
-            "community_id": record_data.get("community_id"),
+            "community_id": self._to_supabase_comm_uuid(record_data.get("community_id")),
             "parent_guardian_name": _clean_field_val(record_data.get("parent_guardian_name") or p_info.get("parent_or_spouse")),
             "examination_details": _clean_field_val(record_data.get("examination_details")),
             "referral_details": _clean_field_val(record_data.get("referral_details") or referral.get("specialist")),
@@ -739,8 +757,14 @@ class SupabaseService:
             return None
         if community_id and not _is_uuid(community_id):
             return []
+        sup_camp_id = None
+        if camp_id:
+            if camp_id == "camp_default" or _is_uuid(camp_id):
+                sup_camp_id = self._to_supabase_camp_uuid(camp_id)
+            else:
+                return []
 
-        cache_key = ("records", str(camp_id or ""), str(status or ""), str(community_id or ""), str(query or ""), str(scanned_by or ""), int(limit), bool(include_structured))
+        cache_key = ("records", str(sup_camp_id or ""), str(status or ""), str(community_id or ""), str(query or ""), str(scanned_by or ""), int(limit), bool(include_structured))
         cached = self._get_read_cache(cache_key)
         if cached is not None:
             return cached
@@ -752,8 +776,8 @@ class SupabaseService:
                 else "id,camp_id,person_name,age,gender,height,weight,blood_pressure,examination_details,referral_details,missing_fields,uncertain_fields,extraction_notes,status,page1_preview,page2_preview,reviewer_notes,reviewed_by,reviewed_at,scanned_by,community_id,target_group,is_paediatric,created_at,updated_at,camps(name)"
             )
             params = [f"select={select_cols}", f"limit={safe_limit}", "order=created_at.desc"]
-            if camp_id:
-                params.append(f"camp_id=eq.{camp_id}")
+            if sup_camp_id:
+                params.append(f"camp_id=eq.{sup_camp_id}")
             if status:
                 params.append(f"status=eq.{status}")
             if community_id:
@@ -849,6 +873,82 @@ class SupabaseService:
         except Exception as e:
             self._record_failure(e)
             return None
+
+    def check_duplicate_record(
+        self,
+        camp_id: str,
+        person_name: str,
+        community_id: Optional[str] = None,
+        exclude_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Check Supabase for a patient with the same name already scanned in this camp (cross-device)."""
+        if not self.is_available() or not person_name or not person_name.strip():
+            return {"is_duplicate": False}
+        clean_name = person_name.strip()
+        sup_camp_id = None
+        if camp_id:
+            if camp_id == "camp_default" or _is_uuid(camp_id):
+                sup_camp_id = self._to_supabase_camp_uuid(camp_id)
+            else:
+                return {"is_duplicate": False}
+        try:
+            import urllib.parse
+            params = [
+                "select=id,person_name,age,gender,scanned_by,created_at,camp_id,community_id",
+                f"person_name=ilike.{urllib.parse.quote(clean_name)}",
+                "status=neq.archived_mock",
+                "order=created_at.desc",
+                "limit=1"
+            ]
+            if sup_camp_id:
+                params.append(f"camp_id=eq.{sup_camp_id}")
+            if community_id and _is_uuid(community_id):
+                params.append(f"community_id=eq.{community_id}")
+            if exclude_id:
+                params.append(f"id=neq.{urllib.parse.quote(str(exclude_id))}")
+            res = self._session.get(
+                f"{self.url}/rest/v1/records?{'&'.join(params)}",
+                headers=self._headers(),
+                timeout=4
+            )
+            if res.status_code == 200 and res.json():
+                row = res.json()[0]
+                return {
+                    "is_duplicate": True,
+                    "source": "cloud",
+                    "existing_record": {
+                        "id": row.get("id"),
+                        "person_name": row.get("person_name"),
+                        "age": row.get("age"),
+                        "gender": row.get("gender"),
+                        "scanned_by": row.get("scanned_by"),
+                        "created_at": row.get("created_at"),
+                    }
+                }
+        except Exception as e:
+            logger.debug("Supabase check_duplicate_record notice: %s", e)
+        return {"is_duplicate": False}
+
+    def _normalize_record(self, r: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize raw Supabase record row into application dict with parsed JSON fields."""
+        if not r or not isinstance(r, dict):
+            return {}
+        out = dict(r)
+        for key, default in (
+            ("missing_fields", []),
+            ("uncertain_fields", []),
+            ("paediatric_alerts", []),
+            ("edit_history", []),
+            ("quality_warning_bypassed", []),
+            ("structured_record", {}),
+            ("original_ai_extraction", {}),
+            ("confidence_scores", {}),
+        ):
+            if key in out:
+                out[key] = _safe_json_loads(out.get(key), default)
+        if "is_paediatric" in out and out["is_paediatric"] is not None:
+            out["is_paediatric"] = int(bool(out["is_paediatric"]))
+        return out
 
     def insert_record(self, record_data: Dict[str, Any]) -> Dict[str, Any]:
         """Insert a newly scanned record into Supabase (parent records + child tables)."""
@@ -1226,7 +1326,11 @@ class SupabaseService:
         if not self.is_available():
             return None
         params = [f"limit={limit}", "order=created_at.desc"]
-        if camp_id: params.append(f"camp_id=eq.{camp_id}")
+        if camp_id:
+            if camp_id == "camp_default" or _is_uuid(camp_id):
+                params.append(f"camp_id=eq.{self._to_supabase_camp_uuid(camp_id)}")
+            else:
+                return []
         if status: params.append(f"status=eq.{status}")
         try:
             res = self._session.get(f"{self.url}/rest/v1/adult_records?{'&'.join(params)}", headers=self._headers(), timeout=5)
@@ -1252,7 +1356,11 @@ class SupabaseService:
         if not self.is_available():
             return None
         params = [f"limit={limit}", "order=created_at.desc"]
-        if camp_id: params.append(f"camp_id=eq.{camp_id}")
+        if camp_id:
+            if camp_id == "camp_default" or _is_uuid(camp_id):
+                params.append(f"camp_id=eq.{self._to_supabase_camp_uuid(camp_id)}")
+            else:
+                return []
         if status: params.append(f"status=eq.{status}")
         try:
             res = self._session.get(f"{self.url}/rest/v1/paediatric_records?{'&'.join(params)}", headers=self._headers(), timeout=5)
@@ -1399,11 +1507,20 @@ class SupabaseService:
             return None
 
     def delete_record(self, record_id: str) -> bool:
-        """Delete a record from Supabase."""
+        """Delete a record from Supabase (including child tables)."""
         if not self.is_configured():
             return False
         self.invalidate_read_cache()
         try:
+            for child_tbl in ("paediatric_records", "adult_records"):
+                try:
+                    self._session.delete(
+                        f"{self.url}/rest/v1/{child_tbl}?id=eq.{record_id}",
+                        headers={**self._headers(), "Prefer": "return=minimal"},
+                        timeout=5
+                    )
+                except Exception:
+                    pass
             res = self._session.delete(
                 f"{self.url}/rest/v1/records?id=eq.{record_id}",
                 headers=self._headers(),
@@ -1425,7 +1542,10 @@ class SupabaseService:
 
     def update_camp(self, camp_id: str, name: str, expected_records: int, date_str: str = "Today", location: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Update camp details in Supabase."""
-        if not self.is_configured():
+        if not self.is_configured() or not camp_id:
+            return None
+        sup_camp_id = self._to_supabase_camp_uuid(camp_id) if (camp_id == "camp_default" or _is_uuid(camp_id)) else None
+        if not sup_camp_id:
             return None
         self.invalidate_read_cache()
         payload = {
@@ -1438,35 +1558,35 @@ class SupabaseService:
             payload["location"] = location
         try:
             res = self._session.patch(
-                f"{self.url}/rest/v1/camps?id=eq.{camp_id}",
+                f"{self.url}/rest/v1/camps?id=eq.{sup_camp_id}",
                 headers=self._headers(),
                 json=payload,
                 timeout=10
             )
             res.raise_for_status()
-            return self.get_camp_by_id(camp_id)
+            return self.get_camp_by_id(sup_camp_id)
         except Exception as e:
             logger.error("Supabase update_camp error: %s", e)
             return None
 
     def delete_camp(self, camp_id: str) -> bool:
         """Delete camp ONLY if empty in Supabase. Never cascades into clinical history."""
-        if not self.is_configured():
+        if not self.is_configured() or not camp_id:
+            return False
+        sup_camp_id = self._to_supabase_camp_uuid(camp_id) if (camp_id == "camp_default" or _is_uuid(camp_id)) else None
+        if not sup_camp_id:
             return False
         self.invalidate_read_cache()
         try:
             # 1. Pre-check if camp contains any clinical records
-            rec_chk = self._session.get(f"{self.url}/rest/v1/records?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+            rec_chk = self._session.get(f"{self.url}/rest/v1/records?camp_id=eq.{sup_camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
             if rec_chk.status_code == 200 and rec_chk.json():
                 raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains clinical records. Archive the camp instead.")
-            paed_chk = self._session.get(f"{self.url}/rest/v1/paediatric_records?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
+            paed_chk = self._session.get(f"{self.url}/rest/v1/paediatric_records?camp_id=eq.{sup_camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
             if paed_chk.status_code == 200 and paed_chk.json():
                 raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains paediatric records. Archive the camp instead.")
-            se_chk = self._session.get(f"{self.url}/rest/v1/screening_events?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)
-            if se_chk.status_code == 200 and se_chk.json():
-                raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains screening history. Archive the camp instead.")
 
-            res = self._session.delete(f"{self.url}/rest/v1/camps?id=eq.{camp_id}", headers=self._headers(), timeout=10)
+            res = self._session.delete(f"{self.url}/rest/v1/camps?id=eq.{sup_camp_id}", headers=self._headers(), timeout=10)
             if res.status_code in (200, 204):
                 return True
             if res.status_code == 409 or "CAMP_DELETE_FORBIDDEN" in res.text or "23503" in res.text:
