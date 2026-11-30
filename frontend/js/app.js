@@ -936,7 +936,10 @@ export function getSavedMemberships() {
   }
   try {
     const raw = localStorage.getItem('clinic_community_memberships');
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
   } catch (_) { }
   const activeCode = localStorage.getItem('clinic_community_code');
   const activeName = localStorage.getItem('clinic_community_name');
