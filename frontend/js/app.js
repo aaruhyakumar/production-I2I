@@ -1961,6 +1961,7 @@ function renderCampsList() {
           <button class="btn ghost" style="width:auto;padding:7px 12px;font-size:12px;border-radius:10px;color:var(--teal);border-color:var(--teal);" onclick="event.stopPropagation();window.app.scanForCamp('${c.id}')" title="Scan new document directly into this club">
             📷 Scan Here
           </button>
+          ${getCurrentUserRole() === 'community_admin' ? `<button class="btn ghost" style="width:auto;padding:7px 10px;font-size:12px;border-radius:10px;color:#DC2626;border-color:#FECACA;" onclick="event.stopPropagation();window.app.deleteCampCard('${c.id}')" title="Delete this camp (must have 0 records)">🗑️ Delete</button>` : ''}
         </div>
       </div>
     `;
@@ -1984,6 +1985,28 @@ export function scanForCamp(campId) {
   const c = state.camps.find(x => x.id === campId);
   if (c) toast(`Scanning into: ${c.name}`);
   startScan();
+}
+
+export async function deleteCampCard(campId) {
+  const c = (state.camps || []).find(x => x.id === campId);
+  const name = c ? c.name : 'this camp';
+  if ((c?.total_scanned || 0) > 0) {
+    toast(`Cannot delete "${name}" while it has ${c.total_scanned} record(s). Erase records first.`, true);
+    return;
+  }
+  if (!confirm(`Delete "${name}"? This cannot be undone.`)) return;
+  try {
+    await api.deleteCamp(campId);
+    state.camps = (state.camps || []).filter(x => x.id !== campId);
+    if (state.selectedCampId === campId) {
+      state.selectedCampId = state.camps[0]?.id || null;
+    }
+    toast(`Deleted "${name}"`);
+    await initApp();
+  } catch (err) {
+    const msg = err?.data?.message || err?.message || 'Failed to delete camp';
+    toast(msg, true);
+  }
 }
 
 export function selectActiveCamp(campId) {
@@ -8060,6 +8083,7 @@ window.app = {
   exportCampExcel,
   openCampRecords,
   scanForCamp,
+  deleteCampCard,
   onRecordsOrgChange,
   downloadActiveOrgExcel,
   executeExport,
