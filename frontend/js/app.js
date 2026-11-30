@@ -3436,9 +3436,21 @@ export async function saveAndExtract() {
   }
   state.isExtracting = true;
   const extOverlay = $('extraction-loading-overlay');
-  if (extOverlay) extOverlay.style.display = 'flex';
+  const setExtStage = (pct, title, detail) => {
+    if ($('ext-progress-bar')) $('ext-progress-bar').style.width = `${pct}%`;
+    if ($('ext-stage-title')) $('ext-stage-title').textContent = title;
+    if ($('ext-stage-detail')) $('ext-stage-detail').textContent = detail;
+  };
+  if (extOverlay) {
+    setExtStage(15, 'Optimizing Pages…', 'Compressing Page 1 & Page 2 for upload');
+    extOverlay.style.display = 'flex';
+  }
+  const _extT0 = performance.now();
+  const _extTimer = setInterval(() => {
+    const el = $('ext-elapsed');
+    if (el) el.textContent = `${((performance.now() - _extT0) / 1000).toFixed(1)}s elapsed`;
+  }, 200);
   try {
-    toast('Transcribing document pages with Vision AI…');
     const templateIds = state.detectedTemplateIds;
     // Pass quality bypass flag to prevent redundant 422 round-trip re-uploads
     state.qualityBypassed = true;
@@ -3446,6 +3458,7 @@ export async function saveAndExtract() {
       compressImageBlob(p1, 1400, 0.80).catch(() => p1),
       compressImageBlob(p2, 1400, 0.80).catch(() => p2)
     ]);
+    setExtStage(45, 'Vision AI Transcribing…', 'Uploading & reading clinical fields from both pages');
     const tUploadStart = performance.now();
     const extractRes = await api.extractPages(uploadP1, uploadP2, campId, true, templateIds, requestId);
     const tUploadEnd = performance.now();
@@ -3546,16 +3559,17 @@ export async function saveAndExtract() {
       quality_warning_bypassed: (state.qualityWarningsBypassed && state.qualityWarningsBypassed.length > 0) ? state.qualityWarningsBypassed : []
     };
 
+    setExtStage(80, 'Saving Record…', `Filing ${personName} to clinical database`);
     const tSaveStart = performance.now();
     const saved = await api.saveRecord(recordPayload, requestId);
     state.draftRecordId = null;
     const tSaveEnd = performance.now();
     const clientSaveDurationMs = Math.round((tSaveEnd - tSaveStart) * 10) / 10;
-    toast('Transcribed! Opening admin verification…');
+    setExtStage(100, 'Opening Verification…', 'Loading extracted fields for review');
 
     // Automatically load into Review Screen
     const tRenderStart = performance.now();
-    openReview(saved.id);
+    await openReview(saved.id);
     const tRenderEnd = performance.now();
     const clientRenderDurationMs = Math.round((tRenderEnd - tRenderStart) * 10) / 10;
     const totalUserPerceivedMs = Math.round((tRenderEnd - tUserClick) * 10) / 10;
@@ -3592,6 +3606,7 @@ export async function saveAndExtract() {
     toast(`Extraction failed: ${errMsg}`, true);
     if (err) err.textContent = `Extraction failed: ${errMsg}`;
   } finally {
+    clearInterval(_extTimer);
     state.isExtracting = false;
     const extOverlay = $('extraction-loading-overlay');
     if (extOverlay) extOverlay.style.display = 'none';
