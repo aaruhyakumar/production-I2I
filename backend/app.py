@@ -1297,40 +1297,73 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         records_limit = min(int(request.args.get("limit", 100)), 500)
         scanned_by_filter = str(user_id) if user_role == "worker" else None
 
-        # Supabase path: single aggregate call (camps + records in parallel)
+        # Local SQLite baseline (merged with Supabase below if enabled)
+        if user_role == "worker" and user_id:
+            local_camps = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
+        else:
+            local_camps = [c for c in (database.list_camps_with_stats(db_path) or []) if get_resource_community(c) in caller_comms]
+
+        is_pg = database.is_postgres_mode(db_path)
+        local_recs = []
+        if not (is_pg and comm_id in _DEV_SLUGS):
+            raw_local = database.list_records(
+                community_id=comm_id if len(caller_comms) == 1 else None,
+                limit=records_limit,
+                scanned_by=scanned_by_filter,
+                db_path=db_path
+            ) or []
+            raw_local = raw_local.get("records", raw_local) if isinstance(raw_local, dict) else raw_local
+            local_recs = [r for r in raw_local if get_resource_community(r) in caller_comms]
+
+        # Supabase path: single aggregate call (camps + records in parallel), merged with local
         if is_supabase_enabled():
             try:
+                sup_comm = comm_id if (comm_id and comm_id not in _DEV_SLUGS) else None
                 agg = supabase_service.get_dashboard_aggregate(
-                    community_id=comm_id,
+                    community_id=sup_comm,
                     records_limit=records_limit,
                     scanned_by=scanned_by_filter
                 )
-                # Filter to caller communities
-                agg["camps"] = [c for c in agg.get("camps", []) if get_resource_community(c) in caller_comms]
-                agg["records"] = [r for r in agg.get("records", []) if get_resource_community(r) in caller_comms]
-                # Re-derive stats from filtered camps
-                camps = agg["camps"]
-                agg["stats"] = {
-                    "total_camps": len(camps),
-                    "total_scanned": sum(c.get("total_scanned", 0) for c in camps),
-                    "to_check": sum(c.get("to_check", 0) for c in camps),
-                    "reviewed": sum(c.get("reviewed", 0) for c in camps),
+                sup_camps = [c for c in agg.get("camps", []) if get_resource_community(c) in caller_comms]
+                merged_camps = {c["id"]: c for c in sup_camps if c.get("id")}
+                for lc in local_camps:
+                    if lc.get("id"):
+                        if lc["id"] in merged_camps and not lc.get("camp_code") and merged_camps[lc["id"]].get("camp_code"):
+                            lc["camp_code"] = merged_camps[lc["id"]]["camp_code"]
+                        merged_camps[lc["id"]] = lc
+                final_camps = list(merged_camps.values())
+
+                sup_recs = [r for r in agg.get("records", []) if get_resource_community(r) in caller_comms]
+                merged_recs = {r["id"]: r for r in sup_recs if r.get("id")}
+                for lr in local_recs:
+                    lid = lr.get("id")
+                    if not lid:
+                        continue
+                    if lid not in merged_recs:
+                        merged_recs[lid] = lr
+                    else:
+                        lr_ts = lr.get("updated_at") or lr.get("created_at") or ""
+                        sup_ts = merged_recs[lid].get("updated_at") or merged_recs[lid].get("created_at") or ""
+                        if lr_ts >= sup_ts:
+                            merged_recs[lid] = lr
+                final_recs = list(merged_recs.values())[:records_limit]
+
+                stats_out = {
+                    "total_camps": len(final_camps),
+                    "total_scanned": sum(c.get("total_scanned", 0) for c in final_camps) if final_camps else len(final_recs),
+                    "to_check": sum(c.get("to_check", 0) for c in final_camps) if final_camps else sum(1 for r in final_recs if r.get("status") == "needs_review"),
+                    "reviewed": sum(c.get("reviewed", 0) for c in final_camps) if final_camps else sum(1 for r in final_recs if r.get("status") in ("reviewed", "approved")),
                 }
-                return jsonify(agg), 200
+                return jsonify({"camps": final_camps, "stats": stats_out, "records": final_recs}), 200
             except Exception as e:
                 logger.warning("Dashboard aggregate Supabase error: %s — falling back to local", e)
 
-        # Local SQLite fallback
-        local_camps = [c for c in (database.list_camps_with_stats(db_path) or []) if get_resource_community(c) in caller_comms]
+        # Local-only fallback
         if database.is_postgres_mode():
             from backend.services.postgres_service import postgres_service
             stats_data = postgres_service.get_overall_stats(community_id=comm_id)
-            local_recs = database.list_records(community_id=comm_id, limit=records_limit, scanned_by=scanned_by_filter, db_path=db_path) or []
         else:
             stats_data = database.get_overall_stats(db_path)
-            local_recs = database.list_records(community_id=comm_id, limit=records_limit, scanned_by=scanned_by_filter, db_path=db_path) or []
-        if isinstance(local_recs, dict):
-            local_recs = local_recs.get("records", [])
         return jsonify({"camps": local_camps, "stats": stats_data, "records": local_recs[:records_limit]}), 200
 
     @app.route("/api/config/quality", methods=["GET"])
