@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261130_v59_notif_badge_fix';
+const CACHE_VERSION = 'ink2i-v20261130_v60_dashboard_aggregate';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

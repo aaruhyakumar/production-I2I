@@ -1271,6 +1271,68 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify(postgres_service.get_overall_stats(community_id=comm_id))
         return jsonify(database.get_overall_stats(db_path))
 
+    @app.route("/api/dashboard", methods=["GET"])
+    def dashboard_aggregate():
+        """Single-request aggregate: returns camps + stats + records in one round trip.
+
+        Fires Supabase camps and records fetches in parallel, deriving stats from camps,
+        to minimise cold-start latency on the mobile dashboard.
+        """
+        caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Tenant identity required.",
+                "code": "MISSING_TENANT_IDENTITY"
+            }), 403
+
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+
+        # Determine effective community for scoped query
+        _DEV_SLUGS = {"comm_demo", "comm_main_hub", "org_default", "comm_default"}
+        real_comms = [c for c in caller_comms if c not in _DEV_SLUGS]
+        comm_id = real_comms[0] if real_comms else (next(iter(caller_comms)) if caller_comms else None)
+
+        records_limit = min(int(request.args.get("limit", 100)), 500)
+        scanned_by_filter = str(user_id) if user_role == "worker" else None
+
+        # Supabase path: single aggregate call (camps + records in parallel)
+        if is_supabase_enabled():
+            try:
+                agg = supabase_service.get_dashboard_aggregate(
+                    community_id=comm_id,
+                    records_limit=records_limit,
+                    scanned_by=scanned_by_filter
+                )
+                # Filter to caller communities
+                agg["camps"] = [c for c in agg.get("camps", []) if get_resource_community(c) in caller_comms]
+                agg["records"] = [r for r in agg.get("records", []) if get_resource_community(r) in caller_comms]
+                # Re-derive stats from filtered camps
+                camps = agg["camps"]
+                agg["stats"] = {
+                    "total_camps": len(camps),
+                    "total_scanned": sum(c.get("total_scanned", 0) for c in camps),
+                    "to_check": sum(c.get("to_check", 0) for c in camps),
+                    "reviewed": sum(c.get("reviewed", 0) for c in camps),
+                }
+                return jsonify(agg), 200
+            except Exception as e:
+                logger.warning("Dashboard aggregate Supabase error: %s — falling back to local", e)
+
+        # Local SQLite fallback
+        local_camps = [c for c in (database.list_camps_with_stats(db_path) or []) if get_resource_community(c) in caller_comms]
+        if database.is_postgres_mode():
+            from backend.services.postgres_service import postgres_service
+            stats_data = postgres_service.get_overall_stats(community_id=comm_id)
+            local_recs = database.list_records(community_id=comm_id, limit=records_limit, scanned_by=scanned_by_filter, db_path=db_path) or []
+        else:
+            stats_data = database.get_overall_stats(db_path)
+            local_recs = database.list_records(community_id=comm_id, limit=records_limit, scanned_by=scanned_by_filter, db_path=db_path) or []
+        if isinstance(local_recs, dict):
+            local_recs = local_recs.get("records", [])
+        return jsonify({"camps": local_camps, "stats": stats_data, "records": local_recs[:records_limit]}), 200
+
     @app.route("/api/config/quality", methods=["GET"])
     def get_quality_config_route():
         from backend.services.quality_service import get_quality_config

@@ -149,10 +149,10 @@ class SupabaseService:
         self._membership_cache_lock = threading.Lock()
         self._membership_cache_ttl: float = 30.0
 
-        # Short-TTL read cache (5s, write-invalidated) for list_camps_with_stats & list_records
+        # Short-TTL read cache (30s, write-invalidated) for list_camps_with_stats & list_records
         self._read_cache: Dict[tuple, tuple] = {}
         self._read_cache_lock = threading.Lock()
-        self._read_cache_ttl: float = 5.0
+        self._read_cache_ttl: float = 30.0
 
         # Register clean shutdown
         atexit.register(self.close)
@@ -373,6 +373,62 @@ class SupabaseService:
         except Exception as e:
             self._record_failure(e)
             return None
+
+    def get_dashboard_aggregate(
+        self,
+        community_id: Optional[str] = None,
+        records_limit: int = 100,
+        scanned_by: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Single-round-trip dashboard aggregate: camps+stats+records fetched in parallel.
+
+        Returns a dict with keys: camps, stats, records.
+        Falls back gracefully — partial results are still returned on individual failures.
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        result: Dict[str, Any] = {"camps": [], "stats": {}, "records": []}
+        if not self.is_available():
+            return result
+
+        # Build community filter
+        comm_filter = community_id if (community_id and _is_uuid(community_id)) else None
+
+        def _fetch_camps():
+            return self.list_camps_with_stats(community_id=comm_filter) or []
+
+        def _fetch_records():
+            return self.list_records(
+                community_id=comm_filter,
+                scanned_by=scanned_by,
+                limit=records_limit
+            ) or []
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_camps = pool.submit(_fetch_camps)
+            fut_records = pool.submit(_fetch_records)
+
+            try:
+                result["camps"] = fut_camps.result(timeout=12)
+            except Exception as e:
+                logger.warning("Dashboard aggregate: camps fetch failed: %s", e)
+
+            try:
+                result["records"] = fut_records.result(timeout=12)
+            except Exception as e:
+                logger.warning("Dashboard aggregate: records fetch failed: %s", e)
+
+        # Derive stats from camps data (avoids a third Supabase trip)
+        total_scanned = sum(c.get("total_scanned", 0) for c in result["camps"])
+        to_check = sum(c.get("to_check", 0) for c in result["camps"])
+        reviewed = sum(c.get("reviewed", 0) for c in result["camps"])
+        result["stats"] = {
+            "total_camps": len(result["camps"]),
+            "total_scanned": total_scanned,
+            "to_check": to_check,
+            "reviewed": reviewed,
+        }
+        return result
 
     def get_camp_by_id(self, camp_id: str) -> Optional[Dict[str, Any]]:
         """Fetch single camp by ID from Supabase."""

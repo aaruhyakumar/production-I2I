@@ -194,6 +194,15 @@ export const api = {
     return request(`/api/stats${qs}`);
   },
 
+  /**
+   * getDashboard — single-request aggregate that returns camps + stats + records
+   * in one Render→Supabase trip (backend fires camps & records in parallel).
+   * Dramatically reduces cold-start latency vs 4 separate API calls.
+   */
+  async getDashboard(limit = 100) {
+    return request(`/api/dashboard?limit=${limit}`);
+  },
+
   async login(payload) {
     return request('/api/auth/login', {
       method: 'POST',

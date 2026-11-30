@@ -1640,17 +1640,39 @@ export async function renderHome() {
     }
 
     let missingTenantIdentity = false;
-    const [campsRes, statsRes, statusRes, recordsRes] = await Promise.all([
-      api.getCamps().catch((e) => {
-        if (e?.status === 403 && e?.data?.code === 'MISSING_TENANT_IDENTITY') {
-          missingTenantIdentity = true;
-        }
-        return [];
-      }),
-      api.getStats().catch(() => ({ total_camps: 0, total_scanned: 0, to_check: 0, reviewed: 0 })),
-      api.getStatus().catch(() => null),
-      api.getRecords(null, null).catch(() => [])
-    ]);
+
+    // ── Fast path: single /api/dashboard call (camps + stats + records in parallel on backend)
+    // Falls back to individual calls if the endpoint errors.
+    let campsRes = [], statsRes = { total_camps: 0, total_scanned: 0, to_check: 0, reviewed: 0 };
+    let statusRes = null, recordsRes = [];
+    try {
+      const [dashRes, _statusRes] = await Promise.all([
+        api.getDashboard(100).catch(() => null),
+        api.getStatus().catch(() => null)
+      ]);
+      statusRes = _statusRes;
+      if (dashRes && (dashRes.camps || dashRes.stats)) {
+        campsRes = Array.isArray(dashRes.camps) ? dashRes.camps : [];
+        statsRes = dashRes.stats || statsRes;
+        recordsRes = Array.isArray(dashRes.records) ? dashRes.records : [];
+      } else {
+        // Dashboard endpoint unavailable — fallback to individual calls
+        const [c, s, r] = await Promise.all([
+          api.getCamps().catch((e) => { if (e?.status === 403 && e?.data?.code === 'MISSING_TENANT_IDENTITY') missingTenantIdentity = true; return []; }),
+          api.getStats().catch(() => ({ total_camps: 0, total_scanned: 0, to_check: 0, reviewed: 0 })),
+          api.getRecords(null, null).catch(() => [])
+        ]);
+        campsRes = c; statsRes = s; recordsRes = r;
+      }
+    } catch (_dashErr) {
+      // Full fallback
+      const [c, s, r] = await Promise.all([
+        api.getCamps().catch((e) => { if (e?.status === 403 && e?.data?.code === 'MISSING_TENANT_IDENTITY') missingTenantIdentity = true; return []; }),
+        api.getStats().catch(() => ({ total_camps: 0, total_scanned: 0, to_check: 0, reviewed: 0 })),
+        api.getRecords(null, null).catch(() => [])
+      ]);
+      campsRes = c; statsRes = s; recordsRes = r;
+    }
 
     if (missingTenantIdentity && !state._onboardingPromptShown && localStorage.getItem('auth_token') && state.currentScreen === 'home') {
       state._onboardingPromptShown = true;
