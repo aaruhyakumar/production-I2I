@@ -1641,13 +1641,48 @@ export async function renderHome() {
 
     let missingTenantIdentity = false;
 
+    // ── Instant Cloud Cache / Syncing Placeholder before network round-trip ──
+    const _commCacheKey = 'i2i_dash_cache_' + (localStorage.getItem('clinic_community_id') || 'default');
+    let _paintedFromCache = false;
+    try {
+      const rawCache = localStorage.getItem(_commCacheKey);
+      if (rawCache) {
+        const parsedCache = JSON.parse(rawCache);
+        if (parsedCache && Array.isArray(parsedCache.camps) && parsedCache.stats && (Date.now() - (parsedCache.ts || 0) < 86400000)) {
+          const cs = parsedCache.stats;
+          if ($('kpi-scanned')) $('kpi-scanned').textContent = cs.total_scanned ?? 0;
+          if ($('kpi-tocheck')) $('kpi-tocheck').textContent = cs.to_check ?? 0;
+          if ($('kpi-camps')) $('kpi-camps').textContent = parsedCache.camps.length ?? 0;
+          if ($('bento-excel-rows')) $('bento-excel-rows').textContent = `${cs.total_scanned ?? 0} rows ready`;
+          if ($('bento-tocheck-badge')) $('bento-tocheck-badge').textContent = `${cs.to_check ?? 0} to check`;
+          const cachedCamp = parsedCache.camps.find(c => c.id === state.selectedCampId) || parsedCache.camps[0];
+          if (cachedCamp) {
+            const pct = Math.min(100, Math.round(cachedCamp.progress_pct || 0));
+            if ($('home-ring')) $('home-ring').style.setProperty('--p', pct);
+            if ($('home-ring-pct')) $('home-ring-pct').textContent = `${pct}%`;
+            if ($('home-camp-title')) $('home-camp-title').textContent = cachedCamp.name;
+            if ($('home-camp-subtitle')) $('home-camp-subtitle').textContent = `${cachedCamp.total_scanned || 0} of ${cachedCamp.expected_records || 100} forms · Syncing…`;
+          }
+          _paintedFromCache = true;
+        }
+      }
+    } catch (_) { }
+
+    if (!_paintedFromCache && (!state.camps || state.camps.length === 0)) {
+      if ($('kpi-scanned')) $('kpi-scanned').textContent = '…';
+      if ($('kpi-tocheck')) $('kpi-tocheck').textContent = '…';
+      if ($('kpi-camps')) $('kpi-camps').textContent = '…';
+      if ($('home-camp-title')) $('home-camp-title').textContent = 'Syncing Cloud Data…';
+      if ($('home-camp-subtitle')) $('home-camp-subtitle').textContent = 'Connecting to Supabase Cloud, please wait…';
+    }
+
     // ── Fast path: single /api/dashboard call (camps + stats + records in parallel on backend)
     // Falls back to individual calls if the endpoint errors.
     let campsRes = [], statsRes = { total_camps: 0, total_scanned: 0, to_check: 0, reviewed: 0 };
     let statusRes = null, recordsRes = [];
     try {
       const [dashRes, _statusRes] = await Promise.all([
-        api.getDashboard(100).catch(() => null),
+        api.getDashboard(50).catch(() => null),
         api.getStatus().catch(() => null)
       ]);
       statusRes = _statusRes;
@@ -1685,6 +1720,15 @@ export async function renderHome() {
     state.camps = Array.isArray(campsRes) ? campsRes : [];
     state.stats = statsRes || {};
     state.records = Array.isArray(recordsRes) ? recordsRes : [];
+
+    // Persist lightweight dashboard snapshot for instant 0ms paint on next app open
+    try {
+      localStorage.setItem(_commCacheKey, JSON.stringify({
+        camps: state.camps,
+        stats: state.stats,
+        ts: Date.now()
+      }));
+    } catch (_) { }
 
     if (!state.selectedCampId && state.camps.length > 0) {
       state.selectedCampId = state.camps[0].id;
