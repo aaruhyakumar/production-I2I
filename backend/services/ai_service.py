@@ -158,27 +158,33 @@ Rules:
 - Page 2 Vitals, BMI & ATR:
   * Always extract `exam_date`, `height`, `weight`, `waist_circumference`, `bmi` (read printed/written BMI directly into `bmi`), `blood_pressure`, `pulse`, and `spinal_caliper_atr` (degrees or Nil/NAD).
   * Extract `vital_signs_status` (`Normal`/`Abnormal`) and `vital_signs_details` if written, plus `gait_status` (`Normal`/`Abnormal`) and `gait_details`.
-- Examination Form (v11.0 / v9.7) Specific Fields & Checkboxes:
+- Examination Form (v11.0 ASF-D&A-PCS-11.0/11/26 & v9.7) Specific Fields & Checkboxes:
+  * Checkbox Orientation Rule (IMPORTANT): On v11.0, EVERY checkbox `[ ]` is placed immediately to the RIGHT of its label (`Label [ ]`), separated by `/`. Do NOT confuse a tick in `LabelA [✓] / LabelB [ ]` with `LabelB` — the mark inside/overlapping `[ ]` belongs strictly to the label on its LEFT!
+  * Gait (`gait_status`, `gait_details`): `Gait: Normal [ ] Abnormal [ ] Details: ____`. (Note: v11.0 omits the `VITAL SIGNS` row; if absent, return `[null, 1]` for `vital_signs_status`.)
   * Otoscope Findings (SEPARATE Right Ear & Left Ear):
     - Capture `otoscope_right_ear` (Right Ear R) and `otoscope_left_ear` (Left Ear L) independently as SEPARATE fields. Never collapse them into one field or guess 'Normal' if the section was left blank!
-    - Checkboxes: Wax [ ], Ear Discharge [ ], Foreign body [ ], Tympanic membrane perforation [ ], and Others: ____.
+    - Exact checkboxes per ear: `Wax [ ] / Ear Discharge [ ] / Foreign body [ ]` (line 1), `Tympanic membrane perforation [ ]` (line 2), and `Others: ____` (line 3).
     - If Normal/NAD/WNL/Clear is marked or written, extract 'Normal' or 'NAD'. If completely blank/unexamined, extract [null, 1].
-    - If any checkbox is ticked, extract ALL ticked conditions directly (e.g. 'Wax', 'Ear Discharge', 'Foreign body', 'TM perforation'). Never return bare 'Abnormal' when checkboxes/text are present.
+    - If any checkbox is ticked, extract ALL ticked conditions directly (e.g. 'Wax', 'Ear Discharge', 'Foreign body', 'Tympanic membrane perforation'). Never return bare 'Abnormal' when checkboxes/text are present.
     - CRITICAL for Others: If 'Others: ____' has handwritten or stamped text (e.g. 'Fungal debris', 'Otitis externa', 'Retracted TM', 'Dull TM', 'Erythema'), ALWAYS include 'Others: <handwritten text>' or append it directly (e.g. 'Wax; Others: Fungal debris').
   * Nose, Throat, Skin, Hair (SEPARATE fields):
     - Extract `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair` independently.
     - If NORMAL column is ticked or 'N'/'Normal'/'NAD'/'WNL' written, extract 'Normal' or 'NAD'. If left blank/unmarked, return [null, 1] (do NOT default blank to Normal).
     - If SPECIFY DETAILS IF ABNORMAL has ANY written notes (e.g. 'DNS', 'Bilateral Tonsillitis Grade 2', 'Pityriasis alba', 'Pediculosis'), extract that SPECIFIC abnormality text directly into `sys_nose`, `sys_throat`, `sys_skin`, or `sys_hair` instead of bare 'Abnormal'! Recognize canonical terms across Nose (Deviated nasal septum (DNS), Nasal polyps, Sinusitis, Nasal congestion, Epistaxis (Nosebleed), Nasal discharge, Nasal obstruction), Throat (Tonsillitis, Enlarged tonsils, Tonsillectomy, Pharyngitis, Laryngitis, Sore throat, Hoarseness of voice, Recurrent throat infections, Oral ulcers, Enlarged adenoids, Adenoidectomy), Skin (Acne vulgaris, Dry skin (Xerosis), Rashes, Redness, Comedones (Blackheads and whiteheads), Eczema, Atopic dermatitis, Contact dermatitis, Seborrheic dermatitis, Fungal infections (Tinea), Ringworm, Scabies, Impetigo, Folliculitis, Urticaria (Hives), Psoriasis, Vitiligo, Hyperpigmentation / pigmentation, Excessive sweating (Hyperhidrosis), Skin allergies, Warts, Molluscum contagiosum, Skin tags, Acanthosis nigricans, Dandruff-associated skin lesions), and Hair/Trichology (Dandruff, Seborrheic dermatitis of scalp, Hair fall (Alopecia), Thinning of hair, Dry hair, Oily scalp, Androgenetic alopecia, Premature greying of hair, Dry and brittle hair, Excessively oily scalp, Scalp psoriasis, Scalp fungal infection, Tinea capitis, Pediculosis capitis (Head lice), Scalp folliculitis, Traction alopecia, Split ends, Receding hairline).
   * OTHER SYSTEMS EXAMINATION: Extract all handwritten text or notes in 'OTHER SYSTEMS EXAMINATION' (RS, CVS, Abdomen, CNS, or any other findings) into `sys_other_systems`. For Abdomen and CNS when normal, use 'Normal' or 'NAD'.
-  * Vision: Checkboxes: Unaided [ ], Aided - Glass [ ], Lens [ ], Not brought glass [ ], couldn’t be Assessed [ ]. Extract the selected category into `vision_aid_status`. Distant visual acuity 6/___ for Right Eye and Left Eye into `vision_distant_right` and `vision_distant_left`.
-  * Dental (CRITICAL — inspect every checkbox pixel-by-pixel):
-    - Extract BOTH `dental_status` ('Normal' or 'Abnormal') AND `dental_abnormality` (specific abnormality), plus `dental_advice` if written.
-    - Inspect every `[ ]` checkbox in the Dental section (`NORMAL` box vs `ABNORMALITY` checkboxes and `Others: ____`) closely for any pen stroke: checkmark (✓), tick, diagonal slash (/), cross (✗), dot (•), shaded square, or circled word.
-    - NEVER extract unticked/empty printed labels (`[ ]`). Only extract checkbox labels that actually have a pen mark in or overlapping their box!
-    - If NORMAL is ticked (or 'N'/'Normal'/'NAD'/'WNL' written) and NO abnormality boxes are ticked, set `dental_status`='Normal' and `dental_abnormality`=null.
-    - If ONE OR MORE ABNORMALITY boxes are ticked (Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, Mobile Teeth, Fractured Tooth, Fluorosis, Missing Tooth, Root Stump, Periodontitis, Abscess, Ulcer) or handwritten notes/tooth numbers appear in `Others: ____` (e.g. `irt 36`, `LL6`, `lower anteriors`), ALWAYS set `dental_status`='Abnormal' (even if no separate 'Abnormal' header box is ticked) AND extract ALL ticked box labels + written notes into `dental_abnormality` (e.g. 'Caries, Calculus' or 'Caries (irt 36); Others: Crowding irt lower anteriors').
+  * Vision: Exact checkboxes: `Unaided [ ] / Aided - Glass [ ] Lens [ ] / Not brought glass [ ] / couldn't be Assessed [ ]`. Remember each `[ ]` belongs to the label to its LEFT! Extract the selected category into `vision_aid_status`. Distant visual acuity `6/`___ for `RIGHT EYE` and `LEFT EYE` into `vision_distant_right` and `vision_distant_left`.
+  * Dental (CRITICAL — v11.0 3-column table `DENTAL | NORMAL | ABNORMALITY`):
+    - Extract BOTH `dental_status` ('Normal' or 'Abnormal') AND `dental_abnormality` (specific abnormality). (On v11.0 there is no separate ADVICE column inside the Dental box; advice is on `Doctor's Advice:` below.)
+    - Inside the `ABNORMALITY` cell, inspect the exact 3-line layout pixel-by-pixel (each `[ ]` box is to the RIGHT of its label):
+      * Line 1: `Caries [ ] / Calculus [ ] / Gingivitis [ ] / Plaque [ ] / Stains [ ]`
+      * Line 2: `Malocclusion [ ] / Mobile Teeth [ ] / Fractured Tooth[ ] / Fluorosis[ ]`
+      * Line 3: `Others: ____`
+    - Inspect every `[ ]` box (and the `NORMAL` cell) for any pen stroke: checkmark (✓), tick, diagonal slash (/), cross (✗), dot (•), shaded square, or circled word.
+    - NEVER extract unticked/empty printed labels (`[ ]`). Only extract checkbox labels whose `[ ]` box to their right actually has a pen mark!
+    - If `NORMAL` cell is ticked (or 'N'/'Normal'/'NAD'/'WNL' written) and NO abnormality boxes are ticked, set `dental_status`='Normal' and `dental_abnormality`=null.
+    - If ONE OR MORE of the 9 ABNORMALITY boxes are ticked or handwritten notes/tooth numbers appear in `Others: ____` (e.g. `irt 36`, `LL6`, `lower anteriors`), ALWAYS set `dental_status`='Abnormal' AND extract ALL ticked box labels + written notes into `dental_abnormality` (e.g. 'Caries, Calculus' or 'Caries; Others: Crowding irt lower anteriors').
     - Never return bare 'Yes' or 'Abnormal' in `dental_abnormality` when ticked boxes or written terms are visible. If the Dental section is completely blank/unmarked, return [null, 1] for both.
-  * Doctor's Advice (`doctor_advice`): Transcribe 'Doctor’s Advice: ____' into `doctor_advice`.
+  * Doctor's Advice (`doctor_advice`): Transcribe 'Doctor’s Advice: ____' (located directly below the Dental table) into `doctor_advice`.
   * Specialist Referred to (`specialist_referred_to`): Transcribe 'Specialist Referred to: ____'.
 - Numerical fidelity:
   * Copy numbers exactly as written: never round, interpolate, shift decimal points (e.g. if written '15.4' or '154', copy exactly), or convert units.
