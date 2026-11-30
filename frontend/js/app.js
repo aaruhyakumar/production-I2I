@@ -1730,24 +1730,6 @@ export async function renderHome() {
       if ($('home-camp-status-badge')) $('home-camp-status-badge').textContent = '○ Standby';
     }
 
-    // Dynamic Clinical Triage Alert Card
-    const triageCard = $('home-triage-card');
-    if (triageCard) {
-      const pendingRecord = (state.records || []).find(r => r.status === 'needs_review');
-      if (pendingRecord && toCheckCount > 0) {
-        triageCard.style.display = 'flex';
-        const triageDesc = $('home-triage-desc');
-        if (triageDesc) {
-          const fieldsStr = (pendingRecord.uncertain_fields && pendingRecord.uncertain_fields.length > 0)
-            ? pendingRecord.uncertain_fields.join(', ')
-            : 'Requires admin verification';
-          triageDesc.innerHTML = `<b>${escapeHtml(pendingRecord.person_name)}</b> flagged: ${escapeHtml(fieldsStr)}. Please verify.`;
-        }
-      } else {
-        triageCard.style.display = 'none';
-      }
-    }
-
     // Render Health Camps List
     renderCampsList();
 
