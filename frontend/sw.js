@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261130_v53_fix_spinner_rotate';
+const CACHE_VERSION = 'ink2i-v20261130_v54_live_notif_badge';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

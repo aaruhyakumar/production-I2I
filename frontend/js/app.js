@@ -1703,7 +1703,6 @@ export async function renderHome() {
 
     if ($('kpi-scanned')) $('kpi-scanned').textContent = scannedCount;
     if ($('kpi-tocheck')) $('kpi-tocheck').textContent = toCheckCount;
-    if ($('header-notif-count')) $('header-notif-count').textContent = toCheckCount;
     if ($('bento-tocheck-badge')) $('bento-tocheck-badge').textContent = `${toCheckCount} to check`;
     if ($('pulse-attention-dot')) $('pulse-attention-dot').style.display = toCheckCount > 0 ? 'inline-block' : 'none';
     if ($('kpi-verified')) $('kpi-verified').textContent = reviewedCount;
@@ -7330,6 +7329,7 @@ export async function loadAdminNotifications() {
     state.adminNotifications = notif;
     if ($('header-notif-count') && notif && typeof notif.unread_count === 'number') {
       $('header-notif-count').textContent = notif.unread_count;
+      $('header-notif-count').style.display = notif.unread_count > 0 ? 'flex' : 'none';
     }
     if ($('pulse-attention-dot') && notif) {
       $('pulse-attention-dot').style.display = notif.unread_count > 0 ? 'inline-block' : 'none';
@@ -7918,7 +7918,7 @@ async function onRealtimeCampUpdate(event) {
         if ($('kpi-scanned')) $('kpi-scanned').textContent = statsRes.total_scanned ?? 0;
         if ($('kpi-tocheck')) $('kpi-tocheck').textContent = statsRes.to_check ?? 0;
         if ($('kpi-verified')) $('kpi-verified').textContent = statsRes.reviewed ?? 0;
-        if ($('header-notif-count')) $('header-notif-count').textContent = statsRes.to_check ?? 0;
+        loadAdminNotifications();
       }
       if (state.currentScreen === 'records') {
         const recordsRes = await api.getRecords(currentCampId, null).catch(() => []);
