@@ -3484,8 +3484,8 @@ export async function saveAndExtract() {
     // Pass quality bypass flag to prevent redundant 422 round-trip re-uploads
     state.qualityBypassed = true;
     const [uploadP1, uploadP2] = await Promise.all([
-      compressImageBlob(p1, 1400, 0.80).catch(() => p1),
-      compressImageBlob(p2, 1400, 0.80).catch(() => p2)
+      compressImageBlob(p1, 1600, 0.85).catch(() => p1),
+      compressImageBlob(p2, 1600, 0.85).catch(() => p2)
     ]);
     setExtStage(45, 'Vision AI Transcribing…', 'Uploading & reading clinical fields from both pages');
     const tUploadStart = performance.now();

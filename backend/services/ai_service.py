@@ -71,6 +71,12 @@ Rules:
   * If only Class is provided without Section, extract the Class (e.g. '6', 'VII', 'UKG').
   * If only Section is provided without Class, extract the Section (e.g. 'C', 'E').
   * Never return null for 'class_and_section' if either a Class (number/Roman numeral/pre-primary) or Section letter is visible on either page.
+- Dental Checkboxes & Abnormality Extraction (CRITICAL — inspect every box carefully):
+  * Inspect the Dental section (`NORMAL`, `ABNORMALITY` checkboxes, `Others: ____`, and `ADVICE`) pixel-by-pixel for pen marks: a checkmark (✓), tick, diagonal slash (/), cross (✗), dot (•), filled square, or circled label.
+  * NEVER extract unticked/empty printed checkbox labels (`[ ]`). Only extract labels whose box actually contains or overlaps a pen mark.
+  * If `NORMAL` box is ticked (or `N`/`Normal`/`NAD`/`WNL` written) and NO abnormality boxes are ticked, return `dental`='Normal' and `dental_abnormality`=null.
+  * If ANY abnormality checkbox is ticked (e.g., Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, Mobile Teeth, Fractured Tooth, Fluorosis, Missing Tooth, Root Stump, Periodontitis, Abscess, Ulcer) or handwritten text is present in `ABNORMALITY` / `Others: ____` (including tooth numbers like `irt 36`, `LL6`), return `dental`='Abnormal' AND extract ALL ticked box labels + written details into `dental_abnormality` as a comma-separated string (e.g., 'Caries, Calculus' or 'Caries (irt 36); Others: Crowding').
+  * Never return bare 'Yes' or 'Abnormal' in `dental_abnormality` when ticked boxes or written terms are visible. If the Dental section is completely blank/unmarked, return [null, 1] for both.
 - Do not diagnose or add advice.
 
 Field keys to extract:
@@ -165,10 +171,13 @@ Rules:
     - If SPECIFY DETAILS IF ABNORMAL has ANY written notes (e.g. 'DNS', 'Bilateral Tonsillitis Grade 2', 'Pityriasis alba', 'Pediculosis'), extract that SPECIFIC abnormality text directly into `sys_nose`, `sys_throat`, `sys_skin`, or `sys_hair` instead of bare 'Abnormal'! Recognize canonical terms across Nose (Deviated nasal septum (DNS), Nasal polyps, Sinusitis, Nasal congestion, Epistaxis (Nosebleed), Nasal discharge, Nasal obstruction), Throat (Tonsillitis, Enlarged tonsils, Tonsillectomy, Pharyngitis, Laryngitis, Sore throat, Hoarseness of voice, Recurrent throat infections, Oral ulcers, Enlarged adenoids, Adenoidectomy), Skin (Acne vulgaris, Dry skin (Xerosis), Rashes, Redness, Comedones (Blackheads and whiteheads), Eczema, Atopic dermatitis, Contact dermatitis, Seborrheic dermatitis, Fungal infections (Tinea), Ringworm, Scabies, Impetigo, Folliculitis, Urticaria (Hives), Psoriasis, Vitiligo, Hyperpigmentation / pigmentation, Excessive sweating (Hyperhidrosis), Skin allergies, Warts, Molluscum contagiosum, Skin tags, Acanthosis nigricans, Dandruff-associated skin lesions), and Hair/Trichology (Dandruff, Seborrheic dermatitis of scalp, Hair fall (Alopecia), Thinning of hair, Dry hair, Oily scalp, Androgenetic alopecia, Premature greying of hair, Dry and brittle hair, Excessively oily scalp, Scalp psoriasis, Scalp fungal infection, Tinea capitis, Pediculosis capitis (Head lice), Scalp folliculitis, Traction alopecia, Split ends, Receding hairline).
   * OTHER SYSTEMS EXAMINATION: Extract all handwritten text or notes in 'OTHER SYSTEMS EXAMINATION' (RS, CVS, Abdomen, CNS, or any other findings) into `sys_other_systems`. For Abdomen and CNS when normal, use 'Normal' or 'NAD'.
   * Vision: Checkboxes: Unaided [ ], Aided - Glass [ ], Lens [ ], Not brought glass [ ], couldn’t be Assessed [ ]. Extract the selected category into `vision_aid_status`. Distant visual acuity 6/___ for Right Eye and Left Eye into `vision_distant_right` and `vision_distant_left`.
-  * Dental:
-    - Extract BOTH `dental_status` ('Normal' or 'Abnormal') AND `dental_abnormality` (specific abnormality).
-    - If NORMAL is ticked, `dental_status`='Normal'.
-    - If any ABNORMALITY box is ticked (Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, Mobile Teeth, Fractured Tooth, Fluorosis) or written in Others: ____, extract `dental_status`='Abnormal' AND extract ALL specific abnormalities into `dental_abnormality` (e.g. 'Caries, Calculus' or 'Caries; Others: Crowding irt lower anteriors').
+  * Dental (CRITICAL — inspect every checkbox pixel-by-pixel):
+    - Extract BOTH `dental_status` ('Normal' or 'Abnormal') AND `dental_abnormality` (specific abnormality), plus `dental_advice` if written.
+    - Inspect every `[ ]` checkbox in the Dental section (`NORMAL` box vs `ABNORMALITY` checkboxes and `Others: ____`) closely for any pen stroke: checkmark (✓), tick, diagonal slash (/), cross (✗), dot (•), shaded square, or circled word.
+    - NEVER extract unticked/empty printed labels (`[ ]`). Only extract checkbox labels that actually have a pen mark in or overlapping their box!
+    - If NORMAL is ticked (or 'N'/'Normal'/'NAD'/'WNL' written) and NO abnormality boxes are ticked, set `dental_status`='Normal' and `dental_abnormality`=null.
+    - If ONE OR MORE ABNORMALITY boxes are ticked (Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, Mobile Teeth, Fractured Tooth, Fluorosis, Missing Tooth, Root Stump, Periodontitis, Abscess, Ulcer) or handwritten notes/tooth numbers appear in `Others: ____` (e.g. `irt 36`, `LL6`, `lower anteriors`), ALWAYS set `dental_status`='Abnormal' (even if no separate 'Abnormal' header box is ticked) AND extract ALL ticked box labels + written notes into `dental_abnormality` (e.g. 'Caries, Calculus' or 'Caries (irt 36); Others: Crowding irt lower anteriors').
+    - Never return bare 'Yes' or 'Abnormal' in `dental_abnormality` when ticked boxes or written terms are visible. If the Dental section is completely blank/unmarked, return [null, 1] for both.
   * Doctor's Advice (`doctor_advice`): Transcribe 'Doctor’s Advice: ____' into `doctor_advice`.
   * Specialist Referred to (`specialist_referred_to`): Transcribe 'Specialist Referred to: ____'.
 - Numerical fidelity:
@@ -1172,9 +1181,44 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
         "distant_vision_left": _format_meta_field(vision_raw.get("distant_vision_left") or fields.get("left_eye") or fields.get("vision_distant_left"), 2),
     }
 
+    raw_dental_status = dental_raw.get("normal") or fields.get("dental") or fields.get("dental_status")
+    raw_dental_abn = dental_raw.get("abnormality") or fields.get("dental_abnormality")
+
+    def _raw_str(v: Any) -> str:
+        if isinstance(v, dict):
+            v = v.get("value")
+        elif isinstance(v, (list, tuple)) and len(v) > 0:
+            v = v[0]
+        return str(v).strip() if v is not None else ""
+
+    abn_text = _raw_str(raw_dental_abn)
+    st_text = _raw_str(raw_dental_status)
+    _NO_ABN_TERMS = {"none", "nil", "no", "na", "n/a", "normal", "nad", "wnl", "healthy", "-", "--"}
+
+    # Merge stray boolean/text dental sub-keys if Vision emitted them separately
+    extra_abns = []
+    for sub_key, label in (("dental_caries", "Caries"), ("malocclusion", "Malocclusion")):
+        sub_val = _raw_str(fields.get(sub_key))
+        if sub_val and sub_val.lower() not in _NO_ABN_TERMS and sub_val.lower() != "false":
+            if label.lower() not in abn_text.lower():
+                extra_abns.append(label if sub_val.lower() in ("yes", "true", "1", "present") else sub_val)
+    if extra_abns:
+        abn_text = ", ".join([p for p in [abn_text] + extra_abns if p])
+        raw_dental_abn = abn_text
+
+    if abn_text and abn_text.lower() in _NO_ABN_TERMS:
+        # AI put "Normal"/"NAD"/"Nil" inside abnormality column -> normalize cleanly
+        if not st_text:
+            raw_dental_status = "Normal"
+        raw_dental_abn = None
+    elif abn_text:
+        # Any real abnormality ticked/written must set dental_status = 'Abnormal'
+        if not st_text or st_text.lower() in ("normal", "nad", "wnl", "healthy"):
+            raw_dental_status = "Abnormal"
+
     dental = {
-        "normal": _format_meta_field(dental_raw.get("normal") or fields.get("dental") or fields.get("dental_status"), 2),
-        "abnormality": _format_meta_field(dental_raw.get("abnormality") or fields.get("dental_abnormality"), 2),
+        "normal": _format_meta_field(raw_dental_status, 2),
+        "abnormality": _format_meta_field(raw_dental_abn, 2),
         "advice": _format_meta_field(dental_raw.get("advice") or fields.get("dental_advice"), 2),
     }
 
