@@ -6146,8 +6146,7 @@ export function filterRecords() {
       const hasHighBp = (sys !== null && sys >= 140) || (dia !== null && dia >= 90);
       const refStr = (r.referral_details || '').trim().toLowerCase();
       const hasReferral = Boolean(refStr.length > 0 && !['none', 'nil', 'na', 'normal', 'no', 'nad'].includes(refStr));
-      const hasUncertain = Boolean(r.uncertain_fields && r.uncertain_fields.length > 0);
-      if (!hasHighBmi && !hasHighBp && !hasReferral && !hasUncertain) return false;
+      if (!hasHighBmi && !hasHighBp && !hasReferral) return false;
     }
     return true;
   });
