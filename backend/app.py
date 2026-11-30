@@ -4454,7 +4454,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 })
 
         quality_alerts = quality_alerts[:10]
-        unread_count = len(pending_items) + len(quality_alerts) + needs_review_count
+        # unread_count = only genuinely actionable items (pending joins + quality-bypassed scans)
+        # needs_review records are already surfaced in the Records tab — don't inflate the badge
+        unread_count = len(pending_items) + len(quality_alerts)
         return jsonify({
             "community_id": comm_id,
             "unread_count": unread_count,

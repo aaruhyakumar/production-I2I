@@ -6150,11 +6150,12 @@ export function filterRecords() {
       const bp = (r.blood_pressure || '').split('/');
       const sys = bp[0] ? parseInt(bp[0], 10) : null;
       const dia = bp[1] ? parseInt(bp[1], 10) : null;
-      const hasHighBmi = bmi !== null && bmi >= 25.0;
+      const hasHighBmi = bmi !== null && bmi >= 25.0;        // Overweight / Obese
+      const hasLowBmi  = bmi !== null && bmi < 18.5;         // Underweight — also clinical risk
       const hasHighBp = (sys !== null && sys >= 140) || (dia !== null && dia >= 90);
       const refStr = (r.referral_details || '').trim().toLowerCase();
       const hasReferral = Boolean(refStr.length > 0 && !['none', 'nil', 'na', 'normal', 'no', 'nad'].includes(refStr));
-      if (!hasHighBmi && !hasHighBp && !hasReferral) return false;
+      if (!hasHighBmi && !hasLowBmi && !hasHighBp && !hasReferral) return false;
     }
     return true;
   });
