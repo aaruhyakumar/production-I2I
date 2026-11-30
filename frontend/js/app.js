@@ -3435,6 +3435,8 @@ export async function saveAndExtract() {
     state.draftRecordId = _generateUuidV4();
   }
   state.isExtracting = true;
+  const extOverlay = $('extraction-loading-overlay');
+  if (extOverlay) extOverlay.style.display = 'flex';
   try {
     toast('Transcribing document pages with Vision AI…');
     const templateIds = state.detectedTemplateIds;
@@ -3591,6 +3593,8 @@ export async function saveAndExtract() {
     if (err) err.textContent = `Extraction failed: ${errMsg}`;
   } finally {
     state.isExtracting = false;
+    const extOverlay = $('extraction-loading-overlay');
+    if (extOverlay) extOverlay.style.display = 'none';
     if (runBtn) {
       runBtn.disabled = false;
       runBtn.innerHTML = `
