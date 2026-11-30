@@ -146,7 +146,7 @@
 
       <!-- Trust Bar -->
       <div class="landing-trust-bar">
-        <div class="landing-trust-item">HIPAA Compliant</div>
+        <div class="landing-trust-item">DPDP Act 2023 Aligned</div>
         <div class="landing-trust-divider"></div>
         <div class="landing-trust-item">Enterprise Security</div>
         <div class="landing-trust-divider"></div>
@@ -175,8 +175,8 @@
           <div class="landing-step-row">
             <div class="landing-step-num">3</div>
             <div class="landing-step-body">
-              <div class="landing-step-title">Admin Verification</div>
-              <p class="landing-step-desc">Authorized camp admins review flagged entries and approve final record submission with digital signature.</p>
+              <div class="landing-step-title">Reviewer Verification</div>
+              <p class="landing-step-desc">An authorised reviewer (camp admin or doctor) reviews flagged entries and approves final record submission with digital signature.</p>
             </div>
           </div>
         </div>
@@ -200,7 +200,7 @@
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2E7D32" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14v16H5z"></path><path d="M9 9h6M9 13h6M9 17h3"></path></svg>
           </div>
           <div class="landing-feature-title">Intelligent Data Extraction</div>
-          <p class="landing-feature-desc">Advanced machine learning algorithms process handwritten medical forms with 95%+ field accuracy and confidence metrics.</p>
+          <p class="landing-feature-desc">AI-assisted extraction processes printed and handwritten medical forms with per-field confidence scores for reviewer verification.</p>
         </div>
 
         <div class="landing-feature-card">
@@ -309,7 +309,7 @@
             <label class="signin-label" for="login-email">Email</label>
             <div class="signin-input-wrap">
               <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-              <input id="login-email" type="email" placeholder="admin@organization.org" autocomplete="email" required />
+              <input id="login-email" type="email" placeholder="name@clinic.org" autocomplete="email" required />
             </div>
           </div>
 
@@ -364,8 +364,8 @@
           </button>
         </form>
 
-        <!-- Quick Demo One-Click Sign In -->
-        <button type="button" id="login-demo-btn" class="btn ghost demo-only-btn" style="margin-top:12px;border:1.5px dashed #D81B60;color:#D81B60;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:8px;background:#FFF0F5;" onclick="window.app.loginDemo()">
+        <!-- Quick Demo One-Click Sign In (hidden unless DEMO_MODE=1) -->
+        <button type="button" id="login-demo-btn" class="btn ghost demo-only-btn" style="margin-top:12px;border:1.5px dashed #D81B60;color:#D81B60;font-size:13px;font-weight:700;display:none;align-items:center;justify-content:center;gap:8px;background:#FFF0F5;" onclick="window.app.loginDemo()">
           <span>⚡ Demo 1-Click Access (Camp Admin)</span>
         </button>
 
@@ -463,7 +463,7 @@
             <label class="signin-label" for="reg-email">Email</label>
             <div class="signin-input-wrap">
               <svg class="signin-input-icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-              <input id="reg-email" type="email" placeholder="admin@organization.org" autocomplete="email" required />
+              <input id="reg-email" type="email" placeholder="name@clinic.org" autocomplete="email" required />
             </div>
           </div>
 
@@ -543,7 +543,7 @@
           <div class="reg-success-email-badge" id="reg-success-email">user@hospital.org</div>
 
           <div class="reg-success-note">
-            <b>Important:</b> Email verification is mandatory before signing in. Please check your inbox and click the confirmation link. It will automatically reopen Ink2Insights and confirm your account.
+            <b>Important:</b> Email verification is mandatory before signing in. Please check your inbox and click the confirmation link. It will automatically reopen Ink 2 Insight and confirm your account.
           </div>
 
           <div id="reg-success-direct-link" style="display:none;"></div>
@@ -661,7 +661,7 @@
           <h2 id="home-doctor-name" class="greeting-name">Admin</h2>
         </div>
         <div class="header-actions">
-          <button class="notif-bell-btn admin-only-header" onclick="window.app.triggerSessionTimeout()" title="Lock Station (PIN)">
+          <button class="notif-bell-btn admin-only-header" onclick="window.app.logout()" title="Sign Out">
             <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
           </button>
           <button class="notif-bell-btn admin-only-header" onclick="window.app.openNotificationsModal()" title="Notifications &amp; Admin Alerts">
@@ -1847,7 +1847,7 @@
           </div>
 
           <div class="samd-banner admin-only-section">
-            <b>SaMD Compliance:</b> Automated OCR extraction is assistive and requires admin verification before export or dispatch.
+            <b>Clinical Review Notice:</b> Automated extraction is assistive only (not a diagnostic medical device) and requires verification by an authorised reviewer (camp admin or doctor) before export or dispatch.
           </div>
         </div>
 
@@ -2200,7 +2200,7 @@
         </div>
 
         <div class="samd-banner">
-          <b>Epidemiological Notice:</b> Automated camp summaries are derived from admin-verified intake forms under human oversight.
+          <b>Epidemiological Notice:</b> Automated camp summaries are derived from intake forms verified by an authorised reviewer (camp admin or doctor) under human oversight.
         </div>
       </div>
 
@@ -2245,11 +2245,11 @@
               <div class="av" id="settings-doctor-av" style="width:52px;height:52px;min-width:52px;flex-shrink:0;font-size:20px;background:linear-gradient(135deg, #D81B60 0%, #AD1457 100%);">A</div>
               <div style="min-width:0;flex:1;overflow-wrap:anywhere;">
                 <b id="settings-doctor-name" style="font-size:16.5px;color:var(--ink);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Camp Admin</b>
-                <p id="settings-doctor-email" style="color:var(--mute);font-size:12px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">admin@organization.org</p>
+                <p id="settings-doctor-email" style="color:var(--mute);font-size:12px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">—</p>
                 <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">
                   <span class="tag" id="settings-doctor-role" style="background:#EFF6FF;color:#1D4ED8;font-size:10.5px;font-weight:700;">Admin</span>
                   <span class="tag admin-only-section" id="settings-doctor-spec" style="background:#F0FDF4;color:#16A34A;font-size:11px;font-weight:700;">Camp Administrator</span>
-                  <span class="tag" id="settings-community-name" style="background:var(--primary-light);color:var(--primary);font-size:10.5px;">Primary Healthcare Outreach</span>
+                  <span class="tag" id="settings-community-name" style="background:var(--primary-light);color:var(--primary);font-size:10.5px;">No Workspace Selected</span>
                 </div>
               </div>
             </div>
@@ -2325,8 +2325,8 @@
                 <svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;"><path d="M3 21h18M5 21V7l7-4 7 4v14M9 9h1M14 9h1M9 13h1M14 13h1"/></svg>
               </div>
               <div class="ios-row-body">
-                <span class="ios-row-title" id="settings-hub-title">Apollo Rural Outreach Mission</span>
-                <span class="ios-row-sub" id="settings-hub-code-sub">Workspace Code: HEALTH-2026</span>
+                <span class="ios-row-title" id="settings-hub-title">No Workspace Selected</span>
+                <span class="ios-row-sub" id="settings-hub-code-sub">Workspace Code: —</span>
               </div>
               <svg class="ios-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18l6-6-6-6"/></svg>
             </button>
@@ -2509,10 +2509,10 @@
                 <span style="font-size:11px;font-weight:600;color:#64748B;text-transform:uppercase;letter-spacing:0.05em;">Current Workspace</span>
                 <span style="background:#ECFDF5;color:#059669;font-size:11px;font-weight:700;padding:3px 9px;border-radius:99px;">Active</span>
               </div>
-              <b id="comm-active-name" style="font-size:16px;font-weight:700;color:#0F172A;display:block;margin-top:6px;">Apollo Rural Outreach Mission</b>
+              <b id="comm-active-name" style="font-size:16px;font-weight:700;color:#0F172A;display:block;margin-top:6px;">No Workspace Selected</b>
               <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;gap:8px;flex-wrap:wrap;">
                 <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:#64748B;">
-                  <span>Code: <code id="comm-active-code" style="font-weight:700;color:#0F172A;background:#F1F5F9;padding:2px 7px;border-radius:6px;">HEALTH-2026</code></span>
+                  <span>Code: <code id="comm-active-code" style="font-weight:700;color:#0F172A;background:#F1F5F9;padding:2px 7px;border-radius:6px;">—</code></span>
                   <span>Role: <b id="comm-active-role" style="color:#0F172A;">Admin</b></span>
                 </div>
                 <button type="button" class="ios-chip-btn" onclick="window.app.copyTextValue(document.getElementById('comm-active-code')?.textContent, 'Workspace code')">
@@ -2630,7 +2630,7 @@
 
         <h3 style="font-size:19px;margin:0 0 6px;color:var(--ink);">Station Session Timed Out</h3>
         <p style="color:var(--mute);font-size:12.5px;margin:0 0 16px;line-height:1.45;">
-          Patient health intake records are protected under the DPDP Act 2023. Enter your 4-digit PIN to immediately resume your camp station.
+          Patient health intake records are protected under the DPDP Act 2023. Please sign in again to resume your camp station.
         </p>
 
         <!-- Active Admin Pill -->
@@ -2639,22 +2639,10 @@
           <b id="session-doctor-label" style="font-size:13px;color:var(--ink);">Camp Admin</b>
         </div>
 
-        <!-- PIN Entry Row -->
-        <div class="pin-display-row">
-          <input type="password" class="pin-digit-box" id="spin-1" maxlength="1" inputmode="numeric" />
-          <input type="password" class="pin-digit-box" id="spin-2" maxlength="1" inputmode="numeric" />
-          <input type="password" class="pin-digit-box" id="spin-3" maxlength="1" inputmode="numeric" />
-          <input type="password" class="pin-digit-box" id="spin-4" maxlength="1" inputmode="numeric" />
-        </div>
-
         <p class="err" id="session-expired-error" style="margin-bottom:10px;"></p>
 
-        <button class="btn" id="btn-session-unlock" onclick="window.app.unlockSession()">
-          Unlock Station &amp; Resume
-        </button>
-
-        <button class="btn ghost" style="margin-top:10px;border-color:transparent;color:var(--mute);" onclick="window.app.logout()">
-          Sign Out of Account
+        <button class="btn" onclick="window.app.logout()">
+          Sign In Again
         </button>
       </div>
     </div>
@@ -2674,7 +2662,7 @@
         </p>
 
         <div style="display:inline-flex;align-items:center;gap:6px;background:#F0FDF4;color:#166534;font-size:11px;font-weight:600;padding:5px 12px;border-radius:99px;margin-bottom:16px;">
-          <span>🔒 DPDP Act 2023 · Frames are processed in memory only</span>
+          <span>🔒 DPDP Act 2023 · Uploaded form images are stored in private, access-controlled storage for clinical review</span>
         </div>
 
         <!-- Troubleshooting Box (Visible if blocked) -->

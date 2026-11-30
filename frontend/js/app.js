@@ -858,8 +858,8 @@ export async function loginDemo() {
   localStorage.setItem('clinic_doctor_phone', '+91 98765 43210');
   localStorage.setItem('clinic_doctor_pin', '1234');
   localStorage.setItem('clinic_community_id', 'comm_default');
-  localStorage.setItem('clinic_community_code', 'HEALTH-2026');
-  localStorage.setItem('clinic_community_name', 'Apollo Rural Outreach Mission');
+  localStorage.setItem('clinic_community_code', 'DEMO-CAMP');
+  localStorage.setItem('clinic_community_name', 'Demo Health Outreach');
   localStorage.setItem('clinic_community_role', 'community_admin');
   updateDoctorDisplays();
   go('home');
@@ -987,7 +987,7 @@ export async function openCommunityModal() {
 
     const prof = state.doctorProfile || {};
     const activeName = prof.community_name || localStorage.getItem('clinic_community_name') || 'Primary Healthcare Outreach';
-    const activeCode = prof.community_code || localStorage.getItem('clinic_community_code') || 'HEALTH-2026';
+    const activeCode = prof.community_code || localStorage.getItem('clinic_community_code') || '—';
     const activeCommId = prof.community_id || localStorage.getItem('clinic_community_id') || '';
     if (activeCommId) localStorage.setItem('clinic_community_id', activeCommId);
     if (activeCode) localStorage.setItem('clinic_community_code', activeCode);
@@ -1261,7 +1261,7 @@ export async function createCommunity() {
   if (err) err.textContent = '';
 
   const creatorName = state.doctorName || 'Admin';
-  const email = state.user?.email || localStorage.getItem('clinic_doctor_email') || 'admin@organization.org';
+  const email = state.user?.email || localStorage.getItem('clinic_doctor_email') || '—';
 
   if (submitBtn) {
     submitBtn.disabled = true;
@@ -1556,7 +1556,7 @@ function updateDoctorDisplays() {
   const sAv = $('settings-doctor-av');
 
   const doc = state.doctorName || localStorage.getItem('clinic_doctor_name') || 'Admin';
-  const email = localStorage.getItem('clinic_doctor_email') || 'admin@organization.org';
+  const email = localStorage.getItem('clinic_doctor_email') || '—';
   const initial = doc.replace(/^Dr\.?\s*/i, '').charAt(0) || 'A';
 
   if (dName) dName.textContent = doc;
@@ -2026,6 +2026,7 @@ function renderRecentRecords() {
   }
 
   const tagStyle = {
+    approved: ['Approved', 'tag'],
     reviewed: ['Approved', 'tag'],
     needs_review: ['To check', 'tag w'],
     failed: ['Failed', 'tag err']
@@ -3204,7 +3205,7 @@ function proceedToPairsScreen() {
     if (familyWarn) {
       familyWarn.style.display = 'block';
       if (familyWarnMsg) {
-        familyWarnMsg.textContent = 'Adult screening forms are not supported. Ink2Insights is exclusively for paediatric screening (ASF-D&A-PCS-9.3 / 9.7).';
+        familyWarnMsg.textContent = 'Adult screening forms are not supported. Ink 2 Insight is exclusively for paediatric screening (ASF-D&A-PCS-9.3 / 9.7).';
       }
     }
     toast('Adult screening forms are no longer supported. Please scan paediatric forms.', true);
@@ -4878,7 +4879,7 @@ export function evaluateAndApplyFieldHighlighting(record = null) {
 
   const rawGender = ($('rev-gender') ? $('rev-gender').value.trim() : (rec.gender || '')).toUpperCase();
   const sexNorm = (rawGender.startsWith('F') || rawGender.startsWith('G') || rawGender.startsWith('W')) ? 'F' : 'M';
-  const isPaed = true; // Every screening record in Ink2Insights is school health screening
+  const isPaed = true; // Every screening record in Ink 2 Insight is school health screening
 
   const rawHeight = $('rev-height') ? $('rev-height').value.trim() : (rec.height !== undefined && rec.height !== null ? String(rec.height).trim() : '');
   const heightVal = rawHeight ? parseFloat(rawHeight) : 0;
@@ -5045,7 +5046,7 @@ export function updateReviewClinicalAlerts(record) {
     ageVal = calcAgeVal;
   }
 
-  const isPaed = true; // Every screening record in Ink2Insights is school health screening
+  const isPaed = true; // Every screening record in Ink 2 Insight is school health screening
 
   // 1. Live BMI Calculation
   const bmiPill = $('rev-calculated-bmi');
@@ -5905,7 +5906,11 @@ export async function approveAndSaveRecord() {
 
     // Background cache refresh of records
     api.getRecords().then(fresh => {
-      if (fresh && fresh.records) state.records = fresh.records;
+      if (Array.isArray(fresh)) {
+        state.records = fresh;
+      } else if (fresh && fresh.records) {
+        state.records = fresh.records;
+      }
     }).catch(() => { });
 
     // Clear current record context
@@ -6051,8 +6056,9 @@ export async function renderRecords() {
   }
 
   try {
-    const records = await api.getRecords(null, null);
-    state.records = records || [];
+    const rawRecords = await api.getRecords(null, null);
+    const records = Array.isArray(rawRecords) ? rawRecords : (rawRecords?.records || rawRecords || []);
+    state.records = Array.isArray(records) ? records : [];
     populateOrgSelect();
     filterRecords();
   } catch (err) {
@@ -6100,7 +6106,7 @@ export function filterRecords() {
 
   const filtered = state.records.filter(r => {
     // Org filter
-    if (selectedOrg !== 'all' && r.camp_id !== selectedOrg) return false;
+    if (selectedOrg !== 'all' && String(r.camp_id) !== String(selectedOrg)) return false;
 
     // Search query
     const nameMatch = (r.person_name || '').toLowerCase().includes(query) ||
@@ -6177,6 +6183,7 @@ export function filterRecords() {
   }
 
   const tagStyle = {
+    approved: ['Approved', 'tag'],
     reviewed: ['Approved', 'tag'],
     needs_review: ['To check', 'tag w'],
     failed: ['Failed', 'tag err']
@@ -6484,7 +6491,9 @@ export async function renderExcelPreview(sheetName = currentExcelSheet) {
   if (!state.records || state.records.length === 0) {
     try {
       const fresh = await api.getRecords();
-      if (fresh && fresh.records) {
+      if (Array.isArray(fresh)) {
+        state.records = fresh;
+      } else if (fresh && fresh.records) {
         state.records = fresh.records;
       }
     } catch (_) { }
@@ -6920,7 +6929,7 @@ export async function renderSettings() {
     const activeRoleNow = getCurrentUserRole() || '';
     const isWorkerNow = activeRoleNow === 'worker';
     const doc = state.doctorName || localStorage.getItem('clinic_doctor_name') || (isWorkerNow ? 'Field Worker' : 'Camp Admin');
-    const email = localStorage.getItem('clinic_doctor_email') || (isWorkerNow ? 'Joined via Camp Code' : 'admin@organization.org');
+    const email = localStorage.getItem('clinic_doctor_email') || (isWorkerNow ? 'Joined via Camp Code' : '—');
     const initial = doc.replace(/^Dr\.?\s*/i, '').charAt(0) || (isWorkerNow ? 'W' : 'A');
 
     if ($('settings-doctor-name')) $('settings-doctor-name').textContent = doc;
@@ -6969,10 +6978,10 @@ export async function renderSettings() {
           if (commName) localStorage.setItem('clinic_community_name', commName);
 
           if ($('settings-hub-title')) $('settings-hub-title').textContent = commName;
-          if ($('settings-hub-code-sub')) $('settings-hub-code-sub').textContent = `Workspace Code: ${profile.community_code || 'HEALTH-2026'}`;
+          if ($('settings-hub-code-sub')) $('settings-hub-code-sub').textContent = `Workspace Code: ${profile.community_code || '—'}`;
           if ($('settings-team-sub')) $('settings-team-sub').textContent = `${(state.camps || []).length} active camp(s) · Generate codes & manage team`;
           if ($('comm-active-name')) $('comm-active-name').textContent = commName;
-          if ($('comm-active-code')) $('comm-active-code').textContent = profile.community_code || 'HEALTH-2026';
+          if ($('comm-active-code')) $('comm-active-code').textContent = profile.community_code || '—';
           if ($('team-modal-hub-sub')) $('team-modal-hub-sub').textContent = `${commName} · Share camp codes & view workers`;
 
           if ($('home-doctor-name')) $('home-doctor-name').textContent = name;

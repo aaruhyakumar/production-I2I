@@ -729,6 +729,45 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 logger.warning("Supabase resolve_camp notice: %s", e)
         return camp
 
+    def resolve_camp_by_code(code: Optional[str]) -> Optional[Dict[str, Any]]:
+        clean_code = (code or "").strip().upper()
+        if not clean_code:
+            return None
+        camp = database.get_camp_by_code(clean_code, db_path=db_path)
+        if camp:
+            return camp
+        if is_supabase_enabled():
+            try:
+                camp = supabase_service.get_camp_by_code(clean_code)
+                if camp and camp.get("id") and not database.is_postgres_mode(db_path):
+                    # Mirror Supabase camp into local SQLite so worker join & assigned camp lookups succeed
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    with database.get_db_connection(db_path) as conn:
+                        conn.execute(
+                            """INSERT OR IGNORE INTO camps
+                               (id, name, date_str, expected_records, location, target_group, community_id, camp_code, created_by, is_archived, created_at, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                            (
+                                camp["id"],
+                                camp.get("name") or "Health Camp",
+                                camp.get("date_str") or "Today",
+                                int(camp.get("expected_records") or 100),
+                                camp.get("location") or "Chennai Health Camp",
+                                camp.get("target_group") or "adult",
+                                camp.get("community_id"),
+                                camp.get("camp_code") or clean_code,
+                                camp.get("created_by"),
+                                1 if camp.get("is_archived") else 0,
+                                camp.get("created_at") or now_iso,
+                                camp.get("updated_at") or now_iso,
+                            ),
+                        )
+                        conn.commit()
+                    camp = database.get_camp_by_code(clean_code, db_path=db_path) or camp
+            except Exception as e:
+                logger.warning("Supabase resolve_camp_by_code notice: %s", e)
+        return camp
+
     def resolve_record(record_id: Optional[str]) -> Optional[Dict[str, Any]]:
         if not record_id:
             return None
@@ -832,6 +871,40 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+
+        # Safe GZip compression for JSON/HTML/JS/CSS responses >= 512 bytes
+        if (
+            200 <= response.status_code < 300
+            and not response.direct_passthrough
+            and "Content-Encoding" not in response.headers
+            and "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+            and response.mimetype in (
+                "application/json",
+                "text/html",
+                "text/css",
+                "application/javascript",
+                "text/javascript",
+                "text/plain",
+            )
+        ):
+            try:
+                raw_data = response.get_data()
+                if raw_data and len(raw_data) >= 512:
+                    import gzip
+                    compressed = gzip.compress(raw_data, compresslevel=4)
+                    if len(compressed) < len(raw_data):
+                        response.set_data(compressed)
+                        response.headers["Content-Encoding"] = "gzip"
+                        response.headers["Content-Length"] = str(len(compressed))
+                        vary = response.headers.get("Vary")
+                        if vary:
+                            if "accept-encoding" not in vary.lower():
+                                response.headers["Vary"] = f"{vary}, Accept-Encoding"
+                        else:
+                            response.headers["Vary"] = "Accept-Encoding"
+            except Exception:
+                pass
+
         return response
 
     ALLOWED_STATIC_EXTENSIONS = {
@@ -1551,7 +1624,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         caller_comms = get_caller_communities()
         real_comms = [c for c in caller_comms if c not in _DEV_EXTRA_COMMUNITIES and c != "comm_default"]
-        camp = database.get_camp_by_code(code, db_path=db_path)
+        camp = resolve_camp_by_code(code)
         if not camp:
             _record_camp_code_failure(client_ip)
             return jsonify({"error": f"Invalid Camp Code '{code}'.", "code": "CAMP_NOT_FOUND"}), 404
@@ -1864,11 +1937,20 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 if sup_recs is not None:
                     if not filter_comm:
                         sup_recs = [r for r in sup_recs if get_resource_community(r) in caller_comms]
-                    # Merge local records with Supabase records (local wins for newly saved records)
+                    # Merge: prefer whichever version has the later updated_at
                     merged = {r.get("id"): r for r in sup_recs if r.get("id")}
                     for lr in local_recs:
-                        if lr.get("id"):
-                            merged[lr["id"]] = lr
+                        lid = lr.get("id")
+                        if not lid:
+                            continue
+                        if lid not in merged:
+                            merged[lid] = lr
+                        else:
+                            # Keep whichever record was updated more recently
+                            lr_ts = lr.get("updated_at") or lr.get("created_at") or ""
+                            sup_ts = merged[lid].get("updated_at") or merged[lid].get("created_at") or ""
+                            if lr_ts >= sup_ts:
+                                merged[lid] = lr
                     return jsonify(list(merged.values())[:limit])
             except Exception as e:
                 logger.error("Supabase list_records error: %s", e)
@@ -4550,19 +4632,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if not code:
             return jsonify({"error": "Please enter a Camp Join Code (e.g. CAMP-XXXXXX).", "code": "MISSING_CAMP_CODE"}), 400
 
-        camp = database.get_camp_by_code(code, db_path=db_path)
+        camp = resolve_camp_by_code(code)
         if not camp:
             _record_camp_code_failure(client_ip)
-            return jsonify({"error": f"Invalid Camp Code '{code}'.", "code": "CAMP_NOT_FOUND"}), 404
+            return jsonify({"error": f"Invalid Camp Code '{code}'. Please check with your Admin.", "code": "CAMP_NOT_FOUND"}), 404
         if bool(camp.get("is_archived")):
             return jsonify({"error": "This camp has been archived and can no longer be joined.", "code": "CAMP_ARCHIVED"}), 403
         _clear_camp_code_failures(client_ip)
-        if not camp:
-            _record_camp_code_failure(client_ip)
-            return jsonify({"error": f"Invalid Camp Code '{code}'. Please check with your Doctor.", "code": "CAMP_NOT_FOUND"}), 404
-        _clear_camp_code_failures(client_ip)
-        if bool(camp.get("is_archived")):
-            return jsonify({"error": "This camp has been archived and can no longer be joined.", "code": "CAMP_ARCHIVED"}), 403
 
         camp_id = camp["id"]
         camp_comm = camp.get("community_id") or "comm_default"

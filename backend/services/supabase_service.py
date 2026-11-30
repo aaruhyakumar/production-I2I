@@ -149,6 +149,11 @@ class SupabaseService:
         self._membership_cache_lock = threading.Lock()
         self._membership_cache_ttl: float = 30.0
 
+        # Short-TTL read cache (5s, write-invalidated) for list_camps_with_stats & list_records
+        self._read_cache: Dict[tuple, tuple] = {}
+        self._read_cache_lock = threading.Lock()
+        self._read_cache_ttl: float = 5.0
+
         # Register clean shutdown
         atexit.register(self.close)
 
@@ -163,6 +168,26 @@ class SupabaseService:
     def is_configured(self) -> bool:
         """Check if Supabase URL and Key are provided."""
         return bool(self.url and self.key and "supabase.co" in self.url)
+
+    def invalidate_read_cache(self) -> None:
+        """Clear short-TTL list_camps / list_records cache after any write."""
+        with self._read_cache_lock:
+            self._read_cache.clear()
+
+    def _get_read_cache(self, key: tuple) -> Optional[List[Dict[str, Any]]]:
+        now = time.monotonic()
+        with self._read_cache_lock:
+            entry = self._read_cache.get(key)
+            if entry and entry[0] > now:
+                return [dict(item) for item in entry[1]]
+        return None
+
+    def _set_read_cache(self, key: tuple, rows: List[Dict[str, Any]]) -> None:
+        now = time.monotonic()
+        with self._read_cache_lock:
+            if len(self._read_cache) > 100:
+                self._read_cache.clear()
+            self._read_cache[key] = (now + self._read_cache_ttl, [dict(item) for item in rows])
 
     def is_available(self) -> bool:
         """Check if Supabase is configured and circuit breaker is closed (healthy)."""
@@ -268,6 +293,11 @@ class SupabaseService:
         if community_id and not _is_uuid(community_id):
             return []
 
+        cache_key = ("camps", str(community_id or ""))
+        cached = self._get_read_cache(cache_key)
+        if cached is not None:
+            return cached
+
         try:
             url = f"{self.url}/rest/v1/camps?select=*&order=created_at.desc"
             if community_id:
@@ -338,6 +368,7 @@ class SupabaseService:
                     "created_at": c.get("created_at"),
                     "updated_at": c.get("updated_at")
                 })
+            self._set_read_cache(cache_key, enriched)
             return enriched
         except Exception as e:
             self._record_failure(e)
@@ -371,7 +402,7 @@ class SupabaseService:
                     scanned += 1
                     if rec.get("status") == "needs_review":
                         to_check += 1
-                    elif rec.get("status") == "reviewed":
+                    elif rec.get("status") in ("reviewed", "approved"):
                         reviewed += 1
             expected = int(c.get("expected_records") or 100)
             pct = round((scanned / expected * 100), 1) if expected > 0 else 0.0
@@ -382,8 +413,10 @@ class SupabaseService:
                 "location": c.get("location") or "Chennai Health Camp",
                 "target_group": c.get("target_group") or "adult",
                 "community_id": c.get("community_id"),
+                "camp_code": c.get("camp_code"),
                 "created_by": c.get("created_by"),
                 "status": c.get("status") or "active",
+                "is_archived": bool(c.get("is_archived")),
                 "expected_records": expected,
                 "total_scanned": scanned,
                 "to_check": to_check,
@@ -392,6 +425,28 @@ class SupabaseService:
                 "created_at": c.get("created_at"),
                 "updated_at": c.get("updated_at")
             }
+        except Exception as e:
+            self._record_failure(e)
+            return None
+
+    def get_camp_by_code(self, code: str) -> Optional[Dict[str, Any]]:
+        """Fetch single camp by camp_code (e.g. CAMP-XXXXXX) from Supabase."""
+        if not self.is_available():
+            return None
+        clean_code = (code or "").strip().upper()
+        if not clean_code:
+            return None
+        try:
+            res = self._session.get(
+                f"{self.url}/rest/v1/camps?camp_code=eq.{clean_code}&select=id&limit=1",
+                headers=self._headers(),
+                timeout=5
+            )
+            res.raise_for_status()
+            rows = res.json()
+            if not rows:
+                return None
+            return self.get_camp_by_id(rows[0]["id"])
         except Exception as e:
             self._record_failure(e)
             return None
@@ -410,6 +465,7 @@ class SupabaseService:
         """Create a new screening camp in Supabase."""
         if not self.is_available():
             raise RuntimeError("Supabase credentials not configured or host unreachable.")
+        self.invalidate_read_cache()
 
         import uuid
         actual_camp_id = None
@@ -628,6 +684,11 @@ class SupabaseService:
         if community_id and not _is_uuid(community_id):
             return []
 
+        cache_key = ("records", str(camp_id or ""), str(status or ""), str(community_id or ""), str(query or ""), str(scanned_by or ""), int(limit), bool(include_structured))
+        cached = self._get_read_cache(cache_key)
+        if cached is not None:
+            return cached
+
         try:
             safe_limit = min(int(limit), 1000)
             select_cols = (
@@ -727,6 +788,7 @@ class SupabaseService:
                     except Exception as p_list_err:
                         logger.warning("Supabase batch paediatric merge warning: %s", p_list_err)
 
+            self._set_read_cache(cache_key, results)
             return results
         except Exception as e:
             self._record_failure(e)
@@ -736,6 +798,7 @@ class SupabaseService:
         """Insert a newly scanned record into Supabase (parent records + child tables)."""
         if not self.is_configured():
             raise RuntimeError("Supabase credentials not configured.")
+        self.invalidate_read_cache()
 
         rec_id = record_data.get("id") or f"rec_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
         now = datetime.now(timezone.utc).isoformat()
@@ -944,6 +1007,7 @@ class SupabaseService:
         """Update reviewed fields and mark record as reviewed in Supabase."""
         if not self.is_configured():
             return None
+        self.invalidate_read_cache()
         now = datetime.now(timezone.utc).isoformat()
         payload = {
             "person_name": update_data.get("person_name", "").strip() or "Unnamed Patient",
@@ -1010,6 +1074,7 @@ class SupabaseService:
         """Update arbitrary record fields in Supabase."""
         if not self.is_configured():
             return None
+        self.invalidate_read_cache()
         now = datetime.now(timezone.utc).isoformat()
         payload = {**update_data, "updated_at": now}
         for k in ("missing_fields", "uncertain_fields", "paediatric_alerts", "edit_history", "confidence_scores", "quality_warning_bypassed", "structured_record"):
@@ -1035,6 +1100,7 @@ class SupabaseService:
         """Mark record as approved in Supabase (records + child tables)."""
         if not self.is_configured():
             return None
+        self.invalidate_read_cache()
         now = datetime.now(timezone.utc).isoformat()
         payload = {
             "status": "approved",
@@ -1280,6 +1346,7 @@ class SupabaseService:
         """Delete a record from Supabase."""
         if not self.is_configured():
             return False
+        self.invalidate_read_cache()
         try:
             res = self._session.delete(
                 f"{self.url}/rest/v1/records?id=eq.{record_id}",
@@ -1304,6 +1371,7 @@ class SupabaseService:
         """Update camp details in Supabase."""
         if not self.is_configured():
             return None
+        self.invalidate_read_cache()
         payload = {
             "name": name.strip(),
             "expected_records": max(1, expected_records),
@@ -1329,6 +1397,7 @@ class SupabaseService:
         """Delete camp ONLY if empty in Supabase. Never cascades into clinical history."""
         if not self.is_configured():
             return False
+        self.invalidate_read_cache()
         try:
             # 1. Pre-check if camp contains any clinical records
             rec_chk = self._session.get(f"{self.url}/rest/v1/records?camp_id=eq.{camp_id}&select=id&limit=1", headers=self._headers(), timeout=5)

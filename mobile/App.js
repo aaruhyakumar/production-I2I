@@ -36,7 +36,7 @@ export default function App() {
 
   const showExitConfirmation = () => {
     Alert.alert(
-      'Exit Ink2Insights',
+      'Exit Ink 2 Insight',
       'Are you sure you want to exit the app?',
       [
         { text: 'Cancel', style: 'cancel' },
@@ -155,7 +155,7 @@ export default function App() {
           PermissionsAndroid.PERMISSIONS.CAMERA,
           {
             title: "Camera Access Required",
-            message: "Ink2Insights needs camera permission to scan clinical intake forms with ML Kit.",
+            message: "Ink 2 Insight needs camera permission to scan clinical intake forms with ML Kit.",
             buttonNeutral: "Ask Me Later",
             buttonNegative: "Cancel",
             buttonPositive: "OK"
