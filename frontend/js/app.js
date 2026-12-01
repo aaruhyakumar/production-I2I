@@ -5811,7 +5811,7 @@ export function toggleReviewDocs() {
 }
 
 export function switchReviewTab(tabKey) {
-  const tabs = ['personal', 'vitals', 'medical', 'family', 'health', 'system', 'vision', 'referral'];
+  const tabs = ['personal', 'medical', 'family', 'vitals', 'health', 'system', 'vision', 'referral'];
   tabs.forEach(k => {
     const btn = $(`rtab-${k}`);
     const sec = $(`rsec-${k}`);

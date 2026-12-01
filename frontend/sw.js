@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261201_v69_age_calc';
+const CACHE_VERSION = 'ink2i-v20261201_v70_tab_order';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
