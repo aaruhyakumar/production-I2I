@@ -547,6 +547,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if str(user_id or "").startswith("wrk_"):
             try:
                 assigned = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
+                if not assigned and is_supabase_enabled():
+                    assigned = supabase_service.list_worker_assigned_camps(str(user_id)) or []
                 wrk_comms = {str(c.get("community_id")).strip() for c in assigned if c.get("community_id")}
                 if wrk_comms:
                     return wrk_comms
@@ -1311,6 +1313,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         # Local SQLite baseline (merged with Supabase below if enabled)
         if user_role == "worker" and user_id:
             local_camps = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
+            if not local_camps and is_supabase_enabled():
+                local_camps = supabase_service.list_worker_assigned_camps(str(user_id)) or []
         else:
             local_camps = [c for c in (database.list_camps_with_stats(db_path) or []) if get_resource_community(c) in caller_comms]
 
@@ -1430,6 +1434,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         user_id = getattr(g, "user_id", None)
         if user_role == "worker" and user_id:
             assigned = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
+            if not assigned and is_supabase_enabled():
+                assigned = supabase_service.list_worker_assigned_camps(str(user_id)) or []
             return jsonify(assigned)
 
         caller_comms = get_caller_communities()
@@ -4863,6 +4869,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             is_verified=True,
             db_path=db_path
         )
+        if is_supabase_enabled():
+            try:
+                supabase_service.upsert_camp_member(
+                    camp_id=camp_id,
+                    user_id=worker_id,
+                    community_id=camp_comm,
+                    role="worker"
+                )
+            except Exception as cm_err:
+                logger.debug("Supabase camp_member upsert notice: %s", cm_err)
 
         from backend.services.auth_service import create_access_token
         token = create_access_token(
@@ -5294,7 +5310,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         pending_camp = None
         if camp_code and app_role == "worker":
-            pending_camp = database.get_camp_by_code(camp_code, db_path=db_path)
+            pending_camp = resolve_camp_by_code(camp_code)
             if not pending_camp:
                 return jsonify({
                     "error": f"Invalid camp code '{camp_code}'. Please confirm the code with your Admin.",

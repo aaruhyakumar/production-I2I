@@ -2061,6 +2061,78 @@ class SupabaseService:
             logger.debug("Supabase ensure_community_membership error: %s", e)
             return False
 
+    def upsert_camp_member(
+        self,
+        camp_id: str,
+        user_id: str,
+        community_id: Optional[str] = None,
+        role: str = "worker"
+    ) -> bool:
+        """Persist worker/member camp assignment in Supabase camp_members table."""
+        if not self.is_available() or not camp_id or not user_id:
+            return False
+        sup_camp_id = self._to_supabase_camp_uuid(camp_id) if (camp_id == "camp_default" or _is_uuid(camp_id)) else None
+        if not sup_camp_id:
+            return False
+        try:
+            comm_uuid = self._to_supabase_comm_uuid(community_id) if community_id else None
+            payload = {
+                "id": f"cm_{sup_camp_id[:8]}_{str(user_id)[:18]}",
+                "camp_id": sup_camp_id,
+                "user_id": str(user_id),
+                "community_id": comm_uuid,
+                "role": role if role in ("worker", "community_admin") else "worker",
+                "joined_via": "camp_code",
+                "is_active": True,
+                "joined_at": datetime.now(timezone.utc).isoformat()
+            }
+            res = self._session.post(
+                f"{self.url}/rest/v1/camp_members?on_conflict=camp_id,user_id",
+                headers={**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                json=payload,
+                timeout=5
+            )
+            return res.status_code in (200, 201, 204)
+        except Exception as e:
+            logger.debug("Supabase upsert_camp_member notice: %s", e)
+            return False
+
+    def list_worker_assigned_camps(self, user_id: str) -> List[Dict[str, Any]]:
+        """Fetch camps assigned to a worker from Supabase camp_members."""
+        if not self.is_available() or not user_id:
+            return []
+        try:
+            import urllib.parse
+            url = (
+                f"{self.url}/rest/v1/camp_members"
+                f"?user_id=eq.{urllib.parse.quote(str(user_id))}&is_active=eq.true&select=camp_id,camps(*)"
+            )
+            res = self._session.get(url, headers=self._headers(), timeout=5)
+            if res.status_code != 200:
+                return []
+            camps = []
+            for row in (res.json() or []):
+                c = row.get("camps")
+                if isinstance(c, dict) and c.get("id"):
+                    camps.append({
+                        "id": c["id"],
+                        "name": c.get("name"),
+                        "date_str": c.get("date_str") or "Today",
+                        "location": c.get("location") or "Chennai Health Camp",
+                        "target_group": c.get("target_group") or "adult",
+                        "community_id": c.get("community_id"),
+                        "camp_code": c.get("camp_code"),
+                        "status": c.get("status") or "active",
+                        "is_archived": bool(c.get("is_archived")),
+                        "expected_records": int(c.get("expected_records") or 100),
+                        "created_at": c.get("created_at"),
+                        "updated_at": c.get("updated_at"),
+                    })
+            return camps
+        except Exception as e:
+            logger.debug("Supabase list_worker_assigned_camps notice: %s", e)
+            return []
+
     def ensure_user_and_community(
         self,
         user_id: str,
