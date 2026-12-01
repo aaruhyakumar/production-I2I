@@ -5,6 +5,13 @@
 -- Safe to re-run multiple times (uses IF NOT EXISTS).
 -- ============================================================================
 
+-- 0. Ensure communities has creator_id, slug, is_active, updated_at
+ALTER TABLE IF EXISTS public.communities
+    ADD COLUMN IF NOT EXISTS creator_id UUID,
+    ADD COLUMN IF NOT EXISTS slug TEXT,
+    ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE,
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+
 -- 1. Ensure camps has camp_code, is_archived & status for cross-device camp join/archiving
 ALTER TABLE IF EXISTS public.camps
     ADD COLUMN IF NOT EXISTS camp_code TEXT,
@@ -67,6 +74,9 @@ CREATE TABLE IF NOT EXISTS public.camp_members (
     is_active BOOLEAN DEFAULT TRUE,
     joined_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE IF EXISTS public.camp_members
+    ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'worker';
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_camp_members_unique
     ON public.camp_members(camp_id, user_id);

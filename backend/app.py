@@ -4898,7 +4898,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     camp_id=camp_id,
                     user_id=worker_id,
                     community_id=camp_comm,
-                    role="worker"
+                    role="worker",
+                    worker_name=worker_name
                 )
             except Exception as cm_err:
                 logger.debug("Supabase camp_member upsert notice: %s", cm_err)

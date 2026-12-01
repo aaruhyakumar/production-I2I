@@ -1033,12 +1033,34 @@ class SupabaseService:
             "updated_at": now
         }
 
+        def _coerce_bool_payload(p: Dict[str, Any]) -> Dict[str, Any]:
+            fixed = dict(p)
+            for bk in ("is_paediatric", "consent_given", "quality_bypassed", "quality_warning_bypassed"):
+                if bk in fixed:
+                    v = fixed[bk]
+                    if isinstance(v, str):
+                        s = v.strip().lower()
+                        fixed[bk] = s not in ("", "0", "false", "no", "[]", "{}")
+                    elif isinstance(v, (list, dict)):
+                        fixed[bk] = len(v) > 0
+                    else:
+                        fixed[bk] = bool(v)
+            return fixed
+
         res = self._session.post(
             f"{self.url}/rest/v1/records",
             headers=self._headers(),
             json=payload,
             timeout=10
         )
+        if res.status_code == 400 and "type boolean" in (res.text or ""):
+            payload = _coerce_bool_payload(payload)
+            res = self._session.post(
+                f"{self.url}/rest/v1/records",
+                headers=self._headers(),
+                json=payload,
+                timeout=10
+            )
         res.raise_for_status()
         self._record_success()
 
@@ -1046,20 +1068,19 @@ class SupabaseService:
         def _bg_child_upsert():
             try:
                 child_headers = {**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"}
-                if is_paed == 0:
-                    adult_payload = self._build_adult_payload(record_data, rec_id, now)
-                    self._session.post(
-                        f"{self.url}/rest/v1/adult_records",
+                target_tbl = "adult_records" if is_paed == 0 else "paediatric_records"
+                child_payload = self._build_adult_payload(record_data, rec_id, now) if is_paed == 0 else self._build_paediatric_payload(record_data, rec_id, now)
+                cr = self._session.post(
+                    f"{self.url}/rest/v1/{target_tbl}",
+                    headers=child_headers,
+                    json=child_payload,
+                    timeout=5
+                )
+                if cr.status_code == 400 and "type boolean" in (cr.text or ""):
+                    cr = self._session.post(
+                        f"{self.url}/rest/v1/{target_tbl}",
                         headers=child_headers,
-                        json=adult_payload,
-                        timeout=5
-                    )
-                else:
-                    paed_payload = self._build_paediatric_payload(record_data, rec_id, now)
-                    self._session.post(
-                        f"{self.url}/rest/v1/paediatric_records",
-                        headers=child_headers,
-                        json=paed_payload,
+                        json=_coerce_bool_payload(child_payload),
                         timeout=5
                     )
             except Exception as child_err:
@@ -1207,6 +1228,17 @@ class SupabaseService:
                 json=payload,
                 timeout=10
             )
+            if res.status_code == 409 and ("reviewed_by" in (res.text or "") or "approved_by" in (res.text or "")):
+                if "reviewed_by" in (res.text or ""):
+                    payload.pop("reviewed_by", None)
+                if "approved_by" in (res.text or ""):
+                    payload.pop("approved_by", None)
+                res = self._session.patch(
+                    f"{self.url}/rest/v1/records?id=eq.{record_id}",
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=10
+                )
             res.raise_for_status()
             # Also update child adult/paediatric table if exists
             child_patch = {
@@ -1255,6 +1287,17 @@ class SupabaseService:
                 json=payload,
                 timeout=10
             )
+            if res.status_code == 409 and ("reviewed_by" in (res.text or "") or "approved_by" in (res.text or "")):
+                if "reviewed_by" in (res.text or ""):
+                    payload.pop("reviewed_by", None)
+                if "approved_by" in (res.text or ""):
+                    payload.pop("approved_by", None)
+                res = self._session.patch(
+                    f"{self.url}/rest/v1/records?id=eq.{record_id}",
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=10
+                )
             res.raise_for_status()
             rows = res.json() if res.content else []
             if isinstance(rows, list) and rows:
@@ -1283,6 +1326,17 @@ class SupabaseService:
                 json=payload,
                 timeout=10
             )
+            if res.status_code == 409 and ("reviewed_by" in (res.text or "") or "approved_by" in (res.text or "")):
+                if "reviewed_by" in (res.text or ""):
+                    payload.pop("reviewed_by", None)
+                if "approved_by" in (res.text or ""):
+                    payload.pop("approved_by", None)
+                res = self._session.patch(
+                    f"{self.url}/rest/v1/records?id=eq.{record_id}",
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=10
+                )
             res.raise_for_status()
 
             def _bg_child_approve():
@@ -2066,9 +2120,10 @@ class SupabaseService:
         camp_id: str,
         user_id: str,
         community_id: Optional[str] = None,
-        role: str = "worker"
+        role: str = "worker",
+        worker_name: Optional[str] = None
     ) -> bool:
-        """Persist worker/member camp assignment in Supabase camp_members table."""
+        """Persist worker/member doctor row + camp assignment in Supabase camp_members table."""
         if not self.is_available() or not camp_id or not user_id:
             return False
         sup_camp_id = self._to_supabase_camp_uuid(camp_id) if (camp_id == "camp_default" or _is_uuid(camp_id)) else None
@@ -2076,6 +2131,32 @@ class SupabaseService:
             return False
         try:
             comm_uuid = self._to_supabase_comm_uuid(community_id) if community_id else None
+            now = datetime.now(timezone.utc).isoformat()
+
+            # Ensure worker/member exists in public.doctors to satisfy camp_members_user_id_fkey
+            try:
+                doc_payload = {
+                    "id": str(user_id),
+                    "email": f"{user_id}@worker.camp" if str(user_id).startswith("wrk_") else f"{user_id}@clinic.camp",
+                    "full_name": (worker_name or "Field Worker").strip(),
+                    "specialization": "Field Worker" if role == "worker" else "Community Administrator",
+                    "community_id": comm_uuid,
+                    "community_role": role if role in ("worker", "community_admin") else "worker",
+                    "is_active": True,
+                    "created_at": now,
+                    "updated_at": now
+                }
+                if _is_uuid(user_id):
+                    doc_payload["auth_id"] = str(user_id)
+                self._session.post(
+                    f"{self.url}/rest/v1/doctors",
+                    headers={**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                    json=doc_payload,
+                    timeout=5
+                )
+            except Exception as doc_err:
+                logger.debug("Supabase worker doctor upsert notice: %s", doc_err)
+
             payload = {
                 "id": f"cm_{sup_camp_id[:8]}_{str(user_id)[:18]}",
                 "camp_id": sup_camp_id,
@@ -2084,7 +2165,7 @@ class SupabaseService:
                 "role": role if role in ("worker", "community_admin") else "worker",
                 "joined_via": "camp_code",
                 "is_active": True,
-                "joined_at": datetime.now(timezone.utc).isoformat()
+                "joined_at": now
             }
             res = self._session.post(
                 f"{self.url}/rest/v1/camp_members?on_conflict=camp_id,user_id",
@@ -2092,6 +2173,14 @@ class SupabaseService:
                 json=payload,
                 timeout=5
             )
+            if res.status_code == 400 and "role" in (res.text or ""):
+                payload.pop("role", None)
+                res = self._session.post(
+                    f"{self.url}/rest/v1/camp_members?on_conflict=camp_id,user_id",
+                    headers={**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                    json=payload,
+                    timeout=5
+                )
             return res.status_code in (200, 201, 204)
         except Exception as e:
             logger.debug("Supabase upsert_camp_member notice: %s", e)
@@ -2165,6 +2254,27 @@ class SupabaseService:
         existing_mems = self.get_user_community_memberships(user_id, active_only=True)
         if existing_mems:
             m = existing_mems[0]
+            try:
+                now_d = datetime.now(timezone.utc).isoformat()
+                self._session.post(
+                    f"{self.url}/rest/v1/doctors",
+                    headers={**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                    json={
+                        "id": user_id,
+                        "auth_id": user_id,
+                        "email": clean_email,
+                        "full_name": clean_name,
+                        "specialization": specialization,
+                        "community_id": m["community_id"],
+                        "community_role": m.get("role_id") or "community_admin",
+                        "is_active": True,
+                        "created_at": now_d,
+                        "updated_at": now_d
+                    },
+                    timeout=5
+                )
+            except Exception:
+                pass
             return {
                 "id": m["community_id"],
                 "name": m.get("community_name") or f"{clean_name}'s Clinic",
@@ -2197,13 +2307,9 @@ class SupabaseService:
                 "id": comm_id,
                 "name": comm_name,
                 "code": code,
-                "slug": slug,
-                "creator_id": user_id,
                 "creator_name": clean_name,
                 "creator_email": clean_email,
-                "is_active": True,
-                "created_at": now,
-                "updated_at": now
+                "created_at": now
             }
             r_comm = self._session.post(
                 f"{self.url}/rest/v1/communities",
