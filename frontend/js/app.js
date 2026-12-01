@@ -3592,7 +3592,9 @@ export async function saveAndExtract() {
       moc_doc_id: ext.moc_doc_id || '',
       school_name: ext.school_name || '',
       parent_guardian_name: ext.parent_guardian_name || '',
+      parent_spouse_name: ext.parent_spouse_name || '',
       mobile_number: ext.mobile_number || '',
+      email: ext.email || '',
       address: ext.address || '',
       height: ext.height || '',
       weight: ext.weight || '',
@@ -3631,6 +3633,26 @@ export async function saveAndExtract() {
       quality_bypassed: Boolean(state.qualityBypassed || (ext && ext.quality_bypassed)),
       quality_warning_bypassed: (state.qualityWarningsBypassed && state.qualityWarningsBypassed.length > 0) ? state.qualityWarningsBypassed : []
     };
+
+    // Check for duplicate patient in this camp BEFORE creating a new record
+    try {
+      const dupRes = await api.checkDuplicate(campId, personName, ext.mobile_number || '');
+      if (dupRes && (dupRes.is_duplicate || dupRes.has_duplicate) && dupRes.existing_record && dupRes.existing_record.id) {
+        if (extOverlay) extOverlay.style.display = 'none';
+        const openExisting = confirm(
+          `⚠️ Duplicate Scan Detected\n\n"${personName}" already exists in this camp.\n\nClick OK to open the existing record (recommended, prevents duplicate), or Cancel to save as a new scan anyway.`
+        );
+        if (openExisting) {
+          state.draftRecordId = null;
+          toast(`Opened existing record for ${personName}`);
+          await openReview(dupRes.existing_record.id);
+          return;
+        }
+        if (extOverlay) extOverlay.style.display = 'flex';
+      }
+    } catch (dupErr) {
+      console.warn('Pre-save duplicate check skipped:', dupErr);
+    }
 
     setExtStage(80, 'Saving Record…', `Filing ${personName} to clinical database`);
     const tSaveStart = performance.now();
@@ -7864,6 +7886,82 @@ export async function renderAnalytics() {
     if ($('analytics-pallor-pct')) $('analytics-pallor-pct').textContent = `${pallorPct}%`;
     if ($('analytics-pallor-sub')) $('analytics-pallor-sub').textContent = `${pallorCount} of ${total} screened`;
 
+    // Detailed Vitals Summary
+    const vit = data.vitals_summary || {};
+    if ($('analytics-vitals-badge')) {
+      $('analytics-vitals-badge').textContent = `${vit.bp_recorded || 0} BP · ${vit.pulse_recorded || 0} Pulse`;
+    }
+    if ($('analytics-vitals-detail')) {
+      const vitChips = [];
+      if (vit.avg_height_cm > 0) vitChips.push(`<span class="tag" style="background:#ECFDF5;color:#065F46;font-size:11px;">Avg Height: <b>${vit.avg_height_cm} cm</b> (${vit.height_recorded})</span>`);
+      if (vit.avg_weight_kg > 0) vitChips.push(`<span class="tag" style="background:#ECFDF5;color:#065F46;font-size:11px;">Avg Weight: <b>${vit.avg_weight_kg} kg</b> (${vit.weight_recorded})</span>`);
+      if (vit.avg_pulse_bpm > 0) vitChips.push(`<span class="tag" style="background:#EFF6FF;color:#1E40AF;font-size:11px;">Avg Pulse: <b>${vit.avg_pulse_bpm} bpm</b></span>`);
+      if (vit.pulse_abnormal > 0) vitChips.push(`<span class="tag" style="background:#FEF2F2;color:#991B1B;font-size:11px;">Pulse Flagged: <b>${vit.pulse_abnormal}</b></span>`);
+      if (vit.avg_systolic > 0) vitChips.push(`<span class="tag" style="background:#F8FAFC;color:#0F172A;font-size:11px;">Avg BP: <b>${Math.round(vit.avg_systolic)}/${Math.round(vit.avg_diastolic || 0)}</b></span>`);
+      if (vit.waist_recorded > 0) vitChips.push(`<span class="tag" style="background:#F1F5F9;color:#334155;font-size:11px;">Waist Recorded: <b>${vit.waist_recorded}</b></span>`);
+      if ((vit.vital_signs_normal || 0) + (vit.vital_signs_abnormal || 0) > 0) {
+        vitChips.push(`<span class="tag" style="background:#F1F5F9;color:#0F172A;font-size:11px;">Vital Status: <b>${vit.vital_signs_normal || 0} Normal</b> / <b style="color:#DC2626;">${vit.vital_signs_abnormal || 0} Abn</b></span>`);
+      }
+      $('analytics-vitals-detail').innerHTML = vitChips.length ? vitChips.join('') : '<span>No vitals data recorded yet.</span>';
+    }
+
+    // Detailed Ears / Otoscopy Screening
+    const ear = data.ear_screening || {};
+    if ($('analytics-ears-badge')) {
+      $('analytics-ears-badge').textContent = `${Math.round(ear.abnormal_pct ?? 0)}% Abnormal (${ear.abnormal || 0}/${ear.examined || 0})`;
+    }
+    if ($('analytics-ears-detail')) {
+      const earChips = [];
+      if (ear.examined > 0) {
+        earChips.push(`<span class="tag" style="background:#ECFDF5;color:#065F46;font-size:11px;">Normal/NAD: <b>${ear.normal || 0}</b></span>`);
+        earChips.push(`<span class="tag" style="background:${(ear.abnormal || 0) > 0 ? '#FEF2F2' : '#F1F5F9'};color:${(ear.abnormal || 0) > 0 ? '#991B1B' : '#334155'};font-size:11px;">Abnormal: <b>${ear.abnormal || 0}</b> (R:${ear.right_abnormal || 0} · L:${ear.left_abnormal || 0} · Bilat:${ear.bilateral_abnormal || 0})</span>`);
+        if (ear.wax > 0) earChips.push(`<span class="tag" style="background:#FFFBEB;color:#92400E;font-size:11px;">Wax: <b>${ear.wax}</b></span>`);
+        if (ear.ear_discharge > 0) earChips.push(`<span class="tag" style="background:#FEF2F2;color:#991B1B;font-size:11px;">Ear Discharge: <b>${ear.ear_discharge}</b></span>`);
+        if (ear.foreign_body > 0) earChips.push(`<span class="tag" style="background:#FEF2F2;color:#991B1B;font-size:11px;">Foreign Body: <b>${ear.foreign_body}</b></span>`);
+        if (ear.tm_perforation > 0) earChips.push(`<span class="tag" style="background:#FEF2F2;color:#991B1B;font-size:11px;">TM Perforation: <b>${ear.tm_perforation}</b></span>`);
+        if (ear.other_findings > 0) earChips.push(`<span class="tag" style="background:#F3E8FF;color:#6B21A8;font-size:11px;">Other Findings: <b>${ear.other_findings}</b></span>`);
+      }
+      $('analytics-ears-detail').innerHTML = earChips.length ? earChips.join('') : '<span>No ear screening data recorded yet.</span>';
+    }
+
+    // Detailed Dental Breakdown
+    const denDet = data.dental_detailed || {};
+    if ($('analytics-dental-badge')) {
+      $('analytics-dental-badge').textContent = `${dentalPct}% Abnormal (${denDet.abnormal || 0}/${total})`;
+    }
+    if ($('analytics-dental-detail')) {
+      const denChips = [
+        `<span class="tag" style="background:#ECFDF5;color:#065F46;font-size:11px;">Healthy: <b>${denDet.healthy || 0}</b></span>`,
+        `<span class="tag" style="background:${(denDet.abnormal || 0) > 0 ? '#FCE7F3' : '#F1F5F9'};color:${(denDet.abnormal || 0) > 0 ? '#9D174D' : '#334155'};font-size:11px;">Abnormal: <b>${denDet.abnormal || 0}</b></span>`
+      ];
+      Object.entries(denDet.conditions || {}).forEach(([cond, cnt]) => {
+        if (cnt > 0) {
+          denChips.push(`<span class="tag" style="background:#FFF1F2;color:#BE123C;font-size:11px;">${escapeHtml(cond)}: <b>${cnt}</b></span>`);
+        }
+      });
+      $('analytics-dental-detail').innerHTML = total > 0 ? denChips.join('') : '<span>No dental data recorded yet.</span>';
+    }
+
+    // Detailed Clinical Assessment & Systemic ENT
+    const asmt = data.assessment_summary || {};
+    if ($('analytics-assessment-badge')) {
+      $('analytics-assessment-badge').textContent = `${asmt.overall_flagged || 0} Flagged · ${asmt.overall_normal || 0} Clear`;
+    }
+    if ($('analytics-assessment-detail')) {
+      const asmtPairs = [
+        ['Gait', asmt.gait_normal || 0, asmt.gait_abnormal || 0],
+        ['Nose', asmt.nose_normal || 0, asmt.nose_abnormal || 0],
+        ['Throat', asmt.throat_normal || 0, asmt.throat_abnormal || 0],
+        ['Skin', asmt.skin_normal || 0, asmt.skin_abnormal || 0],
+        ['Hair', asmt.hair_normal || 0, asmt.hair_abnormal || 0],
+        ['Other Systems', asmt.other_systems_normal || 0, asmt.other_systems_abnormal || 0],
+      ];
+      const asmtChips = asmtPairs
+        .filter(([, n, a]) => n + a > 0)
+        .map(([lbl, n, a]) => `<span class="tag" style="background:${a > 0 ? '#FFF7ED' : '#ECFDF5'};color:${a > 0 ? '#9A3412' : '#065F46'};font-size:11px;">${lbl}: <b>${n} NAD</b> / <b style="color:#DC2626;">${a} Abn</b></span>`);
+      $('analytics-assessment-detail').innerHTML = asmtChips.length ? asmtChips.join('') : '<span>No systemic assessment data recorded yet.</span>';
+    }
+
     // Demographics & Age Mix
     if ($('analytics-avg-age')) {
       $('analytics-avg-age').textContent = data.avg_age > 0 ? `Avg Age: ${data.avg_age} yrs` : 'Avg Age: --';
@@ -7972,6 +8070,48 @@ export async function onAnalyticsCampChanged() {
   const select = $('analytics-camp-select');
   state.analyticsCampId = select ? select.value : '';
   await renderAnalytics();
+}
+
+export async function downloadAnalyticsReport() {
+  const btn = $('analytics-download-btn');
+  const select = $('analytics-camp-select');
+  const campId = select ? select.value : (state.analyticsCampId || '');
+  const token = localStorage.getItem('auth_token');
+  if (!token) {
+    toast('Please sign in to export analytics.', true);
+    return;
+  }
+  const origText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Exporting…';
+  }
+  try {
+    const qs = campId ? `?camp_id=${encodeURIComponent(campId)}` : '';
+    const res = await fetch(`/api/analytics/export${qs}`, {
+      headers: { Authorization: `Bearer ${token.trim()}` }
+    });
+    if (!res.ok) {
+      throw new Error(`Export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = campId ? `Clinical_Analytics_${campId.slice(0, 8)}.xlsx` : 'Clinical_Analytics_All_Camps.xlsx';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast('Clinical Analytics report downloaded (.xlsx)');
+  } catch (err) {
+    toast(err.message || 'Failed to download analytics report', true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText || '⬇ Export (.xlsx)';
+    }
+  }
 }
 
 export async function eraseActiveRecord() {
@@ -8253,6 +8393,7 @@ window.app = {
   showAllCampsInExcel,
   renderAnalytics,
   onAnalyticsCampChanged,
+  downloadAnalyticsReport,
   checkDuplicatePatient,
   openNewCampModal,
   closeNewCampModal,

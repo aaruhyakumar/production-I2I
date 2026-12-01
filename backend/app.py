@@ -3858,6 +3858,46 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             stats = database.get_camp_analytics(camp_id=None, db_path=db_path, community_ids=list(caller_comms))
         return jsonify(stats)
 
+    @app.route("/api/analytics/export", methods=["GET"])
+    def export_camp_analytics():
+        caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Tenant identity required: caller has no authorized community memberships.",
+                "code": "MISSING_TENANT_IDENTITY"
+            }), 403
+        if not is_admin_request():
+            return jsonify({
+                "error": "forbidden",
+                "message": "Only Community Administrators can export analytics.",
+                "code": "COMMUNITY_ADMIN_REQUIRED"
+            }), 403
+        cid = request.args.get("camp_id") or None
+        camp_name = "All Outreach Camps"
+        if cid:
+            camp = database.get_camp_by_id(cid, db_path)
+            if not camp:
+                return jsonify({"error": "Camp not found"}), 404
+            camp_comm = get_resource_community(camp)
+            if not check_community_access(camp_comm):
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization analytics export forbidden."
+                }), 403
+            camp_name = camp.get("name") or cid
+            stats = database.get_camp_analytics(camp_id=cid, db_path=db_path)
+        else:
+            stats = database.get_camp_analytics(camp_id=None, db_path=db_path, community_ids=list(caller_comms))
+        from backend.services.analytics_service import generate_analytics_excel_workbook
+        xlsx_bytes = generate_analytics_excel_workbook(stats, camp_name=camp_name)
+        safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", camp_name).strip("_") or "All_Camps"
+        return Response(
+            xlsx_bytes,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="Clinical_Analytics_{safe_slug}.xlsx"'}
+        )
+
     # --- Community (Organization / Outreach Network) API ---
     @app.route("/api/community/create", methods=["POST"])
     def community_create():

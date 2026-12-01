@@ -2462,11 +2462,17 @@
             <h2 style="font-size:20px;margin:0;color:var(--ink);">Clinical Telemetry</h2>
             <small style="color:var(--mute);font-size:12px;">Vitals, screening &amp; review progress</small>
           </div>
-          <!-- Camp Filter Dropdown -->
-          <select id="analytics-camp-select" onchange="window.app.onAnalyticsCampChanged()"
-            style="max-width:200px;height:36px;font-size:12px;padding:0 10px;border-radius:10px;border:1.5px solid #CBD5E1;background:#fff;font-weight:600;">
-            <option value="">All Outreach Camps</option>
-          </select>
+          <!-- Camp Filter Dropdown & Download -->
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <select id="analytics-camp-select" onchange="window.app.onAnalyticsCampChanged()"
+              style="max-width:190px;height:36px;font-size:12px;padding:0 10px;border-radius:10px;border:1.5px solid #CBD5E1;background:#fff;font-weight:600;">
+              <option value="">All Outreach Camps</option>
+            </select>
+            <button type="button" id="analytics-download-btn" onclick="window.app.downloadAnalyticsReport()"
+              style="height:36px;padding:0 12px;border-radius:10px;border:none;background:#0F172A;color:#fff;font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:5px;">
+              ⬇ Export (.xlsx)
+            </button>
+          </div>
         </div>
 
         <!-- Review Progress KPI Row -->
@@ -2610,6 +2616,47 @@
             <b id="analytics-pallor-pct"
               style="font:800 20px 'Bricolage Grotesque';display:block;margin-top:4px;color:#B45309;">0%</b>
             <span id="analytics-pallor-sub" style="font-size:11px;color:var(--mute);">Clinical Pallor</span>
+          </div>
+        </div>
+
+        <!-- Detailed Vitals, Ears, Dental & Assessment Cards -->
+        <div class="clinical-card" id="analytics-vitals-card" style="padding:12px 14px;margin-bottom:12px;border-left:3.5px solid #059669;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <b style="font-size:13.5px;color:var(--ink);">Vitals &amp; Anthropometrics</b>
+            <span id="analytics-vitals-badge" class="tag" style="background:#ECFDF5;color:#065F46;font-size:10.5px;">0 Recorded</span>
+          </div>
+          <div id="analytics-vitals-detail" style="display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);">
+            No vitals data yet.
+          </div>
+        </div>
+
+        <div class="clinical-card" id="analytics-ears-card" style="padding:12px 14px;margin-bottom:12px;border-left:3.5px solid #7C3AED;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <b style="font-size:13.5px;color:var(--ink);">Ears / Otoscopy Screening</b>
+            <span id="analytics-ears-badge" class="tag" style="background:#F3E8FF;color:#6B21A8;font-size:10.5px;">0% Abnormal</span>
+          </div>
+          <div id="analytics-ears-detail" style="display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);">
+            No ear screening data yet.
+          </div>
+        </div>
+
+        <div class="clinical-card" id="analytics-dental-card" style="padding:12px 14px;margin-bottom:12px;border-left:3.5px solid #D81B60;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <b style="font-size:13.5px;color:var(--ink);">Dental Health Breakdown</b>
+            <span id="analytics-dental-badge" class="tag" style="background:#FCE7F3;color:#9D174D;font-size:10.5px;">0% Abnormal</span>
+          </div>
+          <div id="analytics-dental-detail" style="display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);">
+            No dental findings yet.
+          </div>
+        </div>
+
+        <div class="clinical-card" id="analytics-assessment-card" style="padding:12px 14px;margin-bottom:12px;border-left:3.5px solid #0284C7;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <b style="font-size:13.5px;color:var(--ink);">Clinical Assessment &amp; Systemic ENT</b>
+            <span id="analytics-assessment-badge" class="tag" style="background:#E0F2FE;color:#075985;font-size:10.5px;">0 Flagged</span>
+          </div>
+          <div id="analytics-assessment-detail" style="display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);">
+            No assessment data yet.
           </div>
         </div>
 
@@ -3568,7 +3615,7 @@
   </div>
 
   <!-- Main Application Logic Module (Cache-Busted) -->
-  <script type="module" src="js/app.js?v=20261201_v70"></script>
+  <script type="module" src="js/app.js?v=20261201_v71"></script>
 </body>
 
 </html>

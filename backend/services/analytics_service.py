@@ -62,6 +62,28 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
 
     vision_stats = {"normal": 0, "refraction_deficit": 0, "cataract_suspect": 0}
     dental_stats = {"healthy": 0, "caries_identified": 0}
+    dental_conditions = {
+        "Caries": 0, "Calculus": 0, "Gingivitis": 0, "Plaque": 0, "Stains": 0,
+        "Malocclusion": 0, "Mobile Teeth": 0, "Fractured Tooth": 0, "Fluorosis": 0, "Others": 0,
+    }
+    ear_stats = {
+        "examined": 0, "normal": 0, "abnormal": 0, "unspecified": 0,
+        "right_abnormal": 0, "left_abnormal": 0, "bilateral_abnormal": 0,
+        "wax": 0, "ear_discharge": 0, "foreign_body": 0, "tm_perforation": 0, "other_findings": 0,
+    }
+    vitals_acc = {
+        "height_vals": [], "weight_vals": [], "pulse_vals": [], "sys_vals": [], "dia_vals": [],
+        "waist_recorded": 0, "pulse_abnormal": 0, "vital_signs_normal": 0, "vital_signs_abnormal": 0,
+    }
+    assessment_stats = {
+        "gait_normal": 0, "gait_abnormal": 0,
+        "nose_normal": 0, "nose_abnormal": 0,
+        "throat_normal": 0, "throat_abnormal": 0,
+        "skin_normal": 0, "skin_abnormal": 0,
+        "hair_normal": 0, "hair_abnormal": 0,
+        "other_systems_normal": 0, "other_systems_abnormal": 0,
+        "overall_normal": 0, "overall_flagged": 0,
+    }
     pallor_stats = {"normal": 0, "pallor_positive": 0}
     referral_counts = {
         "Cardiology": 0,
@@ -106,6 +128,7 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
 
         sr = _parse_structured_record(r.get("structured_record"))
         h_asmt = sr.get("health_assessment") if isinstance(sr.get("health_assessment"), dict) else {}
+        sys_ex = sr.get("systemic_examination") if isinstance(sr.get("systemic_examination"), dict) else {}
         paed_g = sr.get("paediatric_growth") if isinstance(sr.get("paediatric_growth"), dict) else {}
         den = sr.get("dental") if isinstance(sr.get("dental"), dict) else {}
         vis = sr.get("vision") if isinstance(sr.get("vision"), dict) else {}
@@ -114,7 +137,38 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
         height_v = r.get("height") or _extract_val(h_asmt.get("height_cm"))
         weight_v = r.get("weight") or _extract_val(h_asmt.get("weight_kg"))
         bp_v = r.get("blood_pressure") or _extract_val(h_asmt.get("blood_pressure_mmhg"))
+        pulse_v = r.get("pulse") or _extract_val(h_asmt.get("pulse_bpm"))
+        waist_v = r.get("waist_circumference") or _extract_val(h_asmt.get("waist_circumference_cm"))
         atr_v = r.get("spinal_caliper_atr") or _extract_val(paed_g.get("atr_degrees")) or _extract_val(h_asmt.get("spinal_caliper_atr")) or _extract_val(h_asmt.get("atr_degrees"))
+
+        # Vitals numeric & status accumulation
+        hm = re.search(r"\d+(?:\.\d+)?", str(height_v or ""))
+        if hm and float(hm.group(0)) > 20:
+            vitals_acc["height_vals"].append(float(hm.group(0)))
+        wm = re.search(r"\d+(?:\.\d+)?", str(weight_v or ""))
+        if wm and float(wm.group(0)) > 1:
+            vitals_acc["weight_vals"].append(float(wm.group(0)))
+        pm = re.search(r"\d+", str(pulse_v or ""))
+        if pm:
+            pv = int(pm.group(0))
+            if 20 <= pv <= 240:
+                vitals_acc["pulse_vals"].append(pv)
+                if pv < 55 or pv > 120:
+                    vitals_acc["pulse_abnormal"] += 1
+        if re.search(r"\d+(?:\.\d+)?", str(waist_v or "")):
+            vitals_acc["waist_recorded"] += 1
+        if "/" in str(bp_v or ""):
+            bp_parts = str(bp_v).split("/")
+            sm = re.search(r"\d+", bp_parts[0])
+            dm = re.search(r"\d+", bp_parts[1]) if len(bp_parts) > 1 else None
+            if sm and dm:
+                vitals_acc["sys_vals"].append(int(sm.group(0)))
+                vitals_acc["dia_vals"].append(int(dm.group(0)))
+        vs_status = _extract_val(h_asmt.get("vital_signs_status") or sr.get("vital_signs_status")).lower()
+        if vs_status in ("normal", "nad", "wnl"):
+            vitals_acc["vital_signs_normal"] += 1
+        elif vs_status:
+            vitals_acc["vital_signs_abnormal"] += 1
 
         is_paed = bool(r.get("is_paediatric")) or (r.get("target_group") == "paediatric") or (age_val is not None and age_val <= 18)
 
@@ -213,15 +267,93 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
         else:
             vision_stats["normal"] += 1
 
-        dental_st = _extract_val(den.get("normal") or den.get("dental_status")).lower()
-        dental_abn = _extract_val(den.get("abnormality") or den.get("dental_abnormality")).lower()
+        dental_st = _extract_val(den.get("normal") or den.get("dental_status") or r.get("dental_status")).lower()
+        dental_abn = _extract_val(den.get("abnormality") or den.get("dental_abnormality") or r.get("dental_abnormality")).lower()
         exam_no_neg_caries = re.sub(r"\b(no|without|nil|absent)\s+(dental\s+)?(caries|cavity|cavities|calculus|gingivitis|malocclusion)\b", "", exam_text)
+        dental_is_abn = False
         if (dental_abn and dental_abn not in ("none", "nil", "no", "na", "normal", "nad", "healthy")) or (
             dental_st and dental_st not in ("normal", "nad", "wnl", "healthy", "none", "nil")
         ) or any(w in exam_no_neg_caries or w in ref_text for w in ("caries", "calculus", "gingivitis", "cavity", "malocclusion")):
             dental_stats["caries_identified"] += 1
+            dental_is_abn = True
+            combined_den = f"{dental_abn} {exam_no_neg_caries}".lower()
+            matched_cond = False
+            for cond_lbl in ("Caries", "Calculus", "Gingivitis", "Plaque", "Stains", "Malocclusion", "Mobile Teeth", "Fractured Tooth", "Fluorosis"):
+                if cond_lbl.lower() in combined_den:
+                    dental_conditions[cond_lbl] += 1
+                    matched_cond = True
+            if "others:" in combined_den or not matched_cond:
+                dental_conditions["Others"] += 1
         else:
             dental_stats["healthy"] += 1
+
+        # 5. Ears / Otoscopy detailed screening
+        _norm_tokens = ("normal", "nad", "wnl", "clear", "intact", "healthy", "none", "nil", "no", "n/a")
+        ear_r = _extract_val(sys_ex.get("otoscope_right_ear") or sys_ex.get("right_ear") or r.get("otoscope_right_ear")).strip()
+        ear_l = _extract_val(sys_ex.get("otoscope_left_ear") or sys_ex.get("left_ear") or r.get("otoscope_left_ear")).strip()
+        ear_r_abn = bool(ear_r and ear_r.lower() not in _norm_tokens)
+        ear_l_abn = bool(ear_l and ear_l.lower() not in _norm_tokens)
+        if ear_r or ear_l:
+            ear_stats["examined"] += 1
+            if ear_r_abn or ear_l_abn:
+                ear_stats["abnormal"] += 1
+                if ear_r_abn:
+                    ear_stats["right_abnormal"] += 1
+                if ear_l_abn:
+                    ear_stats["left_abnormal"] += 1
+                if ear_r_abn and ear_l_abn:
+                    ear_stats["bilateral_abnormal"] += 1
+                ear_comb = f"{ear_r} {ear_l}".lower()
+                if "wax" in ear_comb:
+                    ear_stats["wax"] += 1
+                if "discharge" in ear_comb:
+                    ear_stats["ear_discharge"] += 1
+                if "foreign" in ear_comb:
+                    ear_stats["foreign_body"] += 1
+                if "perforat" in ear_comb:
+                    ear_stats["tm_perforation"] += 1
+                if "other" in ear_comb or not any(k in ear_comb for k in ("wax", "discharge", "foreign", "perforat")):
+                    ear_stats["other_findings"] += 1
+            else:
+                ear_stats["normal"] += 1
+        else:
+            ear_stats["unspecified"] += 1
+
+        # 6. Assessment & Systemic ENT / Skin / Hair breakdown
+        def _tally_sys(val_raw: str, key_prefix: str) -> bool:
+            v = val_raw.strip().lower()
+            if not v:
+                return False
+            if v in _norm_tokens:
+                assessment_stats[f"{key_prefix}_normal"] += 1
+                return False
+            assessment_stats[f"{key_prefix}_abnormal"] += 1
+            return True
+
+        gait_abn = _tally_sys(_extract_val(h_asmt.get("gait_status") or r.get("gait_status")), "gait")
+        nose_abn = _tally_sys(_extract_val(sys_ex.get("nose") or r.get("sys_nose")), "nose")
+        throat_abn = _tally_sys(_extract_val(sys_ex.get("throat") or r.get("sys_throat")), "throat")
+        skin_abn = _tally_sys(_extract_val(sys_ex.get("skin") or r.get("sys_skin")), "skin")
+        hair_abn = _tally_sys(_extract_val(sys_ex.get("hair") or r.get("sys_hair")), "hair")
+        other_sys_abn = _tally_sys(_extract_val(sys_ex.get("other_systems") or r.get("sys_other_systems")), "other_systems")
+
+        row_flagged = (
+            dental_is_abn
+            or ear_r_abn
+            or ear_l_abn
+            or has_abn_va
+            or gait_abn
+            or nose_abn
+            or throat_abn
+            or skin_abn
+            or hair_abn
+            or other_sys_abn
+            or bool(atr_cls.get("alert_triggered"))
+        )
+        if row_flagged:
+            assessment_stats["overall_flagged"] += 1
+        else:
+            assessment_stats["overall_normal"] += 1
 
         pallor_val = _extract_val(h_asmt.get("pallor")).lower()
         exam_no_neg_pallor = re.sub(r"\b(no|without|nil|absent)\s+(pallor|anemia|anemic)\b", "", exam_text)
@@ -270,6 +402,32 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
     review_rate = round((reviewed / total) * 100, 1) if total > 0 else 0.0
     sorted_daily = [{"date": k, "count": v} for k, v in sorted(daily_counts.items())]
 
+    ear_denom = ear_stats["examined"] if ear_stats["examined"] > 0 else total
+    ear_stats["abnormal_pct"] = round((ear_stats["abnormal"] / ear_denom) * 100, 1) if ear_denom > 0 else 0.0
+    vitals_summary = {
+        "height_recorded": len(vitals_acc["height_vals"]),
+        "weight_recorded": len(vitals_acc["weight_vals"]),
+        "bp_recorded": bp_measured,
+        "pulse_recorded": len(vitals_acc["pulse_vals"]),
+        "waist_recorded": vitals_acc["waist_recorded"],
+        "atr_recorded": atr_recorded,
+        "atr_flagged": atr_flagged,
+        "avg_height_cm": round(sum(vitals_acc["height_vals"]) / len(vitals_acc["height_vals"]), 1) if vitals_acc["height_vals"] else 0.0,
+        "avg_weight_kg": round(sum(vitals_acc["weight_vals"]) / len(vitals_acc["weight_vals"]), 1) if vitals_acc["weight_vals"] else 0.0,
+        "avg_pulse_bpm": round(sum(vitals_acc["pulse_vals"]) / len(vitals_acc["pulse_vals"]), 1) if vitals_acc["pulse_vals"] else 0.0,
+        "avg_systolic": round(sum(vitals_acc["sys_vals"]) / len(vitals_acc["sys_vals"]), 0) if vitals_acc["sys_vals"] else 0,
+        "avg_diastolic": round(sum(vitals_acc["dia_vals"]) / len(vitals_acc["dia_vals"]), 0) if vitals_acc["dia_vals"] else 0,
+        "pulse_abnormal": vitals_acc["pulse_abnormal"],
+        "vital_signs_normal": vitals_acc["vital_signs_normal"],
+        "vital_signs_abnormal": vitals_acc["vital_signs_abnormal"],
+    }
+    dental_detailed = {
+        "healthy": dental_stats["healthy"],
+        "abnormal": dental_stats["caries_identified"],
+        "abnormal_pct": dental_caries_pct,
+        "conditions": dental_conditions,
+    }
+
     return {
         "camp_id": camp_id,
         "total_patients": total,
@@ -299,6 +457,10 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
         "bp_classification": bp_classes,
         "vision_screening": vision_stats,
         "dental_screening": dental_stats,
+        "dental_detailed": dental_detailed,
+        "ear_screening": ear_stats,
+        "vitals_summary": vitals_summary,
+        "assessment_summary": assessment_stats,
         "pallor_indicators": pallor_stats,
         "referral_breakdown": referral_counts,
         "triage_distribution": {
@@ -308,3 +470,133 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
         },
         "daily_volume": sorted_daily,
     }
+
+
+def generate_analytics_excel_workbook(stats: Dict[str, Any], camp_name: str = "All Outreach Camps") -> bytes:
+    """Build a detailed multi-sheet .xlsx Clinical Analytics Report."""
+    import io
+    import xlsxwriter
+
+    output = io.BytesIO()
+    wb = xlsxwriter.Workbook(output, {"in_memory": True, "remove_timezone": True})
+
+    hdr_fmt = wb.add_format({"bold": True, "bg_color": "#0F172A", "font_color": "#FFFFFF", "border": 1, "valign": "vcenter"})
+    sec_fmt = wb.add_format({"bold": True, "bg_color": "#E2E8F0", "font_color": "#0F172A", "border": 1})
+    cell_fmt = wb.add_format({"border": 1, "valign": "vcenter"})
+    num_fmt = wb.add_format({"border": 1, "align": "right", "valign": "vcenter"})
+
+    def _write_kv_sheet(sheet_name: str, tab_color: str, rows_data: List[tuple]) -> None:
+        ws = wb.add_worksheet(sheet_name)
+        ws.set_tab_color(tab_color)
+        ws.set_column(0, 0, 38)
+        ws.set_column(1, 1, 22)
+        ws.write(0, 0, "Metric / Clinical Indicator", hdr_fmt)
+        ws.write(0, 1, "Value", hdr_fmt)
+        for idx, item in enumerate(rows_data, start=1):
+            if len(item) == 1:
+                ws.write(idx, 0, item[0], sec_fmt)
+                ws.write(idx, 1, "", sec_fmt)
+            else:
+                ws.write(idx, 0, item[0], cell_fmt)
+                val = item[1]
+                ws.write(idx, 1, val, num_fmt if isinstance(val, (int, float)) else cell_fmt)
+
+    total = stats.get("total_patients", 0)
+    asmt = stats.get("assessment_summary") or {}
+    vit = stats.get("vitals_summary") or {}
+    ear = stats.get("ear_screening") or {}
+    den = stats.get("dental_detailed") or {}
+    den_conds = den.get("conditions") or {}
+    vis = stats.get("vision_screening") or {}
+    pal = stats.get("pallor_indicators") or {}
+    bp_cls = stats.get("bp_classification") or {}
+    bmi_dist = stats.get("bmi_distribution") or {}
+    g_dist = stats.get("gender_distribution") or {}
+    a_dist = stats.get("age_distribution") or {}
+    refs = stats.get("referral_breakdown") or {}
+
+    _write_kv_sheet("Executive Summary", "#0284C7", [
+        ("Scope / Camp", camp_name),
+        ("Total Patients Screened", total),
+        ("Approved / Reviewed", stats.get("reviewed", 0)),
+        ("Needs Review (To Check)", stats.get("needs_review", 0)),
+        ("Failed / Quality Flagged", stats.get("failed", 0)),
+        ("Review Completion Rate (%)", stats.get("review_rate_pct", 0)),
+        ("Overall Normal (No Flags)", asmt.get("overall_normal", 0)),
+        ("Overall Flagged (Any Finding)", asmt.get("overall_flagged", 0)),
+        ("Demographics & Age Mix",),
+        ("Average Age (yrs)", stats.get("avg_age", 0)),
+        *[(f"Gender: {k}", v) for k, v in g_dist.items()],
+        *[(f"Age Group {k}", v) for k, v in a_dist.items()],
+    ])
+
+    _write_kv_sheet("Vitals & Growth", "#059669", [
+        ("Anthropometrics & Vitals Coverage",),
+        ("Height Recorded", vit.get("height_recorded", 0)),
+        ("Average Height (cm)", vit.get("avg_height_cm", 0)),
+        ("Weight Recorded", vit.get("weight_recorded", 0)),
+        ("Average Weight (kg)", vit.get("avg_weight_kg", 0)),
+        ("Waist Circumference Recorded", vit.get("waist_recorded", 0)),
+        ("Pulse Recorded", vit.get("pulse_recorded", 0)),
+        ("Average Pulse (bpm)", vit.get("avg_pulse_bpm", 0)),
+        ("Pulse Abnormal (<55 or >120 bpm)", vit.get("pulse_abnormal", 0)),
+        ("Vital Signs Status: Normal", vit.get("vital_signs_normal", 0)),
+        ("Vital Signs Status: Abnormal", vit.get("vital_signs_abnormal", 0)),
+        ("ATR Recorded", vit.get("atr_recorded", 0)),
+        ("ATR >= 5 deg Flagged", vit.get("atr_flagged", 0)),
+        ("Blood Pressure Triage",),
+        ("BP Measured Count", stats.get("bp_measured_count", 0)),
+        ("Average Systolic / Diastolic", f"{int(vit.get('avg_systolic', 0))}/{int(vit.get('avg_diastolic', 0))}" if vit.get("avg_systolic") else "--"),
+        *[(f"BP: {k}", v) for k, v in bp_cls.items()],
+        ("BMI Staging (IAP / WHO)",),
+        ("BMI Measured Count", stats.get("bmi_measured_count", 0)),
+        ("Underweight / Thin", bmi_dist.get("underweight", 0)),
+        ("Normal Weight", bmi_dist.get("normal", 0)),
+        ("Overweight & Obese", bmi_dist.get("overweight", 0)),
+    ])
+
+    _write_kv_sheet("Ears & ENT", "#7C3AED", [
+        ("Otoscopy / Ear Screening",),
+        ("Ears Examined", ear.get("examined", 0)),
+        ("Normal / NAD", ear.get("normal", 0)),
+        ("Abnormal Ears", ear.get("abnormal", 0)),
+        ("Abnormal Rate (%)", ear.get("abnormal_pct", 0)),
+        ("Right Ear Abnormal", ear.get("right_abnormal", 0)),
+        ("Left Ear Abnormal", ear.get("left_abnormal", 0)),
+        ("Bilateral Abnormal", ear.get("bilateral_abnormal", 0)),
+        ("Finding: Wax", ear.get("wax", 0)),
+        ("Finding: Ear Discharge", ear.get("ear_discharge", 0)),
+        ("Finding: Foreign Body", ear.get("foreign_body", 0)),
+        ("Finding: TM Perforation", ear.get("tm_perforation", 0)),
+        ("Finding: Other Ear Findings", ear.get("other_findings", 0)),
+        ("ENT, Skin & Hair Examination",),
+        ("Nose Normal / Abnormal", f"{asmt.get('nose_normal', 0)} / {asmt.get('nose_abnormal', 0)}"),
+        ("Throat Normal / Abnormal", f"{asmt.get('throat_normal', 0)} / {asmt.get('throat_abnormal', 0)}"),
+        ("Skin Normal / Abnormal", f"{asmt.get('skin_normal', 0)} / {asmt.get('skin_abnormal', 0)}"),
+        ("Hair Normal / Abnormal", f"{asmt.get('hair_normal', 0)} / {asmt.get('hair_abnormal', 0)}"),
+    ])
+
+    _write_kv_sheet("Dental & Vision", "#D81B60", [
+        ("Dental Screening",),
+        ("Healthy / Normal", den.get("healthy", 0)),
+        ("Dental Abnormalities", den.get("abnormal", 0)),
+        ("Dental Abnormal Rate (%)", den.get("abnormal_pct", 0)),
+        *[(f"Dental Condition: {k}", v) for k, v in den_conds.items()],
+        ("Vision Screening",),
+        ("Normal Vision", vis.get("normal", 0)),
+        ("Refraction Deficit (<6/6)", vis.get("refraction_deficit", 0)),
+        ("Cataract Suspect", vis.get("cataract_suspect", 0)),
+    ])
+
+    _write_kv_sheet("Assessment & Referrals", "#D97706", [
+        ("Clinical Assessment",),
+        ("Gait Normal / Abnormal", f"{asmt.get('gait_normal', 0)} / {asmt.get('gait_abnormal', 0)}"),
+        ("Other Systems Normal / Abnormal", f"{asmt.get('other_systems_normal', 0)} / {asmt.get('other_systems_abnormal', 0)}"),
+        ("Pallor Positive", pal.get("pallor_positive", 0)),
+        ("Specialist Referrals",),
+        *[(f"Referral: {k}", v) for k, v in refs.items()],
+    ])
+
+    wb.close()
+    output.seek(0)
+    return output.getvalue()
