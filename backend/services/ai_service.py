@@ -850,6 +850,36 @@ def should_escalate_record(
     return False, ""
 
 
+def _calculate_age_from_dob(dob_val: Any, exam_date_val: Any = None) -> Optional[int]:
+    """Compute completed age in years from DOB (and optional exam date, defaulting to today)."""
+    from datetime import date, datetime as _dt
+    if not dob_val:
+        return None
+    s = str(dob_val).strip()
+    if not s:
+        return None
+
+    def _parse_date(raw: Any) -> Optional[date]:
+        if not raw:
+            return None
+        txt = str(raw).strip().replace(".", "/").replace("-", "/")
+        for fmt in ("%d/%m/%Y", "%Y/%m/%d", "%m/%d/%Y", "%d/%m/%y"):
+            try:
+                return _dt.strptime(txt, fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    dob_dt = _parse_date(s)
+    if not dob_dt:
+        return None
+    ref_dt = _parse_date(exam_date_val) or date.today()
+    years = ref_dt.year - dob_dt.year - ((ref_dt.month, ref_dt.day) < (dob_dt.month, dob_dt.day))
+    if 0 <= years <= 120:
+        return years
+    return None
+
+
 def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
     """Normalize extracted fields and preserve backward compatibility with existing DB columns."""
     if isinstance(raw_payload, str):
@@ -989,6 +1019,16 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
         "consent_first_aid": _format_meta_field(p_info_raw.get("consent_first_aid") or fields.get("consent_first_aid"), 1),
         "signature_present": _format_meta_field(p_info_raw.get("signature_present") or fields.get("signature_present") or fields.get("parent_signature"), 1),
     }
+
+    if not personal_information["age"].get("value") and personal_information["dob"].get("value"):
+        exam_ref = (health_raw.get("examination_date") if isinstance(health_raw, dict) else None) or fields.get("exam_date")
+        if isinstance(exam_ref, list) and exam_ref:
+            exam_ref = exam_ref[0]
+        elif isinstance(exam_ref, dict):
+            exam_ref = exam_ref.get("value")
+        calc_age = _calculate_age_from_dob(personal_information["dob"]["value"], exam_ref)
+        if calc_age is not None:
+            personal_information["age"] = _format_meta_field([str(calc_age), 0.95], 1)
 
     def _fval(*keys: str) -> Optional[List[Any]]:
         for k in keys:

@@ -4041,6 +4041,18 @@ export function renderStaticReview(record) {
   if ($('rev-blood-group')) $('rev-blood-group').value = getVal(p_info, 'blood_group', record.blood_group || '');
   if ($('rev-dob')) $('rev-dob').value = getVal(p_info, 'dob', record.dob || '');
   if ($('rev-exam-date')) $('rev-exam-date').value = getVal(h_asmt, 'exam_date', getVal(h_asmt, 'examination_date', record.exam_date || record.examination_date || ''));
+  if ($('rev-age')) {
+    delete $('rev-age').dataset.autoCalculated;
+    if (!$('rev-age').value.trim() && $('rev-dob') && $('rev-dob').value.trim()) {
+      const refDateStr = ($('rev-exam-date') && $('rev-exam-date').value.trim()) || new Date().toLocaleDateString('en-GB');
+      const ageRes = calculateCompletedAge($('rev-dob').value.trim(), refDateStr);
+      if (ageRes && ageRes.age !== null) {
+        $('rev-age').value = String(ageRes.age);
+        $('rev-age').dataset.autoCalculated = '1';
+        if ($('rev-age-unknown-banner')) $('rev-age-unknown-banner').style.display = 'none';
+      }
+    }
+  }
   if ($('rev-doc-id')) $('rev-doc-id').value = getVal(p_info, 'doc_id', record.moc_doc_id || '');
   if ($('rev-adm-id')) $('rev-adm-id').value = getVal(p_info, 'admission_id', record.admission_id || '');
   const resolveClassSecVal = () => {
@@ -5116,10 +5128,20 @@ export function updateReviewClinicalAlerts(record) {
   const isDateLowConfidence = (rec.uncertain_fields || []).some(k => ['dob', 'date_of_birth', 'exam_date', 'examination_date'].includes(k));
 
   let calcAgeVal = null;
-  if (parsedDob.date && parsedExam.date) {
-    const ageRes = calculateCompletedAge(rawDob, rawExamDate);
+  if (parsedDob.date) {
+    const refDateForAge = parsedExam.date ? rawExamDate : new Date().toLocaleDateString('en-GB');
+    const ageRes = calculateCompletedAge(rawDob, refDateForAge);
     if (ageRes.age !== null) {
       calcAgeVal = ageRes.age;
+    }
+  }
+  if ($('rev-age')) {
+    if (document.activeElement === $('rev-age')) {
+      delete $('rev-age').dataset.autoCalculated;
+    } else if (calcAgeVal !== null && (!rawAge || $('rev-age').dataset.autoCalculated === '1')) {
+      $('rev-age').value = String(calcAgeVal);
+      $('rev-age').dataset.autoCalculated = '1';
+      if ($('rev-age-unknown-banner')) $('rev-age-unknown-banner').style.display = 'none';
     }
   }
 
