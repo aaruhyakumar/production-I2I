@@ -578,13 +578,25 @@ class SupabaseService:
             except (ValueError, TypeError):
                 logger.warning("create_camp: created_by '%s' is not a valid UUID; omitting FK", created_by)
 
+        if camp_code and str(camp_code).strip():
+            payload["camp_code"] = str(camp_code).strip().upper()
+
         try:
             res = self._session.post(
                 f"{self.url}/rest/v1/camps",
                 headers=self._headers(),
                 json=payload,
-                timeout=5
+                timeout=6
             )
+            if res.status_code == 400 and "camp_code" in payload and "camp_code" in (res.text or ""):
+                # Fallback if Supabase camps table has not yet added camp_code column
+                payload.pop("camp_code", None)
+                res = self._session.post(
+                    f"{self.url}/rest/v1/camps",
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=6
+                )
             res.raise_for_status()
             self._record_success()
             return self.get_camp_by_id(actual_camp_id) or payload
@@ -2048,6 +2060,98 @@ class SupabaseService:
         except Exception as e:
             logger.debug("Supabase ensure_community_membership error: %s", e)
             return False
+
+    def ensure_user_and_community(
+        self,
+        user_id: str,
+        email: str,
+        full_name: str,
+        specialization: str = "Community Administrator"
+    ) -> Optional[Dict[str, Any]]:
+        """Ensure a verified Supabase user has public.users + an active community + membership."""
+        if not self.is_available() or not _is_uuid(user_id):
+            return None
+        import secrets
+        import uuid as _uuid
+
+        clean_email = (email or "").strip().lower()
+        clean_name = (full_name or "").strip() or (clean_email.split("@")[0].title() if "@" in clean_email else "Admin")
+
+        # 1. Ensure public.users & user_profiles exist so RPC never fails with CREATOR_NOT_FOUND
+        try:
+            self.sync_user_profile(
+                user_id=user_id,
+                email=clean_email,
+                full_name=clean_name,
+                account_type="doctor",
+                specialization=specialization
+            )
+        except Exception as sync_err:
+            logger.warning("ensure_user_and_community sync_user_profile notice: %s", sync_err)
+
+        # 2. Check if an active membership already exists now
+        existing_mems = self.get_user_community_memberships(user_id, active_only=True)
+        if existing_mems:
+            m = existing_mems[0]
+            return {
+                "id": m["community_id"],
+                "name": m.get("community_name") or f"{clean_name}'s Clinic",
+                "code": m.get("community_code") or "",
+                "role": m.get("role_id") or "community_admin",
+                "status": "active"
+            }
+
+        # 3. Try canonical RPC first
+        code = f"COMM-{secrets.token_hex(3).upper()}"
+        comm_name = f"{clean_name}'s Clinic"
+        prov = self.create_community_atomic(
+            name=comm_name,
+            code=code,
+            creator_id=user_id,
+            creator_name=clean_name,
+            creator_email=clean_email,
+            user_role="doctor",
+            email_verified=True
+        )
+        if prov and prov.get("success") and prov.get("community"):
+            return prov["community"]
+
+        # 4. Direct REST fallback so real Supabase admins never fall back to comm_default
+        try:
+            comm_id = str(_uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
+            slug = f"clinic-{comm_id[:8]}"
+            comm_payload = {
+                "id": comm_id,
+                "name": comm_name,
+                "code": code,
+                "slug": slug,
+                "creator_id": user_id,
+                "creator_name": clean_name,
+                "creator_email": clean_email,
+                "is_active": True,
+                "created_at": now,
+                "updated_at": now
+            }
+            r_comm = self._session.post(
+                f"{self.url}/rest/v1/communities",
+                headers=self._headers(),
+                json=comm_payload,
+                timeout=6
+            )
+            if r_comm.status_code in (200, 201):
+                self.ensure_community_membership(comm_id, user_id, role_id="community_admin", status="active")
+                self.invalidate_membership_cache(user_id)
+                return {
+                    "id": comm_id,
+                    "name": comm_name,
+                    "code": code,
+                    "role": "community_admin",
+                    "status": "active"
+                }
+        except Exception as direct_err:
+            logger.warning("Direct community fallback failed for %s: %s", user_id, direct_err)
+        return None
 
     def get_user_profile(self, user_id: str) -> Optional[Dict[str, Any]]:
         """Fetch public.users profile for a given user ID."""

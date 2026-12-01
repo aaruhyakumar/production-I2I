@@ -1549,25 +1549,22 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             db_path=db_path
         )
 
-        # 2. Asynchronous Sync: Sync camp to Supabase in a background thread
+        # 2. Synchronous Cloud Sync: Ensure camp exists in Supabase before returning 201
         if is_supabase_enabled() and is_valid_uuid(community_id):
-            def _bg_create_camp(c_uuid, c_code):
-                try:
-                    supabase_service.create_camp(
-                        name=name,
-                        expected_records=expected,
-                        date_str=date_str,
-                        location=location,
-                        target_group=target_group,
-                        community_id=community_id,
-                        created_by=created_by_uuid,
-                        camp_id=c_uuid,
-                        camp_code=c_code
-                    )
-                except Exception as s_err:
-                    logger.warning("Background Supabase camp creation notice: %s", s_err)
-
-            threading.Thread(target=_bg_create_camp, args=(camp_uuid, camp_code), daemon=True).start()
+            try:
+                supabase_service.create_camp(
+                    name=name,
+                    expected_records=expected,
+                    date_str=date_str,
+                    location=location,
+                    target_group=target_group,
+                    community_id=community_id,
+                    created_by=created_by_uuid,
+                    camp_id=camp_uuid,
+                    camp_code=camp_code
+                )
+            except Exception as s_err:
+                logger.warning("Supabase camp creation notice: %s", s_err)
 
         return jsonify(camp), 201
 
@@ -2406,25 +2403,42 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 req_id, sqlite_persistence_ms
             )
 
-            # 2. Asynchronous Sync: Sync to Supabase in background thread without blocking the user
+            # 2. Synchronous Cloud Sync (auto-heals missing parent camp in Supabase first)
             if is_supabase_enabled():
-                def _bg_sync_create(rec_data):
-                    t_sync_start = time.monotonic()
-                    try:
-                        supabase_service.insert_record(rec_data)
-                        supabase_sync_ms = round((time.monotonic() - t_sync_start) * 1000, 2)
-                        logger.info(
-                            "[LATENCY_STAGE] request_id=%s stage=supabase_sync duration_ms=%.2f mode=async_background status=success",
-                            req_id, supabase_sync_ms
-                        )
-                    except Exception as s_err:
-                        supabase_sync_ms = round((time.monotonic() - t_sync_start) * 1000, 2)
-                        logger.warning(
-                            "[LATENCY_STAGE] request_id=%s stage=supabase_sync duration_ms=%.2f mode=async_background status=warning error=%s",
-                            req_id, supabase_sync_ms, s_err
-                        )
-
-                threading.Thread(target=_bg_sync_create, args=(dict(payload),), daemon=True).start()
+                t_sync_start = time.monotonic()
+                try:
+                    rec_data = dict(payload)
+                    cid_chk = rec_data.get("camp_id")
+                    comm_chk = rec_data.get("community_id")
+                    if cid_chk and cid_chk != "camp_default" and is_valid_uuid(comm_chk) and not supabase_service.get_camp_by_id(cid_chk):
+                        if existing_camp:
+                            try:
+                                supabase_service.create_camp(
+                                    name=existing_camp.get("name") or "Health Screening Camp",
+                                    expected_records=int(existing_camp.get("expected_records") or 100),
+                                    date_str=existing_camp.get("date_str") or "Today",
+                                    location=existing_camp.get("location") or "Chennai Health Camp",
+                                    target_group=existing_camp.get("target_group") or "paediatric",
+                                    community_id=comm_chk,
+                                    camp_id=cid_chk,
+                                    camp_code=existing_camp.get("camp_code")
+                                )
+                            except Exception as heal_err:
+                                logger.warning("Auto-heal Supabase camp %s notice: %s", cid_chk, heal_err)
+                    supabase_service.insert_record(rec_data)
+                    supabase_sync_ms = round((time.monotonic() - t_sync_start) * 1000, 2)
+                    created["supabase_synced"] = True
+                    logger.info(
+                        "[LATENCY_STAGE] request_id=%s stage=supabase_sync duration_ms=%.2f mode=sync status=success",
+                        req_id, supabase_sync_ms
+                    )
+                except Exception as s_err:
+                    supabase_sync_ms = round((time.monotonic() - t_sync_start) * 1000, 2)
+                    created["supabase_synced"] = False
+                    logger.warning(
+                        "[LATENCY_STAGE] request_id=%s stage=supabase_sync duration_ms=%.2f mode=sync status=warning error=%s",
+                        req_id, supabase_sync_ms, s_err
+                    )
 
             return jsonify(created), 201
         except ValueError as e:
@@ -5131,7 +5145,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         if not comm and active_role == "community_admin" and is_supabase_enabled():
             try:
-                import secrets
                 doc_label = (user_meta.get("full_name") or "").strip()
                 try:
                     uuid.UUID(doc_label)
@@ -5140,17 +5153,25 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     pass
                 if not doc_label:
                     doc_label = email.split("@")[0].title() if email and "@" in email else "My"
-                prov = supabase_service.create_community_atomic(
-                    name=f"{doc_label}'s Clinic",
-                    code=f"COMM-{secrets.token_hex(3).upper()}",
-                    creator_id=str(user_id),
-                    creator_name=doc_label,
-                    creator_email=email,
-                    user_role="doctor",
-                    email_verified=bool(user_data.get("email_confirmed_at") or user_data.get("confirmed_at") or True)
+                prov_comm = supabase_service.ensure_user_and_community(
+                    user_id=str(user_id),
+                    email=email,
+                    full_name=doc_label,
+                    specialization="Community Administrator"
                 )
-                if prov and prov.get("success") and prov.get("community"):
-                    comm = prov["community"]
+                if prov_comm and prov_comm.get("id"):
+                    comm = prov_comm
+                    memberships = supabase_service.get_user_community_memberships(user_id) or memberships
+                    try:
+                        with database.get_db_connection(db_path) as conn_c:
+                            now_c = datetime.now(timezone.utc).isoformat()
+                            conn_c.execute(
+                                "INSERT OR IGNORE INTO communities (id, name, code, creator_email, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
+                                (comm["id"], comm.get("name") or f"{doc_label}'s Clinic", comm.get("code") or f"COMM-{str(comm['id'])[:6].upper()}", email, now_c, now_c)
+                            )
+                            conn_c.commit()
+                    except Exception:
+                        pass
             except Exception as prov_err:
                 logger.warning("Auto-provision admin workspace skipped: %s", prov_err)
 
