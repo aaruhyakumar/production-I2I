@@ -5184,7 +5184,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             except Exception as jc_err:
                 logger.debug("Auto-join pending camp code '%s' skipped: %s", pending_camp_code, jc_err)
 
-        if not comm and active_role == "community_admin" and is_supabase_enabled():
+        if (not comm or not memberships) and active_role == "community_admin" and is_supabase_enabled():
             try:
                 doc_label = (user_meta.get("full_name") or "").strip()
                 try:
