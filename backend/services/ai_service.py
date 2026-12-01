@@ -145,6 +145,8 @@ Rules:
   * If unreadable, scribbled, or ambiguous, return [null, <0.5] — never guess 0. Only explicit 0 or 0° represents zero.
 - Mobile numbers:
   * Read across all 10 digit boxes into one contiguous number string (e.g. '9884783689').
+- Email ID (`email`):
+  * Look to the right of `Blood Group` on the `Email Id:` line (above `Mobile:`). Transcribe whatever email text is written verbatim (even if the domain or suffix is incomplete or unusual, e.g. 'Dhanyasree.n@2015' or 'name@gmail.com') — never discard handwritten email text.
 - Common camp shorthand to recognize:
   * 'NAD' (No Abnormality Detected), 'WNL' (Within Normal Limits), 'DNS' (Deviated Nasal Septum), 'CSOM' (Chronic Suppurative Otitis Media), 'AOM' (Acute Otitis Media), 'TM intact/dull/retracted', 'Caries irt [tooth#]' (irt = in relation to), 'Pediculosis' (Head lice), 'Pityriasis alba', 'C/O' (Complains of), 'H/O' (History of), 'Ref' (Referred), 'Adv' (Advised).
   * Do not invent diagnoses or extrapolate advice not present on paper.
