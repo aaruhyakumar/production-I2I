@@ -307,7 +307,7 @@ def _extract_unverified_payload(token: str) -> Dict[str, Any]:
         raise jwt.InvalidTokenError(f"Invalid payload encoding: {e}")
 
 
-def decode_access_token(token: str, verify_exp: bool = False) -> Dict[str, Any]:
+def decode_access_token(token: str, verify_exp: bool = True) -> Dict[str, Any]:
     """Decode and validate a Supabase-issued JWT access token.
     
     CRITICAL SECURITY ENFORCEMENT:
@@ -354,7 +354,7 @@ def safe_decode_token(token: str) -> Tuple[Optional[Dict[str, Any]], Optional[st
     if not token:
         return None, "Missing token"
     try:
-        raw_payload = decode_access_token(token)
+        raw_payload = decode_access_token(token, verify_exp=True)
         claims = extract_claims(raw_payload)
         return claims, None
     except jwt.ExpiredSignatureError:
