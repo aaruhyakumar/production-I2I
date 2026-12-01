@@ -4273,8 +4273,8 @@ export function renderStaticReview(record) {
   const currentRole = getCurrentUserRole();
   const isFieldWorker = currentRole === 'worker';
   const identityInputs = new Set([
-    'rev-name', 'rev-age', 'rev-gender', 'rev-dob', 'rev-blood', 'rev-exam-date', 'rev-mobile',
-    'rev-address', 'rev-id-num', 'rev-adm-id', 'rev-institution', 'rev-school', 'rev-parent-name',
+    'rev-name', 'rev-age', 'rev-gender', 'rev-dob', 'rev-blood', 'rev-blood-group', 'rev-exam-date', 'rev-mobile',
+    'rev-email', 'rev-address', 'rev-id-num', 'rev-adm-id', 'rev-institution', 'rev-school', 'rev-parent-name',
     'rev-class', 'rev-section', 'rev-class-and-section', 'rev-roll'
   ]);
 
