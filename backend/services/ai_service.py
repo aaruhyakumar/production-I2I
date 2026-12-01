@@ -978,6 +978,7 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
         "dob": _format_meta_field(p_info_raw.get("dob") or fields.get("dob"), 1),
         "age": _format_meta_field(p_info_raw.get("age") or fields.get("age"), 1),
         "mobile_number": _format_meta_field(p_info_raw.get("mobile_number") or fields.get("mobile_number") or fields.get("mobile"), 1),
+        "email": _format_meta_field(p_info_raw.get("email") or fields.get("email") or fields.get("parent_email"), 1),
         "marital_status": _format_meta_field(p_info_raw.get("marital_status") or fields.get("marital_status"), 1),
         "parent_spouse_name": _format_meta_field(p_info_raw.get("parent_spouse_name") or fields.get("parent_name") or fields.get("parent_or_spouse"), 1),
         "number_of_children": _format_meta_field(p_info_raw.get("number_of_children") or fields.get("children"), 1),

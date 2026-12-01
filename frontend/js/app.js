@@ -4064,9 +4064,9 @@ export function renderStaticReview(record) {
   };
   if ($('rev-class-and-section')) $('rev-class-and-section').value = resolveClassSecVal();
   if ($('rev-school')) $('rev-school').value = getVal(p_info, 'school_college_name', record.school_name || '');
-  if ($('rev-parent-name')) $('rev-parent-name').value = getVal(p_info, 'parent_or_spouse', record.parent_guardian_name || '');
+  if ($('rev-parent-name')) $('rev-parent-name').value = getVal(p_info, 'parent_spouse_name', getVal(p_info, 'parent_name', getVal(p_info, 'parent_or_spouse', record.parent_guardian_name || record.parent_spouse_name || '')));
   if ($('rev-mobile')) $('rev-mobile').value = getVal(p_info, 'mobile_number', record.mobile_number || '');
-  if ($('rev-email')) $('rev-email').value = getVal(p_info, 'email', record.email || '');
+  if ($('rev-email')) $('rev-email').value = getVal(p_info, 'email', getVal(p_info, 'parent_email', record.email || record.parent_email || ''));
   if ($('rev-address')) $('rev-address').value = getVal(p_info, 'address', record.address || '');
 
   // Tab 2: Vitals & ATR
