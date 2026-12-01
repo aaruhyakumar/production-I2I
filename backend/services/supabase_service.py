@@ -2040,7 +2040,7 @@ class SupabaseService:
 
         try:
             filter_query = "&status=eq.active" if active_only else ""
-            url = f"{self.url}/rest/v1/community_memberships?user_id=eq.{user_id}{filter_query}&select=id,community_id,role_id,status,joined_at,communities(id,name,code,is_active)"
+            url = f"{self.url}/rest/v1/community_memberships?user_id=eq.{user_id}{filter_query}&select=id,community_id,role_id,status,joined_at,communities(id,name,code)"
             res = self._session.get(url, headers=self._headers(), timeout=5)
             if res.status_code == 200:
                 rows = res.json()
