@@ -566,11 +566,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                             communities.add(cid)
                 if communities:
                     return communities
-                if is_strict_prod:
+                if is_strict_prod or is_valid_uuid(user_id):
                     return set()
             except Exception as e:
                 logger.error("Supabase membership query error: %s", e)
-                if is_strict_prod:
+                if is_strict_prod or is_valid_uuid(user_id):
                     return set()
 
         # 2. Check token claims (cryptographically signed by JWT secret)
@@ -1342,10 +1342,19 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 sup_camps = [c for c in agg.get("camps", []) if get_resource_community(c) in caller_comms]
                 merged_camps = {c["id"]: c for c in sup_camps if c.get("id")}
                 for lc in local_camps:
-                    if lc.get("id"):
-                        if lc["id"] in merged_camps and not lc.get("camp_code") and merged_camps[lc["id"]].get("camp_code"):
-                            lc["camp_code"] = merged_camps[lc["id"]]["camp_code"]
-                        merged_camps[lc["id"]] = lc
+                    lcid = lc.get("id")
+                    if not lcid:
+                        continue
+                    if lcid in merged_camps:
+                        sup_c = merged_camps[lcid]
+                        if not sup_c.get("camp_code") and lc.get("camp_code"):
+                            sup_c["camp_code"] = lc["camp_code"]
+                        if (lc.get("total_scanned") or 0) > (sup_c.get("total_scanned") or 0):
+                            if not lc.get("camp_code") and sup_c.get("camp_code"):
+                                lc["camp_code"] = sup_c["camp_code"]
+                            merged_camps[lcid] = lc
+                    else:
+                        merged_camps[lcid] = lc
                 final_camps = list(merged_camps.values())
 
                 sup_recs = [r for r in agg.get("records", []) if get_resource_community(r) in caller_comms]
@@ -1454,13 +1463,21 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 camps = supabase_service.list_camps_with_stats()
                 if camps is not None:
                     sup_filtered = [c for c in camps if get_resource_community(c) in caller_comms]
-                    # Merge local camps with Supabase camps (local wins for newly created camps & missing camp_code)
                     merged = {c["id"]: c for c in sup_filtered if c.get("id")}
                     for lc in local_filtered:
-                        if lc.get("id"):
-                            if lc["id"] in merged and not lc.get("camp_code") and merged[lc["id"]].get("camp_code"):
-                                lc["camp_code"] = merged[lc["id"]]["camp_code"]
-                            merged[lc["id"]] = lc
+                        lcid = lc.get("id")
+                        if not lcid:
+                            continue
+                        if lcid in merged:
+                            sup_c = merged[lcid]
+                            if not sup_c.get("camp_code") and lc.get("camp_code"):
+                                sup_c["camp_code"] = lc["camp_code"]
+                            if (lc.get("total_scanned") or 0) > (sup_c.get("total_scanned") or 0):
+                                if not lc.get("camp_code") and sup_c.get("camp_code"):
+                                    lc["camp_code"] = sup_c["camp_code"]
+                                merged[lcid] = lc
+                        else:
+                            merged[lcid] = lc
                     return jsonify(list(merged.values()))
             except Exception as e:
                 logger.warning("Supabase list_camps notice: %s", e)
@@ -3805,6 +3822,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     @app.route("/api/analytics", methods=["GET"])
     @app.route("/api/camps/<camp_id>/analytics", methods=["GET"])
     def camp_analytics(camp_id=None):
+        caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Tenant identity required: caller has no authorized community memberships.",
+                "code": "MISSING_TENANT_IDENTITY"
+            }), 403
         if not is_admin_request():
             return jsonify({
                 "error": "forbidden",
@@ -3812,7 +3836,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "code": "COMMUNITY_ADMIN_REQUIRED"
             }), 403
         cid = camp_id or request.args.get("camp_id")
-        caller_comms = get_caller_communities()
         if cid:
             camp = database.get_camp_by_id(cid, db_path)
             if not camp:
