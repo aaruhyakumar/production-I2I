@@ -125,42 +125,51 @@ export async function getFileBlobUrl(urlOrPath) {
   }
 }
 
-// Automatic token refresh helper (Rule 0.4)
+// Automatic token refresh helper (Rule 0.4) — deduplicated across concurrent 401s
+let _refreshInFlight = null;
+
 export async function refreshAuthSession() {
+  if (_refreshInFlight) return _refreshInFlight;
   const currentToken = localStorage.getItem('auth_token');
   const refreshToken = localStorage.getItem('refresh_token');
   if (!currentToken && !refreshToken) return null;
 
-  try {
-    const res = await fetch(`${API_BASE}/api/auth/refresh`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(currentToken ? { 'Authorization': `Bearer ${currentToken.trim()}` } : {})
-      },
-      body: JSON.stringify({ refresh_token: refreshToken || '' })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.access_token) {
-        localStorage.setItem('auth_token', data.access_token);
-        if (data.refresh_token) {
-          localStorage.setItem('refresh_token', data.refresh_token);
+  _refreshInFlight = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(currentToken ? { 'Authorization': `Bearer ${currentToken.trim()}` } : {})
+        },
+        body: JSON.stringify({ refresh_token: refreshToken || '' })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.access_token) {
+          localStorage.setItem('auth_token', data.access_token);
+          if (data.refresh_token) {
+            localStorage.setItem('refresh_token', data.refresh_token);
+          }
+          // Propagate refreshed token to active Realtime connection
+          if (typeof window !== 'undefined' && window.realtimeManager && typeof window.realtimeManager.setAuth === 'function') {
+            window.realtimeManager.setAuth(data.access_token);
+          } else if (typeof window !== 'undefined' && window.supabaseClient?.realtime?.setAuth) {
+            window.supabaseClient.realtime.setAuth(data.access_token).catch(() => {});
+          }
+          return data.access_token;
         }
-        // Propagate refreshed token to active Realtime connection
-        if (typeof window !== 'undefined' && window.realtimeManager && typeof window.realtimeManager.setAuth === 'function') {
-          window.realtimeManager.setAuth(data.access_token);
-        } else if (typeof window !== 'undefined' && window.supabaseClient?.realtime?.setAuth) {
-          window.supabaseClient.realtime.setAuth(data.access_token).catch(() => {});
-        }
-        return data.access_token;
       }
+      return null;
+    } catch (e) {
+      console.warn('Backend session refresh error:', e);
+      return null;
+    } finally {
+      _refreshInFlight = null;
     }
-    return null;
-  } catch (e) {
-    console.warn('Backend session refresh error:', e);
-    return null;
-  }
+  })();
+
+  return _refreshInFlight;
 }
 
 // Refresh token periodically (every 10 minutes)

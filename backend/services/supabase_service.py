@@ -3047,8 +3047,23 @@ class SupabaseService:
             )
 
             if user_check.status_code == 200 and user_check.json():
-                # User exists: update profile details without overwriting email_verified or created_at
                 existing_user = user_check.json()[0]
+                target_user_id = existing_user.get("id") or user_id
+                if target_user_id != user_id and _is_uuid(user_id):
+                    # If the existing public.users row belongs to a deleted Auth UUID, clean it up so the new Auth UUID can own the email.
+                    r_auth_chk = self._session.get(
+                        f"{self.url}/auth/v1/admin/users/{target_user_id}",
+                        headers=self._headers(),
+                        timeout=5
+                    )
+                    if r_auth_chk.status_code == 404:
+                        self._session.delete(f"{self.url}/rest/v1/community_memberships?user_id=eq.{target_user_id}", headers=self._headers(), timeout=5)
+                        self._session.delete(f"{self.url}/rest/v1/doctors?id=eq.{target_user_id}", headers=self._headers(), timeout=5)
+                        self._session.delete(f"{self.url}/rest/v1/users?id=eq.{target_user_id}", headers=self._headers(), timeout=5)
+                        existing_user = None
+
+            if user_check.status_code == 200 and user_check.json() and existing_user is not None:
+                # User exists: update profile details without overwriting email_verified or created_at
                 target_user_id = existing_user.get("id") or user_id
                 user_res = self._session.patch(
                     f"{self.url}/rest/v1/users?id=eq.{target_user_id}",
