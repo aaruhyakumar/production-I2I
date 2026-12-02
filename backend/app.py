@@ -289,6 +289,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if (
             database.is_postgres_mode(db_path)
             and not is_supabase_enabled()
+            and not try_recover_supabase()
             and path not in ("/api/health", "/api/status", "/api/config/quality", "/api/config/realtime")
         ):
             return jsonify({
@@ -523,6 +524,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if app.config.get("TESTING") or os.environ.get("PYTEST_CURRENT_TEST"):
             return False
         return supabase_service.is_available()
+
+    def try_recover_supabase() -> bool:
+        """Attempt active health recovery when Supabase circuit breaker tripped transiently."""
+        if "SUPABASE_ENABLED" in app.config or app.config.get("TESTING") or os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+        probe_fn = getattr(supabase_service, "try_recover", None)
+        if callable(probe_fn):
+            return bool(probe_fn())
+        return False
 
     def is_valid_uuid(val: Any) -> bool:
         """Return True if val is a valid UUID string or UUID instance."""
@@ -1246,7 +1256,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         db_status = "error"
         try:
             if database.is_postgres_mode(db_path):
-                db_status = "ok" if supabase_service.is_available() else "unavailable"
+                is_up = supabase_service.is_available() or try_recover_supabase()
+                db_status = "ok" if is_up else "unavailable"
             else:
                 with database.get_db_connection(db_path) as conn:
                     cursor = conn.cursor()
@@ -1271,6 +1282,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         stats = database.get_overall_stats(db_path)
         tables_exist = {"camps": False, "records": False}
         supabase_ready = False
+        if not is_supabase_enabled():
+            try_recover_supabase()
         if is_supabase_enabled():
             tables_exist = supabase_service.check_tables_exist()
             supabase_ready = bool(tables_exist.get("camps") and tables_exist.get("records"))

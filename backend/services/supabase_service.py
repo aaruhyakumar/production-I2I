@@ -113,32 +113,49 @@ else:
         def delete(self, *a, **k): return requests.delete(*a, **k)
         def close(self): pass
 
+def mount_idempotent_retry_adapter(session: Any, pool_connections: int = 20, pool_maxsize: int = 50) -> None:
+    """Mount thread-safe HTTP keep-alive pool with safe retries for idempotent GET/HEAD/OPTIONS only."""
+    if HTTPAdapter is None or Retry is None or not hasattr(session, "mount"):
+        return
+    retry_kwargs = dict(
+        total=2,
+        connect=2,
+        read=1,
+        status=1,
+        status_forcelist=(502, 503, 504),
+        backoff_factor=0.15,
+        raise_on_status=False,
+    )
+    if "allowed_methods" in Retry.__init__.__code__.co_varnames:
+        retry_kwargs["allowed_methods"] = frozenset(["GET", "HEAD", "OPTIONS"])
+    else:
+        retry_kwargs["method_whitelist"] = frozenset(["GET", "HEAD", "OPTIONS"])
+    adapter = HTTPAdapter(
+        pool_connections=pool_connections,
+        pool_maxsize=pool_maxsize,
+        max_retries=Retry(**retry_kwargs),
+        pool_block=False,
+    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+
 class SupabaseService:
     def __init__(self, url: Optional[str] = None, key: Optional[str] = None):
         self.url = (url or os.getenv("SUPABASE_URL", "")).rstrip("/")
         self.key = key or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "") or os.getenv("SUPABASE_KEY", "") or os.getenv("SUPABASE_ANON_KEY", "")
         self._circuit_open_until = 0.0
         self._failure_count = 0
+        self._failure_threshold = 3
+        self._recovery_probe_interval = 2.0
+        self._last_probe_at = 0.0
         self._last_error = ""
+        self._circuit_lock = threading.Lock()
 
-        # Step 2: Thread-safe connection pooling with HTTP Keep-Alive
+        # Thread-safe connection pooling with safe retries ONLY for idempotent GET/HEAD/OPTIONS
+        # so stale idle HTTP keep-alive sockets or transient 502/503/504 never trip the breaker.
         self._session = _PooledSupabaseSession()
-        if HTTPAdapter is not None and Retry is not None and hasattr(self._session, "mount"):
-            no_retry = Retry(
-                total=0,
-                connect=0,
-                read=0,
-                status=0,
-                raise_on_status=False
-            )
-            adapter = HTTPAdapter(
-                pool_connections=20,
-                pool_maxsize=50,
-                max_retries=no_retry,
-                pool_block=False
-            )
-            self._session.mount("https://", adapter)
-            self._session.mount("http://", adapter)
+        mount_idempotent_retry_adapter(self._session, pool_connections=20, pool_maxsize=50)
 
         # Step 3: Bounded in-memory table-existence cache
         self._table_cache: Optional[Dict[str, bool]] = None
@@ -194,18 +211,20 @@ class SupabaseService:
         """Check if Supabase is configured and circuit breaker is closed (healthy)."""
         if not self.is_configured():
             return False
-        if time.time() < self._circuit_open_until:
-            return False
+        with self._circuit_lock:
+            if time.time() < self._circuit_open_until:
+                return False
         return True
 
     def _record_success(self):
         """Reset circuit breaker counters upon a successful network call."""
-        self._failure_count = 0
-        self._circuit_open_until = 0.0
-        self._last_error = ""
+        with self._circuit_lock:
+            self._failure_count = 0
+            self._circuit_open_until = 0.0
+            self._last_error = ""
 
-    def _record_failure(self, error: Exception, cooldown: float = 15.0):
-        """Record network/5xx failure and trip circuit breaker to prevent lagging requests.
+    def _record_failure(self, error: Exception, cooldown: float = 10.0):
+        """Record network/5xx failure and trip circuit breaker only after consecutive failures.
 
         Do NOT trip the global circuit breaker on 4xx client/schema errors (e.g. 400/404),
         because a single malformed query must never disable Supabase for all users.
@@ -214,24 +233,65 @@ class SupabaseService:
         resp = getattr(error, "response", None)
         status_code = getattr(resp, "status_code", None)
         if status_code is not None and 400 <= int(status_code) < 500:
-            self._last_error = err_msg
+            with self._circuit_lock:
+                self._last_error = err_msg
             logger.warning("Supabase 4xx query notice (%s): %s", status_code, err_msg)
             return
 
-        self._failure_count += 1
-        self._last_error = err_msg
-        is_dns_or_conn = any(term in err_msg for term in (
-            "NameResolutionError", "Failed to resolve", "ConnectionRefused", "Max retries exceeded", "ConnectionError"
-        ))
-        trip_duration = 45.0 if is_dns_or_conn else cooldown
-        self._circuit_open_until = time.time() + trip_duration
-        if self._failure_count <= 2:
+        with self._circuit_lock:
+            self._failure_count += 1
+            self._last_error = err_msg
+            failures = self._failure_count
+            if failures < self._failure_threshold:
+                trip_duration = 0.0
+            else:
+                is_dns_or_conn = any(term in err_msg for term in (
+                    "NameResolutionError", "Failed to resolve", "ConnectionRefused", "Max retries exceeded", "ConnectionError"
+                ))
+                raw_cd = 20.0 if is_dns_or_conn else float(cooldown)
+                trip_duration = min(30.0, max(5.0, raw_cd))
+                self._circuit_open_until = time.time() + trip_duration
+                self._last_probe_at = time.monotonic()
+
+        if trip_duration <= 0.0:
             logger.warning(
-                "Supabase is unreachable (%s). Circuit breaker OPEN for %ds; falling back seamlessly to local SQLite.",
-                error, int(trip_duration)
+                "Supabase transient error (%d/%d before circuit break): %s",
+                failures, self._failure_threshold, error
+            )
+        elif failures <= self._failure_threshold + 1:
+            logger.warning(
+                "Supabase is unreachable (%s). Circuit breaker OPEN for %ds; auto-probing recovery every %ds.",
+                error, int(trip_duration), int(self._recovery_probe_interval)
             )
         else:
             logger.debug("Supabase circuit breaker open: %s", error)
+
+    def try_recover(self, timeout: float = 4.0) -> bool:
+        """Rate-limited active health probe to close an open circuit breaker early once Supabase recovers."""
+        if not self.is_configured():
+            return False
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._circuit_lock:
+            if now_wall >= self._circuit_open_until:
+                return True
+            if (now_mono - self._last_probe_at) < self._recovery_probe_interval:
+                return False
+            self._last_probe_at = now_mono
+
+        try:
+            probe_res = self._session.get(
+                f"{self.url}/rest/v1/",
+                headers={"apikey": self.key, "Authorization": f"Bearer {self.key}"},
+                timeout=(2.5, float(timeout)),
+            )
+            if probe_res.status_code < 500:
+                self._record_success()
+                logger.info("Supabase health probe succeeded; circuit breaker closed early.")
+                return True
+        except Exception as probe_err:
+            logger.debug("Supabase recovery probe still failing: %s", probe_err)
+        return False
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -270,7 +330,7 @@ class SupabaseService:
             headers = self._headers()
 
             def _probe(table_name: str) -> bool:
-                r = self._session.get(f"{self.url}/rest/v1/{table_name}?limit=1", headers=headers, timeout=3)
+                r = self._session.get(f"{self.url}/rest/v1/{table_name}?limit=1", headers=headers, timeout=(3.0, 6.0))
                 return r.status_code == 200
 
             try:
@@ -314,7 +374,7 @@ class SupabaseService:
             url = f"{self.url}/rest/v1/camps?select=*&order=created_at.desc"
             if community_id:
                 url += f"&community_id=eq.{community_id}"
-            r = self._session.get(url, headers=self._headers(), timeout=5)
+            r = self._session.get(url, headers=self._headers(), timeout=8)
             r.raise_for_status()
             camps = [
                 c for c in r.json()
@@ -336,7 +396,7 @@ class SupabaseService:
                 rec_url += f"&community_id=eq.{community_id}"
             elif camp_ids and len(camp_ids) <= 100:
                 rec_url += f"&camp_id=in.({','.join(camp_ids)})"
-            rec_res = self._session.get(rec_url, headers=self._headers(), timeout=5)
+            rec_res = self._session.get(rec_url, headers=self._headers(), timeout=8)
             rec_res.raise_for_status()
             self._record_success()
             records = rec_res.json() or []
@@ -453,17 +513,18 @@ class SupabaseService:
             res = self._session.get(
                 f"{self.url}/rest/v1/camps?id=eq.{sup_camp_id}&select=*&limit=1",
                 headers=self._headers(),
-                timeout=5
+                timeout=8
             )
             res.raise_for_status()
             rows = res.json()
+            self._record_success()
             if not rows:
                 return None
             c = rows[0]
             rec_res = self._session.get(
                 f"{self.url}/rest/v1/records?camp_id=eq.{sup_camp_id}&select=id,status",
                 headers=self._headers(),
-                timeout=5
+                timeout=8
             )
             scanned = 0
             to_check = 0
@@ -511,7 +572,7 @@ class SupabaseService:
             res = self._session.get(
                 f"{self.url}/rest/v1/camps?camp_code=eq.{clean_code}&select=id&limit=1",
                 headers=self._headers(),
-                timeout=5
+                timeout=8
             )
             if res.status_code == 400:
                 # camps.camp_code column is optional in some Supabase schemas
@@ -804,7 +865,7 @@ class SupabaseService:
             res = self._session.get(
                 f"{self.url}/rest/v1/records?{qs}",
                 headers=self._headers(),
-                timeout=5
+                timeout=8
             )
             res.raise_for_status()
             self._record_success()
@@ -2076,8 +2137,9 @@ class SupabaseService:
         try:
             filter_query = "&status=eq.active" if active_only else ""
             url = f"{self.url}/rest/v1/community_memberships?user_id=eq.{user_id}{filter_query}&select=id,community_id,role_id,status,joined_at,communities(id,name,code)"
-            res = self._session.get(url, headers=self._headers(), timeout=5)
+            res = self._session.get(url, headers=self._headers(), timeout=8)
             if res.status_code == 200:
+                self._record_success()
                 rows = res.json()
                 results = []
                 for r in rows:

@@ -18,6 +18,10 @@ import urllib.parse
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone
 import requests
+try:
+    from backend.services.supabase_service import mount_idempotent_retry_adapter
+except ImportError:
+    from services.supabase_service import mount_idempotent_retry_adapter
 
 try:
     import psycopg2
@@ -267,6 +271,7 @@ class PostgresService:
         self.db_url = db_url or os.getenv("DATABASE_URL", "")
         
         self._session = requests.Session()
+        mount_idempotent_retry_adapter(self._session, pool_connections=20, pool_maxsize=50)
         self._pg_pool = None
         
         if self.db_url and PSYCOPG2_AVAILABLE:
@@ -565,7 +570,7 @@ class PostgresService:
             r = self._session.get(
                 f"{url}/rest/v1/",
                 headers={"apikey": key, "Authorization": f"Bearer {key}"},
-                timeout=5
+                timeout=(3.0, 8.0)
             )
             if r.status_code != 200:
                 raise RuntimeError(

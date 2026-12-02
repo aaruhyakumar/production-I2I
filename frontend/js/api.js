@@ -72,7 +72,12 @@ async function request(path, options = {}) {
           }
         }
       }
+      const method = String(opts.method || 'GET').toUpperCase();
       if (res.status === 503 && data && data.code === 'SUPABASE_UNAVAILABLE') {
+        if (method === 'GET' && !opts._sbRetried) {
+          await new Promise((r) => setTimeout(r, 450));
+          return request(path, { ...options, _sbRetried: true });
+        }
         if (window.app && typeof window.app.toast === 'function') {
           window.app.toast(data.error || 'Supabase Cloud is currently unavailable.', true);
         }

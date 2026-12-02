@@ -248,3 +248,102 @@ def test_admin_billing_returns_ai_cost_and_token_breakdown(monkeypatch):
     body = r_bill.get_json()
     assert body["per_scan"]["cost_inr"] == summary["per_scan"]["cost_inr"]
     assert len(body["where_tokens_go"]) == 5
+
+
+def test_supabase_circuit_breaker_resists_transient_glitches_and_self_heals(monkeypatch):
+    """Single/double transient errors do not lock out Supabase; 3 failures open breaker and try_recover heals it."""
+    import time
+    import requests as req_mod
+    from unittest.mock import MagicMock
+    from backend.services.supabase_service import SupabaseService
+    from backend.services.postgres_service import PostgresService
+
+    svc = SupabaseService(url="https://example.supabase.co", key="service_role_key")
+    assert svc.is_available() is True
+
+    # Verify idempotent GET/HEAD/OPTIONS retry adapter is mounted cleanly without retrying POSTs
+    for s_obj in (svc._session, PostgresService(url="https://example.supabase.co", key="k")._session):
+        adapter = s_obj.get_adapter("https://example.supabase.co/rest/v1/")
+        assert adapter.max_retries.total == 2
+        assert "GET" in adapter.max_retries.allowed_methods
+        assert "POST" not in adapter.max_retries.allowed_methods
+
+    # 4xx client errors never increment failures or open circuit breaker
+    resp_400 = MagicMock(status_code=400)
+    err_400 = req_mod.HTTPError("400 Bad Request", response=resp_400)
+    svc._record_failure(err_400)
+    assert svc._failure_count == 0
+    assert svc.is_available() is True
+
+    # 1st and 2nd transient errors must NOT lock out Supabase
+    svc._record_failure(req_mod.ConnectionError("Max retries exceeded (RemoteDisconnected)"))
+    assert svc._failure_count == 1
+    assert svc.is_available() is True
+
+    svc._record_failure(req_mod.ReadTimeout("Read timed out"))
+    assert svc._failure_count == 2
+    assert svc.is_available() is True
+
+    # A successful call resets consecutive failure counter
+    svc._record_success()
+    assert svc._failure_count == 0
+
+    # 3 consecutive failures open the circuit breaker cleanly
+    for _ in range(3):
+        svc._record_failure(req_mod.ConnectionError("Max retries exceeded (ConnectionError)"), cooldown=10.0)
+    assert svc.is_available() is False
+    assert svc._circuit_open_until > time.time()
+
+    # Fast-forward past probe debounce interval and verify try_recover() heals on 200
+    svc._last_probe_at = time.monotonic() - 5.0
+    svc._session.get = MagicMock(return_value=MagicMock(status_code=503))
+    assert svc.try_recover() is False
+    assert svc.is_available() is False
+
+    svc._last_probe_at = time.monotonic() - 5.0
+    svc._session.get = MagicMock(return_value=MagicMock(status_code=200))
+    assert svc.try_recover() is True
+    assert svc.is_available() is True
+    assert svc._failure_count == 0
+
+
+def test_app_probes_recovery_before_503_supabase_unavailable(monkeypatch):
+    """In non-test PG mode, enforce_auth_guard / /api/health / /api/status invoke try_recover before failing 503."""
+    from unittest.mock import MagicMock
+    from backend.services import postgres_service as pg_mod
+
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
+
+    app = app_module.create_app(database_backend="postgresql")
+    # Simulate non-test runtime temporarily so is_supabase_enabled() and try_recover_supabase() run
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    app.config["TESTING"] = False
+
+    fake_sb = MagicMock()
+    fake_sb.is_configured.return_value = True
+    fake_sb.url = "https://example.supabase.co"
+    state = {"up": False}
+    fake_sb.is_available.side_effect = lambda: state["up"]
+
+    def _recover():
+        state["up"] = True
+        return True
+
+    fake_sb.try_recover.side_effect = _recover
+    fake_sb.check_tables_exist.return_value = {"camps": True, "records": True}
+    app.config["supabase_service"] = fake_sb
+
+    client = app.test_client()
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.get_json()["database"] == "ok"
+    fake_sb.try_recover.assert_called()
+
+    # Reset down state and check enforce_auth_guard heals before 503 SUPABASE_UNAVAILABLE
+    state["up"] = False
+    r_camps = client.get("/api/camps")
+    # Reaches auth guard -> 401 MISSING_TOKEN instead of 503 SUPABASE_UNAVAILABLE!
+    assert r_camps.status_code == 401
+    assert state["up"] is True
