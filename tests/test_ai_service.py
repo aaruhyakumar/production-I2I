@@ -140,3 +140,250 @@ def test_claude_service_rejects_unparseable_output_instead_of_blank_success(mock
     assert res["success"] is False
     assert res["code"] == "EXTRACTION_PARSE_FAILED"
     assert mock_post.call_count == 2
+
+
+@patch("backend.services.unified_pipeline.requests.post")
+def test_claude_service_uses_ephemeral_prompt_cache_and_parses_cache_billing(mock_post):
+    """Prompt lives in cacheable system block and cache write (1.25x) / read (0.10x) billing is exact."""
+    import json
+    from backend.services.ai_service import PAEDIATRIC_EXTRACTION_PROMPT
+    from backend.services.unified_pipeline import build_ai_cost_summary
+
+    json_body = json.dumps({
+        "person_name": ["Aarav K", 0.96],
+        "dob": ["10/04/2014", 0.95],
+        "age": ["11", 0.94],
+        "gender": ["Male", 0.99],
+        "height": ["140", 0.95],
+        "weight": ["35", 0.95],
+        "blood_pressure": ["108/70", 0.95],
+    })
+    resp_miss = MagicMock(status_code=200)
+    resp_miss.json.return_value = {
+        "content": [{"type": "text", "text": json_body}],
+        "usage": {
+            "input_tokens": 7200,
+            "cache_creation_input_tokens": 4700,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 1300,
+        },
+    }
+    resp_hit = MagicMock(status_code=200)
+    resp_hit.json.return_value = {
+        "content": [{"type": "text", "text": json_body}],
+        "usage": {
+            "input_tokens": 7200,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 4700,
+            "output_tokens": 1300,
+        },
+    }
+    mock_post.side_effect = [resp_miss, resp_hit]
+
+    service = ClaudeService(api_key="sk-ant-valid_testing_key")
+    service.usd_inr = 97.0
+    img = _valid_test_image_bytes()
+
+    r1 = service.extract_from_images(img, "image/jpeg", img, "image/jpeg", prompt=PAEDIATRIC_EXTRACTION_PROMPT)
+    r2 = service.extract_from_images(img, "image/jpeg", img, "image/jpeg", prompt=PAEDIATRIC_EXTRACTION_PROMPT)
+
+    assert r1["success"] is True and r2["success"] is True
+
+    # Verify top-level system prompt block carries ephemeral cache_control breakpoint
+    sent_payload = mock_post.call_args_list[0].kwargs["json"]
+    assert isinstance(sent_payload.get("system"), list)
+    assert sent_payload["system"][0]["text"] == PAEDIATRIC_EXTRACTION_PROMPT
+    assert sent_payload["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+    # Exact billing math ($3/1M in, $15/1M out, INR 97/USD)
+    # Call 1 (cache write 1.25x): (7200 + 1.25*4700)*3e-6*97 + 1300*15e-6*97 = 5.6963
+    expected_miss = round(((7200 + 1.25 * 4700) * 3.0 + 1300 * 15.0) / 1_000_000.0 * 97.0, 4)
+    # Call 2 (cache read 0.10x): (7200 + 0.10*4700)*3e-6*97 + 1300*15e-6*97 = 4.1235 (~₹4.12)
+    expected_hit = round(((7200 + 0.10 * 4700) * 3.0 + 1300 * 15.0) / 1_000_000.0 * 97.0, 4)
+    assert r1["usage"]["cost_rs"] == expected_miss
+    assert r1["usage"]["cache_creation_tokens"] == 4700
+    assert r1["usage"]["cache_read_tokens"] == 0
+    assert r2["usage"]["cost_rs"] == expected_hit
+    assert r2["usage"]["cache_read_tokens"] == 4700
+    assert r2["usage"]["tokens_in_uncached"] == 7200
+    assert r2["usage"]["tokens_in"] == 11900
+
+    # Admin telemetry card reflects cached pricing rather than uncached 1.0x
+    summary = build_ai_cost_summary(
+        total_records=2,
+        usage_events=[
+            {"record_id": "r1", **r1["usage"], "calls": r1["calls"]},
+            {"record_id": "r2", **r2["usage"], "calls": r2["calls"]},
+        ],
+        usd_inr=97.0,
+    )
+    expected_avg = round((expected_miss + expected_hit) / 2.0, 2)
+    assert summary["per_scan"]["cost_inr"] == expected_avg
+    assert summary["per_scan"]["cache_read_tokens"] == 2350
+    assert summary["per_scan"]["cache_hit_savings_inr"] > 0
+    assert summary["totals"]["cost_inr"] == round(expected_miss + expected_hit, 2)
+
+
+@patch("backend.services.unified_pipeline.requests.post")
+def test_blank_omitted_keys_vs_illegible_null_confidence(mock_post):
+    """Omitted blank keys never flag uncertain/escalate, required omitted keys hit missing_fields,
+    while [null, 0.3] illegible marks DO trigger uncertain_fields and fallback escalation."""
+    import json
+
+    # Case A: Clean form with blank optional & omitted blood_pressure/age -> NO escalation, required missing_fields intact
+    omitted_payload = {
+        "person_name": ["Rohan M", 0.98],
+        "dob": ["12/05/2015", 0.96],
+        "gender": ["Male", 0.99],
+        "height": ["140", 0.95],
+        "weight": ["34", 0.95],
+        # age, blood_pressure, otoscope_right_ear, hair_d intentionally omitted
+    }
+    resp_omitted = MagicMock(status_code=200)
+    resp_omitted.json.return_value = {
+        "content": [{"type": "text", "text": json.dumps(omitted_payload)}],
+        "usage": {"input_tokens": 7000, "cache_read_input_tokens": 4700, "output_tokens": 600},
+    }
+    mock_post.return_value = resp_omitted
+
+    service = ClaudeService(
+        api_key="sk-ant-valid_testing_key",
+        model="claude-sonnet-primary",
+        fallback_model="claude-sonnet-fallback",
+    )
+    img = _valid_test_image_bytes()
+    res_omitted = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
+
+    assert res_omitted["success"] is True
+    assert len(res_omitted["calls"]) == 1  # Never escalated on omitted blanks
+    assert "otoscope_right_ear" not in res_omitted["uncertain_fields"]
+    assert "blood_pressure" not in res_omitted["uncertain_fields"]
+    assert "blood_pressure" in res_omitted["missing_fields"]
+    assert "age" in res_omitted["missing_fields"]
+
+    # Case B: Illegible blood_pressure [null, 0.3] -> MUST flag uncertain_fields and trigger escalation
+    illegible_payload = {
+        **omitted_payload,
+        "age": ["11", 0.96],
+        "blood_pressure": [None, 0.3],
+    }
+    recovered_payload = {
+        **omitted_payload,
+        "age": ["11", 0.96],
+        "blood_pressure": ["110/72", 0.92],
+    }
+    r_p1 = MagicMock(status_code=200)
+    r_p1.json.return_value = {
+        "content": [{"type": "text", "text": json.dumps(illegible_payload)}],
+        "usage": {"input_tokens": 7000, "cache_read_input_tokens": 4700, "output_tokens": 620},
+    }
+    r_fb = MagicMock(status_code=200)
+    r_fb.json.return_value = {
+        "content": [{"type": "text", "text": json.dumps(recovered_payload)}],
+        "usage": {"input_tokens": 7000, "cache_read_input_tokens": 4700, "output_tokens": 640},
+    }
+    mock_post.reset_mock()
+    mock_post.side_effect = [r_p1, r_fb]
+
+    # Check pre-escalation sanitization triggers uncertain_fields + _should_escalate on [null, 0.3]
+    from backend.services.ai_service import validate_and_sanitize_extraction
+    sanitized_p1 = validate_and_sanitize_extraction(json.dumps(illegible_payload))
+    assert "blood_pressure" in sanitized_p1["uncertain_fields"]
+    should_esc, esc_reason = service._should_escalate(sanitized_p1)
+    assert should_esc is True
+    assert "bp" in esc_reason
+
+    sanitized_dict = validate_and_sanitize_extraction(illegible_payload)
+    assert "blood_pressure" in sanitized_dict["uncertain_fields"]
+    should_esc_dict, _ = service._should_escalate(sanitized_dict)
+    assert should_esc_dict is True
+
+    res_esc = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
+    assert res_esc["success"] is True
+    assert len(res_esc["calls"]) == 2
+    assert res_esc["data"]["escalated"] is True
+    assert res_esc["data"]["blood_pressure"] == "110/72 mmHg"
+
+
+@patch("backend.services.unified_pipeline.requests.post")
+def test_single_page_retake_sends_only_changed_image_and_hits_hash_cache(mock_post, tmp_path):
+    """Exact repeat hits 24h hash cache (0 AI calls); retaking only Page 2 sends only Page 2 and preserves Page 1."""
+    import json
+    from PIL import ImageDraw
+    from backend import database
+    from backend.services.ai_service import extract as ai_extract
+
+    def _doc_img(label: str) -> bytes:
+        im = Image.new("RGB", (400, 500), color=(255, 255, 255))
+        draw = ImageDraw.Draw(im)
+        draw.text((20, 460), label, fill=(0, 0, 0))
+        b = io.BytesIO()
+        im.save(b, format="JPEG")
+        return b.getvalue()
+
+    db_file = str(tmp_path / "test_retake.db")
+    database.init_db(db_file)
+    camp = database.create_camp("School Camp", 100, target_group="paediatric", db_path=db_file)
+
+    p1_bytes = _doc_img("ASF-D&A-PCS-9.3/07/25 Paediatric")
+    p2_bytes_orig = _doc_img("ASF-D&A-PCS-9.7/07/26 Health Assessment")
+    p2_bytes_retake = _doc_img("ASF-D&A-PCS-9.7/07/26 Health Assessment Clear")
+
+    call1_json = {
+        "person_name": ["Lathika S", 0.98],
+        "dob": ["12/05/2016", 0.96],
+        "age": ["10", 0.95],
+        "gender": ["Female", 0.99],
+        "school_name": ["Maharishi Vidya Mandir", 0.96],
+        "known_allergies": ["Peanuts", 0.92],
+        "height": ["135", 0.90],
+        "weight": ["32", 0.90],
+        "blood_pressure": ["100/64", 0.88],
+    }
+    call3_page2_only_json = {
+        "height": ["136.5", 0.97],
+        "weight": ["33.0", 0.97],
+        "blood_pressure": ["104/66", 0.96],
+        "otoscope_right_ear": ["Normal", 0.95],
+    }
+    r1 = MagicMock(status_code=200)
+    r1.json.return_value = {
+        "content": [{"type": "text", "text": json.dumps(call1_json)}],
+        "usage": {"input_tokens": 7000, "cache_creation_input_tokens": 4700, "output_tokens": 900},
+    }
+    r3 = MagicMock(status_code=200)
+    r3.json.return_value = {
+        "content": [{"type": "text", "text": json.dumps(call3_page2_only_json)}],
+        "usage": {"input_tokens": 3500, "cache_read_input_tokens": 4700, "output_tokens": 420},
+    }
+    mock_post.side_effect = [r1, r3]
+
+    with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-valid_testing_key_123"}):
+        # 1. Initial 2-page extraction
+        res1 = ai_extract(p1_bytes, p2_bytes_orig, camp_id=camp["id"], record_id="rec_lat_1", db_path=db_file)
+        assert res1["success"] is True
+        assert mock_post.call_count == 1
+        blocks1 = mock_post.call_args_list[0].kwargs["json"]["messages"][0]["content"]
+        assert sum(1 for b in blocks1 if b.get("type") == "image") == 2
+
+        # 2. Identical resubmit within 24h -> 0 AI calls, 0 cost
+        res2 = ai_extract(p1_bytes, p2_bytes_orig, camp_id=camp["id"], record_id="rec_lat_1", db_path=db_file)
+        assert res2["success"] is True
+        assert res2.get("cached") is True
+        assert mock_post.call_count == 1
+        assert res2["usage"]["cost_rs"] == 0.0
+
+        # 3. Retake Page 2 ONLY (p1_bytes unchanged, p2_bytes_retake new) -> sends ONLY 1 image + preserves Page 1!
+        res3 = ai_extract(p1_bytes, p2_bytes_retake, camp_id=camp["id"], record_id="rec_lat_1", db_path=db_file)
+        assert res3["success"] is True
+        assert mock_post.call_count == 2
+        assert res3.get("single_page_retake") == 2
+        blocks3 = mock_post.call_args_list[1].kwargs["json"]["messages"][0]["content"]
+        assert sum(1 for b in blocks3 if b.get("type") == "image") == 1
+        # Page 1 preserved cleanly
+        assert res3["data"]["person_name"] == "Lathika S"
+        assert res3["normalized_fields"]["known_allergies"]["normalized_value"] == "Peanuts"
+        # Page 2 updated cleanly
+        assert res3["normalized_fields"]["height"]["normalized_value"] == "136.5"
+        assert res3["normalized_fields"]["blood_pressure"]["normalized_value"] == "104/66"
+        assert res3["normalized_fields"]["otoscope_right_ear"]["normalized_value"] == "Normal examination"

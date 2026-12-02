@@ -6431,6 +6431,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 try:
                     from backend.services.postgres_service import postgres_service
                     t_in_sum = sum(int(c.get("tokens_in") or 0) for c in calls_made)
+                    t_in_uncached_sum = sum(
+                        int(c.get("tokens_in_uncached") if c.get("tokens_in_uncached") is not None else (c.get("tokens_in") or 0))
+                        for c in calls_made
+                    )
+                    c_write_sum = sum(int(c.get("cache_creation_tokens") or 0) for c in calls_made)
+                    c_read_sum = sum(int(c.get("cache_read_tokens") or 0) for c in calls_made)
                     t_out_sum = sum(int(c.get("tokens_out") or 0) for c in calls_made)
                     t_think_sum = sum(int(c.get("tokens_think") or 0) for c in calls_made)
                     cost_rs_sum = round(sum(float(c.get("cost_rs") or 0.0) for c in calls_made), 4)
@@ -6444,6 +6450,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                             "record_id": record_id,
                             "person_name": ext_data_dict.get("person_name"),
                             "tokens_in": t_in_sum,
+                            "tokens_in_uncached": t_in_uncached_sum,
+                            "cache_creation_tokens": c_write_sum,
+                            "cache_read_tokens": c_read_sum,
                             "tokens_out": t_out_sum,
                             "tokens_think": t_think_sum,
                             "cost_rs": cost_rs_sum,
@@ -6452,6 +6461,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                                 {
                                     "success": True,
                                     "tokens_in": int(c.get("tokens_in") or 0),
+                                    "tokens_in_uncached": int(c.get("tokens_in_uncached") if c.get("tokens_in_uncached") is not None else (c.get("tokens_in") or 0)),
+                                    "cache_creation_tokens": int(c.get("cache_creation_tokens") or 0),
+                                    "cache_read_tokens": int(c.get("cache_read_tokens") or 0),
                                     "tokens_out": int(c.get("tokens_out") or 0),
                                     "tokens_think": int(c.get("tokens_think") or 0),
                                     "cost_rs": float(c.get("cost_rs") or 0.0),

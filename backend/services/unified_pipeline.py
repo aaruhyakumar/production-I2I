@@ -39,14 +39,30 @@ from .ai_service import (
     AIService,
     APPENDIX_C_PROMPT,
     SYSTEM_EXTRACTION_PROMPT,
+    parse_and_validate_schema,
     validate_and_sanitize_extraction,
     apply_server_side_flags,
     should_escalate_record,
+    PAGE1_DEMOGRAPHIC_KEYS,
+    PAGE2_EXAMINATION_KEYS,
     FLAG_CONFIDENCE,
     FLAG_CONFIDENCE_MEASURE,
     CRITICAL_MEASUREMENT_KEYS,
     MANDATORY_FIELD_KEYS
 )
+
+_PAGE2_ALL_KEYS = frozenset(PAGE2_EXAMINATION_KEYS) | frozenset({
+    "height_cm", "weight_kg", "bp", "blood_pressure_mmhg", "pulse_bpm", "rbs",
+    "random_blood_sugar_mgdl", "waist_cm", "waist_circumference_cm",
+    "examination_date", "dental", "specialist", "referral_details",
+    "nose_d", "throat_d", "skin_d", "hair_d", "ear", "ear_d",
+    "right_eye", "left_eye", "distant_va_right", "distant_va_left",
+    "distant_vision_right", "distant_vision_left",
+})
+_SHARED_LINKING_KEYS = frozenset({
+    "person_name", "full_name", "admission_id", "moc_doc_id",
+    "class_and_section", "age",
+})
 
 logger = logging.getLogger("unified_ai_pipeline")
 
@@ -424,15 +440,21 @@ class UnifiedAIPipeline(AIService):
         tokens_in: int,
         tokens_out: int,
         tokens_think: int = 0,
-        is_fallback: bool = False
+        is_fallback: bool = False,
+        cache_creation_tokens: int = 0,
+        cache_read_tokens: int = 0,
     ) -> float:
-        """Calculate total call cost in INR based on token metrics."""
+        """Calculate total call cost in INR with Anthropic prompt-cache write (1.25x) and read (0.10x) pricing."""
         cfg = PROVIDER_DEFAULTS.get(self.provider, PROVIDER_DEFAULTS["claude"])
         p_in = cfg["fallback_price_in"] if is_fallback else cfg["price_in"]
         p_out = cfg["fallback_price_out"] if is_fallback else cfg["price_out"]
 
-        effective_out = tokens_out + tokens_think
-        cost_usd = ((tokens_in * p_in) + (effective_out * p_out)) / 1_000_000.0
+        uncached_in = max(0, int(tokens_in or 0))
+        c_write = max(0, int(cache_creation_tokens or 0))
+        c_read = max(0, int(cache_read_tokens or 0))
+        effective_in = uncached_in + (1.25 * c_write) + (0.10 * c_read)
+        effective_out = max(0, int(tokens_out or 0)) + max(0, int(tokens_think or 0))
+        cost_usd = ((effective_in * p_in) + (effective_out * p_out)) / 1_000_000.0
         return round(cost_usd * self.usd_inr, 4)
 
     def _dispatch_request(
@@ -444,6 +466,7 @@ class UnifiedAIPipeline(AIService):
         is_fallback: bool = False,
         p1_mime: str = "image/jpeg",
         p2_mime: str = "image/jpeg",
+        single_page_number: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Dispatch HTTP request to the selected vision provider with retries.
 
@@ -456,34 +479,55 @@ class UnifiedAIPipeline(AIService):
         t0_mono = time.monotonic()
         timeout_count = 0
 
-        # Prepare request for Anthropic Claude Messages API
-        b64_1 = base64.b64encode(p1_bytes).decode("utf-8")
-        b64_2 = base64.b64encode(p2_bytes).decode("utf-8")
-
         endpoint_url = cfg.get("url", "https://api.anthropic.com/v1/messages")
         headers = {
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json"
         }
-        content_blocks = [
-            {
-                "type": "image",
-                "source": {"type": "base64", "media_type": p1_mime, "data": b64_1}
-            },
-            {
-                "type": "image",
-                "source": {"type": "base64", "media_type": p2_mime, "data": b64_2}
-            },
-            {
-                "type": "text",
-                "text": prompt
-            }
-        ]
+        # Place static instructions in top-level system block with ephemeral cache breakpoint
+        # so subsequent scans (and single-page retakes) reuse the 4k+ token rules at 0.10x.
+        system_block: Dict[str, Any] = {
+            "type": "text",
+            "text": prompt,
+        }
+        if len(prompt or "") >= 1500:
+            system_block["cache_control"] = {"type": "ephemeral"}
+
+        if single_page_number == 1:
+            b64_1 = base64.b64encode(p1_bytes).decode("utf-8")
+            content_blocks = [
+                {"type": "image", "source": {"type": "base64", "media_type": p1_mime, "data": b64_1}},
+                {"type": "text", "text": "Extract ONLY the visible fields and illegible marks on this single Page 1 (Intake Sheet) as compact single-line JSON following your system rules."},
+            ]
+        elif single_page_number == 2:
+            b64_2 = base64.b64encode(p2_bytes).decode("utf-8")
+            content_blocks = [
+                {"type": "image", "source": {"type": "base64", "media_type": p2_mime, "data": b64_2}},
+                {"type": "text", "text": "Extract ONLY the visible fields and illegible marks on this single Page 2 (Clinical Assessment Sheet) as compact single-line JSON following your system rules."},
+            ]
+        else:
+            b64_1 = base64.b64encode(p1_bytes).decode("utf-8")
+            b64_2 = base64.b64encode(p2_bytes).decode("utf-8")
+            content_blocks = [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": p1_mime, "data": b64_1}
+                },
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": p2_mime, "data": b64_2}
+                },
+                {
+                    "type": "text",
+                    "text": "Extract all visible fields and illegible marks from these two pages as compact single-line JSON following your system rules."
+                }
+            ]
         max_output_tokens = int(os.getenv("AI_MAX_OUTPUT_TOKENS", "4000"))
         payload = {
             "model": model,
             "max_tokens": max_output_tokens,
+            "system": [system_block],
             "messages": [{"role": "user", "content": content_blocks}]
         }
 
@@ -496,8 +540,22 @@ class UnifiedAIPipeline(AIService):
 
                 if resp.status_code == 200:
                     res_json = resp.json()
-                    raw_text, tokens_in, tokens_out, tokens_think = self._parse_provider_response(res_json)
-                    cost_rs = self.calculate_cost_rs(tokens_in, tokens_out, tokens_think, is_fallback=is_fallback)
+                    usage_info = self._parse_provider_usage(res_json)
+                    raw_text = usage_info["raw_text"]
+                    tokens_in_uncached = usage_info["tokens_in_uncached"]
+                    cache_creation_tokens = usage_info["cache_creation_tokens"]
+                    cache_read_tokens = usage_info["cache_read_tokens"]
+                    tokens_in = usage_info["tokens_in"]
+                    tokens_out = usage_info["tokens_out"]
+                    tokens_think = usage_info["tokens_think"]
+                    cost_rs = self.calculate_cost_rs(
+                        tokens_in_uncached,
+                        tokens_out,
+                        tokens_think,
+                        is_fallback=is_fallback,
+                        cache_creation_tokens=cache_creation_tokens,
+                        cache_read_tokens=cache_read_tokens,
+                    )
                     elapsed_mono_ms = round((time.monotonic() - t0_mono) * 1000, 2)
 
                     return {
@@ -505,6 +563,9 @@ class UnifiedAIPipeline(AIService):
                         "raw_text": raw_text,
                         "model": model,
                         "tokens_in": tokens_in,
+                        "tokens_in_uncached": tokens_in_uncached,
+                        "cache_creation_tokens": cache_creation_tokens,
+                        "cache_read_tokens": cache_read_tokens,
                         "tokens_out": tokens_out,
                         "tokens_think": tokens_think,
                         "seconds": round(elapsed, 2),
@@ -552,15 +613,29 @@ class UnifiedAIPipeline(AIService):
             "code": "REQUEST_FAILED"
         }
 
-    def _parse_provider_response(self, res_json: Dict[str, Any]) -> Tuple[str, int, int, int]:
-        """Extract text content and token usage from Anthropic Claude Messages response."""
+    def _parse_provider_usage(self, res_json: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract text content and full Anthropic usage (including prompt-cache write/read tokens)."""
         content_list = res_json.get("content", [])
         raw_text = "".join(c.get("text", "") for c in content_list if isinstance(c, dict) and c.get("type") == "text")
-        usage = res_json.get("usage", {})
-        tokens_in = usage.get("input_tokens", 0)
-        tokens_out = usage.get("output_tokens", 0)
-        tokens_think = 0
-        return raw_text, tokens_in, tokens_out, tokens_think
+        usage = res_json.get("usage", {}) or {}
+        tokens_in_uncached = max(0, int(usage.get("input_tokens") or 0))
+        cache_creation_tokens = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+        cache_read_tokens = max(0, int(usage.get("cache_read_input_tokens") or 0))
+        tokens_out = max(0, int(usage.get("output_tokens") or 0))
+        return {
+            "raw_text": raw_text,
+            "tokens_in_uncached": tokens_in_uncached,
+            "cache_creation_tokens": cache_creation_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "tokens_in": tokens_in_uncached + cache_creation_tokens + cache_read_tokens,
+            "tokens_out": tokens_out,
+            "tokens_think": 0,
+        }
+
+    def _parse_provider_response(self, res_json: Dict[str, Any]) -> Tuple[str, int, int, int]:
+        """Extract text content and token usage from Anthropic Claude Messages response."""
+        parsed = self._parse_provider_usage(res_json)
+        return parsed["raw_text"], parsed["tokens_in"], parsed["tokens_out"], parsed["tokens_think"]
 
     def _call_model(
         self,
@@ -571,6 +646,7 @@ class UnifiedAIPipeline(AIService):
         is_fallback: bool = False,
         p1_mime: str = "image/jpeg",
         p2_mime: str = "image/jpeg",
+        single_page_number: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Dispatch a single model vision request."""
         return self._dispatch_request(
@@ -581,6 +657,7 @@ class UnifiedAIPipeline(AIService):
             is_fallback=is_fallback,
             p1_mime=p1_mime,
             p2_mime=p2_mime,
+            single_page_number=single_page_number,
         )
 
 
@@ -620,6 +697,36 @@ class UnifiedAIPipeline(AIService):
 
         return should_escalate_record(schema_valid, fields or {}, flag_details or {})
 
+    @staticmethod
+    def _merge_single_page_retake(
+        raw_text: str,
+        single_page_number: int,
+        prior_fields: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Merge untouched prior-page fields with freshly extracted retaken-page fields."""
+        valid, new_fields, _ = parse_and_validate_schema(raw_text)
+        if not valid or not new_fields:
+            return {"schema_valid": False, "fields": {}}
+
+        merged_raw: Dict[str, Any] = {}
+        if single_page_number == 2:
+            for k, v in (prior_fields or {}).items():
+                if k not in _PAGE2_ALL_KEYS:
+                    merged_raw[k] = v
+            for k, v in new_fields.items():
+                if k in _SHARED_LINKING_KEYS and isinstance(merged_raw.get(k), list) and merged_raw[k] and merged_raw[k][0] is not None:
+                    continue
+                merged_raw[k] = v
+        else:
+            for k, v in (prior_fields or {}).items():
+                if k in _PAGE2_ALL_KEYS:
+                    merged_raw[k] = v
+            for k, v in new_fields.items():
+                if k in _SHARED_LINKING_KEYS and k in merged_raw and isinstance(v, list) and v and v[0] is None:
+                    continue
+                merged_raw[k] = v
+        return validate_and_sanitize_extraction(merged_raw)
+
     def extract_from_images(
         self,
         student_form_bytes: bytes,
@@ -633,11 +740,15 @@ class UnifiedAIPipeline(AIService):
         page2_mime: Optional[str] = None,
         prompt: Optional[str] = None,
         target_group: Optional[str] = "adult",
+        single_page_number: Optional[int] = None,
+        prior_fields: Optional[Dict[str, Any]] = None,
         **kwargs
     ) -> Dict[str, Any]:
         """Execute the end-to-end extraction pipeline with multi-model escalation."""
         sf_bytes = page1_bytes if page1_bytes is not None else student_form_bytes
         ha_bytes = page2_bytes if page2_bytes is not None else health_assessment_bytes
+        is_single_retake = single_page_number in (1, 2) and bool(prior_fields)
+        retake_page = int(single_page_number) if is_single_retake else None
 
         prompt_text = prompt
         if not prompt_text:
@@ -660,13 +771,20 @@ class UnifiedAIPipeline(AIService):
                 "manual_entry_allowed": True
             }
 
-        # 1. Preprocess both pages
+        # 1. Preprocess changed page(s)
         # preprocess_clinical_image() returns (bytes, mime_type) so that the
         # Claude content-block declaration always matches the encoded format.
         t_prep_start = time.monotonic()
         try:
-            p1_opt, p1_mime = preprocess_clinical_image(sf_bytes)
-            p2_opt, p2_mime = preprocess_clinical_image(ha_bytes)
+            if retake_page == 1:
+                p1_opt, p1_mime = preprocess_clinical_image(sf_bytes)
+                p2_opt, p2_mime = b"", "image/jpeg"
+            elif retake_page == 2:
+                p1_opt, p1_mime = b"", "image/jpeg"
+                p2_opt, p2_mime = preprocess_clinical_image(ha_bytes)
+            else:
+                p1_opt, p1_mime = preprocess_clinical_image(sf_bytes)
+                p2_opt, p2_mime = preprocess_clinical_image(ha_bytes)
             prep_duration_ms = round((time.monotonic() - t_prep_start) * 1000, 2)
         except Exception as prep_err:
             logger.error("Clinical image preprocessing failed: %s", prep_err)
@@ -688,6 +806,7 @@ class UnifiedAIPipeline(AIService):
             is_fallback=False,
             p1_mime=p1_mime,
             p2_mime=p2_mime,
+            single_page_number=retake_page,
         )
 
         calls.append(primary_res)
@@ -709,7 +828,10 @@ class UnifiedAIPipeline(AIService):
         # 3. Parse JSON & Validate Schema (handles markdown fences, preamble text, trailing commas, nested objects)
         t_norm_start = time.monotonic()
         raw_text = primary_res.get("raw_text", "")
-        sanitized = validate_and_sanitize_extraction(raw_text)
+        if retake_page in (1, 2):
+            sanitized = self._merge_single_page_retake(raw_text, retake_page, prior_fields or {})
+        else:
+            sanitized = validate_and_sanitize_extraction(raw_text)
         if not sanitized.get("schema_valid") or not sanitized.get("fields"):
             logger.warning("Primary model output could not be parsed into structured fields (len=%d)", len(raw_text or ""))
         schema_norm_duration_ms = round((time.monotonic() - t_norm_start) * 1000, 2)
@@ -730,12 +852,16 @@ class UnifiedAIPipeline(AIService):
                 is_fallback=True,
                 p1_mime=p1_mime,
                 p2_mime=p2_mime,
+                single_page_number=retake_page,
             )
             calls.append(fb_res)
 
             if fb_res.get("success"):
                 fb_text = fb_res.get("raw_text", "")
-                fb_sanitized = validate_and_sanitize_extraction(fb_text)
+                if retake_page in (1, 2):
+                    fb_sanitized = self._merge_single_page_retake(fb_text, retake_page, prior_fields or {})
+                else:
+                    fb_sanitized = validate_and_sanitize_extraction(fb_text)
                 if fb_sanitized.get("schema_valid") and fb_sanitized.get("fields"):
                     sanitized = fb_sanitized
                     sanitized["escalated"] = True
@@ -754,6 +880,11 @@ class UnifiedAIPipeline(AIService):
             }
 
         total_tokens_in = sum(c.get("tokens_in", 0) for c in calls if c.get("success"))
+        total_tokens_in_uncached = sum(
+            c.get("tokens_in_uncached", c.get("tokens_in", 0)) for c in calls if c.get("success")
+        )
+        total_cache_creation = sum(c.get("cache_creation_tokens", 0) for c in calls if c.get("success"))
+        total_cache_read = sum(c.get("cache_read_tokens", 0) for c in calls if c.get("success"))
         total_tokens_out = sum(c.get("tokens_out", 0) for c in calls if c.get("success"))
         total_tokens_think = sum(c.get("tokens_think", 0) for c in calls if c.get("success"))
         total_seconds = round(sum(c.get("seconds", 0.0) for c in calls if c.get("success")), 2)
@@ -762,7 +893,7 @@ class UnifiedAIPipeline(AIService):
         total_timeouts = sum(c.get("timeouts", 0) for c in calls)
         total_cost_rs = round(sum(c.get("cost_rs", 0.0) for c in calls if c.get("success")), 4)
 
-        return {
+        out_res = {
             "success": True,
             "data": sanitized,
             **sanitized,
@@ -777,6 +908,9 @@ class UnifiedAIPipeline(AIService):
             },
             "usage": {
                 "tokens_in": total_tokens_in,
+                "tokens_in_uncached": total_tokens_in_uncached,
+                "cache_creation_tokens": total_cache_creation,
+                "cache_read_tokens": total_cache_read,
                 "tokens_out": total_tokens_out,
                 "tokens_think": total_tokens_think,
                 "seconds": total_seconds,
@@ -785,6 +919,9 @@ class UnifiedAIPipeline(AIService):
                 "provider": self.provider
             }
         }
+        if retake_page in (1, 2):
+            out_res["single_page_retake"] = retake_page
+        return out_res
 
 
 def build_ai_cost_summary(
@@ -805,11 +942,24 @@ def build_ai_cost_summary(
     base_in = 11914
     base_out = 2599
 
-    def _cost_usd(t_in: int, t_out: int) -> float:
-        return ((t_in * p_in) + (t_out * p_out)) / 1_000_000.0
+    def _effective_in(obj: Dict[str, Any]) -> float:
+        t_in = int(obj.get("tokens_in") or 0)
+        c_write = int(obj.get("cache_creation_tokens") or 0)
+        c_read = int(obj.get("cache_read_tokens") or 0)
+        raw_uncached = obj.get("tokens_in_uncached")
+        if c_write > 0 or c_read > 0 or raw_uncached is not None:
+            t_uncached = int(raw_uncached) if raw_uncached is not None else max(0, t_in - c_write - c_read)
+            return float(t_uncached) + (1.25 * c_write) + (0.10 * c_read)
+        return float(t_in)
 
-    def _cost_inr(t_in: int, t_out: int) -> float:
-        return round(_cost_usd(t_in, t_out) * fx, 4)
+    def _in_inr(eff_in: float) -> float:
+        return (eff_in * p_in / 1_000_000.0) * fx
+
+    def _out_inr(t_out: int) -> float:
+        return (t_out * p_out / 1_000_000.0) * fx
+
+    def _cost_inr(eff_in: float, t_out: int) -> float:
+        return round(_in_inr(eff_in) + _out_inr(t_out), 4)
 
     events = [e for e in (usage_events or []) if isinstance(e, dict)]
     metered_scans = len(events)
@@ -817,54 +967,109 @@ def build_ai_cost_summary(
     m_primary_calls = 0
     m_primary_in = 0
     m_primary_out = 0
+    m_primary_inr = 0.0
     m_retry_calls = 0
     m_retry_in = 0
     m_retry_out = 0
+    m_retry_inr = 0.0
     m_retake_scans = 0
     m_retake_in = 0
     m_retake_out = 0
+    m_retake_inr = 0.0
+    m_total_in_inr = 0.0
+    m_total_out_inr = 0.0
+    m_total_cost_inr = 0.0
+    m_total_cache_create = 0
+    m_total_cache_read = 0
+    m_cache_saved_inr = 0.0
+
+    # Determine primary vs retake chronologically (oldest scan per record_id is primary;
+    # subsequent rescans are retakes), while preserving newest-first order for recent_scans.
+    has_timestamps = any(bool(ev.get("created_at")) for ev in events)
+    chrono_order = (
+        sorted(range(len(events)), key=lambda i: str(events[i].get("created_at") or ""))
+        if has_timestamps
+        else list(reversed(range(len(events))))
+    )
+    retake_indices = set()
     seen_record_ids = set()
+    for idx_c in chrono_order:
+        rid_c = str(events[idx_c].get("record_id") or "").strip()
+        if rid_c:
+            if rid_c in seen_record_ids:
+                retake_indices.add(idx_c)
+            else:
+                seen_record_ids.add(rid_c)
+
     recent_scans: List[Dict[str, Any]] = []
 
-    for ev in events:
-        calls = ev.get("calls") or []
+    for idx, ev in enumerate(events):
+        calls = [c for c in (ev.get("calls") or []) if isinstance(c, dict)]
         ev_in = int(ev.get("tokens_in") or 0)
         ev_out = int(ev.get("tokens_out") or 0)
         ev_think = int(ev.get("tokens_think") or 0)
         ev_out_eff = ev_out + ev_think
-        ev_inr = float(ev.get("cost_rs") if ev.get("cost_rs") is not None else _cost_inr(ev_in, ev_out_eff))
+        ev_c_write = int(ev.get("cache_creation_tokens") or 0)
+        ev_c_read = int(ev.get("cache_read_tokens") or 0)
+        ev_eff_in = _effective_in(ev)
+        ev_in_inr = _in_inr(ev_eff_in)
+        ev_out_inr = _out_inr(ev_out_eff)
+        ev_inr = float(ev.get("cost_rs") if ev.get("cost_rs") is not None else round(ev_in_inr + ev_out_inr, 4))
+
+        if calls:
+            if not ev_c_write and not ev_c_read:
+                ev_c_write = sum(int(c.get("cache_creation_tokens") or 0) for c in calls)
+                ev_c_read = sum(int(c.get("cache_read_tokens") or 0) for c in calls)
+                # Recompute input INR if cache tokens were stored on calls
+                if ev_c_write or ev_c_read:
+                    ev_eff_in = sum(_effective_in(c) for c in calls)
+                    ev_in_inr = _in_inr(ev_eff_in)
+
+        m_total_cache_create += ev_c_write
+        m_total_cache_read += ev_c_read
+        m_cache_saved_inr += (0.90 * _in_inr(ev_c_read)) - (0.25 * _in_inr(ev_c_write))
+        m_total_in_inr += ev_in_inr
+        m_total_out_inr += ev_out_inr
+        m_total_cost_inr += ev_inr
 
         rec_id = str(ev.get("record_id") or "").strip()
-        is_retake = bool(rec_id and rec_id in seen_record_ids)
-        if rec_id:
-            seen_record_ids.add(rec_id)
+        is_retake = idx in retake_indices
 
-        if calls and isinstance(calls, list):
-            c0 = calls[0] if isinstance(calls[0], dict) else {}
+        if calls:
+            c0 = calls[0]
             c0_in = int(c0.get("tokens_in") or 0)
             c0_out = int(c0.get("tokens_out") or 0) + int(c0.get("tokens_think") or 0)
+            c0_inr = float(c0.get("cost_rs") if c0.get("cost_rs") is not None else _cost_inr(_effective_in(c0), c0_out))
             if is_retake:
                 m_retake_scans += 1
                 m_retake_in += c0_in
                 m_retake_out += c0_out
+                m_retake_inr += c0_inr
             else:
                 m_primary_calls += 1
                 m_primary_in += c0_in
                 m_primary_out += c0_out
+                m_primary_inr += c0_inr
             for rc in calls[1:]:
-                if isinstance(rc, dict) and rc.get("success"):
+                if rc.get("success"):
+                    rc_in = int(rc.get("tokens_in") or 0)
+                    rc_out = int(rc.get("tokens_out") or 0) + int(rc.get("tokens_think") or 0)
+                    rc_inr = float(rc.get("cost_rs") if rc.get("cost_rs") is not None else _cost_inr(_effective_in(rc), rc_out))
                     m_retry_calls += 1
-                    m_retry_in += int(rc.get("tokens_in") or 0)
-                    m_retry_out += int(rc.get("tokens_out") or 0) + int(rc.get("tokens_think") or 0)
+                    m_retry_in += rc_in
+                    m_retry_out += rc_out
+                    m_retry_inr += rc_inr
         else:
             if is_retake:
                 m_retake_scans += 1
                 m_retake_in += ev_in
                 m_retake_out += ev_out_eff
+                m_retake_inr += ev_inr
             else:
                 m_primary_calls += 1
                 m_primary_in += ev_in
                 m_primary_out += ev_out_eff
+                m_primary_inr += ev_inr
 
         if len(recent_scans) < 15:
             recent_scans.append({
@@ -872,12 +1077,14 @@ def build_ai_cost_summary(
                 "person_name": ev.get("person_name") or None,
                 "created_at": ev.get("created_at"),
                 "tokens_in": ev_in,
+                "cache_creation_tokens": ev_c_write,
+                "cache_read_tokens": ev_c_read,
                 "tokens_out": ev_out_eff,
                 "total_tokens": ev_in + ev_out_eff,
-                "input_cost_inr": round((ev_in * p_in / 1_000_000.0) * fx, 2),
-                "output_cost_inr": round((ev_out_eff * p_out / 1_000_000.0) * fx, 2),
+                "input_cost_inr": round(ev_in_inr, 2),
+                "output_cost_inr": round(ev_out_inr, 2),
                 "cost_inr": round(ev_inr, 2),
-                "retries": max(0, len([c for c in calls[1:] if isinstance(c, dict) and c.get("success")])),
+                "retries": max(0, len([c for c in calls[1:] if c.get("success")])),
                 "is_retake": is_retake,
                 "model": ev.get("model") or active_model,
             })
@@ -888,31 +1095,45 @@ def build_ai_cost_summary(
     if metered_scans > 0:
         avg_in = round(m_total_in / metered_scans)
         avg_out = round(m_total_out / metered_scans)
+        avg_cache_create = round(m_total_cache_create / metered_scans)
+        avg_cache_read = round(m_total_cache_read / metered_scans)
+        avg_cache_saved_inr = round(max(0.0, m_cache_saved_inr) / metered_scans, 2)
+        avg_in_inr = round(m_total_in_inr / metered_scans, 2)
+        avg_out_inr = round(m_total_out_inr / metered_scans, 2)
+        avg_total_inr = round(m_total_cost_inr / metered_scans, 2)
+        avg_total_usd = round((m_total_cost_inr / metered_scans) / fx, 4)
         is_measured = True
     else:
         avg_in = base_in
         avg_out = base_out
+        avg_cache_create = 0
+        avg_cache_read = 0
+        avg_cache_saved_inr = 0.0
+        avg_in_inr = round(_in_inr(avg_in), 2)
+        avg_out_inr = round(_out_inr(avg_out), 2)
+        avg_total_inr = round(_cost_inr(avg_in, avg_out), 2)
+        avg_total_usd = round(avg_total_inr / fx, 4)
         is_measured = False
-
-    avg_in_inr = round((avg_in * p_in / 1_000_000.0) * fx, 2)
-    avg_out_inr = round((avg_out * p_out / 1_000_000.0) * fx, 2)
-    avg_total_inr = round(_cost_inr(avg_in, avg_out), 2)
-    avg_total_usd = round(_cost_usd(avg_in, avg_out), 4)
 
     unmetered_scans = max(0, int(total_records or 0) - metered_scans)
     est_unmetered_in = unmetered_scans * avg_in
     est_unmetered_out = unmetered_scans * avg_out
+    est_unmetered_in_inr = (m_total_in_inr / metered_scans * unmetered_scans) if metered_scans > 0 else _in_inr(est_unmetered_in)
+    est_unmetered_out_inr = (m_total_out_inr / metered_scans * unmetered_scans) if metered_scans > 0 else _out_inr(est_unmetered_out)
+    est_unmetered_cost_inr = (m_total_cost_inr / metered_scans * unmetered_scans) if metered_scans > 0 else _cost_inr(est_unmetered_in, est_unmetered_out)
 
     grand_in = m_total_in + est_unmetered_in
     grand_out = m_total_out + est_unmetered_out
-    grand_in_inr = round((grand_in * p_in / 1_000_000.0) * fx, 2)
-    grand_out_inr = round((grand_out * p_out / 1_000_000.0) * fx, 2)
-    grand_total_inr = round(_cost_inr(grand_in, grand_out), 2)
-    grand_total_usd = round(_cost_usd(grand_in, grand_out), 4)
+    grand_in_inr = round(m_total_in_inr + est_unmetered_in_inr, 2)
+    grand_out_inr = round(m_total_out_inr + est_unmetered_out_inr, 2)
+    grand_total_inr = round(m_total_cost_inr + est_unmetered_cost_inr, 2)
+    grand_total_usd = round(grand_total_inr / fx, 4)
+    grand_cache_saved_inr = round(max(0.0, m_cache_saved_inr), 2)
 
     primary_total_count = m_primary_calls + unmetered_scans
     primary_total_in = m_primary_in + est_unmetered_in
     primary_total_out = m_primary_out + est_unmetered_out
+    primary_total_inr = round(m_primary_inr + est_unmetered_cost_inr, 2)
     escalation_enabled = bool(fallback_model and fallback_model != active_model)
 
     where_tokens_go = [
@@ -923,8 +1144,12 @@ def build_ai_cost_summary(
             "tokens_in": primary_total_in,
             "tokens_out": primary_total_out,
             "total_tokens": primary_total_in + primary_total_out,
-            "cost_inr": round(_cost_inr(primary_total_in, primary_total_out), 2),
-            "reason": f"Sends 16,725-char clinical prompt + 2 preprocessed page photos (≤1400px JPEG Q80) and extracts 60+ JSON fields.",
+            "cost_inr": primary_total_inr,
+            "reason": (
+                f"Sends cached system prompt + 2 page photos (≤1400px JPEG Q80); cached reads save ~₹{avg_cache_saved_inr:.2f}/scan (0.10×)."
+                if avg_cache_read > 0
+                else "Sends clinical prompt (ephemeral cache enabled) + 2 preprocessed page photos (≤1400px JPEG Q80) and extracts populated fields."
+            ),
             "is_estimated": metered_scans == 0 or unmetered_scans > 0,
         },
         {
@@ -934,8 +1159,8 @@ def build_ai_cost_summary(
             "tokens_in": m_retake_in,
             "tokens_out": m_retake_out,
             "total_tokens": m_retake_in + m_retake_out,
-            "cost_inr": round(_cost_inr(m_retake_in, m_retake_out), 2),
-            "reason": f"Each retake re-sends both pages + full prompt (~₹{avg_total_inr:.2f}/retake; 24h hash cache is off in Postgres mode).",
+            "cost_inr": round(m_retake_inr, 2),
+            "reason": "24h identical-image hash cache returns ₹0; single-page retakes re-send only the changed page.",
             "is_estimated": False,
         },
         {
@@ -945,7 +1170,7 @@ def build_ai_cost_summary(
             "tokens_in": m_retry_in,
             "tokens_out": m_retry_out,
             "total_tokens": m_retry_in + m_retry_out,
-            "cost_inr": round(_cost_inr(m_retry_in, m_retry_out), 2),
+            "cost_inr": round(m_retry_inr, 2),
             "reason": "Runs 1 extra Claude call only when primary output is unparseable JSON.",
             "is_estimated": False,
         },
@@ -977,6 +1202,14 @@ def build_ai_cost_summary(
         },
     ]
 
+    if avg_cache_read > 0:
+        input_why = (
+            f"Input ({avg_in:,} tokens → ₹{avg_in_inr:.2f}/scan): Includes {avg_cache_read:,} cached prompt tokens billed at 0.10× "
+            f"(saving ₹{avg_cache_saved_inr:.2f}/scan) plus 2 page photos billed at $3.00/1M."
+        )
+    else:
+        input_why = f"Input ({avg_in:,} tokens → ₹{avg_in_inr:.2f}/scan): Sends system extraction prompt (ephemeral cached at 1.25× write / 0.10× read) plus 2 page photos (≤1400px JPEG Q80) at $3.00/1M."
+
     return {
         "model": active_model,
         "fallback_model": fallback_model,
@@ -984,11 +1217,16 @@ def build_ai_cost_summary(
         "pricing": {
             "input_usd_per_1m": p_in,
             "output_usd_per_1m": p_out,
+            "cache_write_usd_per_1m": round(p_in * 1.25, 4),
+            "cache_read_usd_per_1m": round(p_in * 0.10, 4),
             "input_inr_per_1m": round(p_in * fx, 2),
             "output_inr_per_1m": round(p_out * fx, 2),
         },
         "per_scan": {
             "tokens_in": avg_in,
+            "cache_creation_tokens": avg_cache_create,
+            "cache_read_tokens": avg_cache_read,
+            "cache_hit_savings_inr": avg_cache_saved_inr,
             "tokens_out": avg_out,
             "total_tokens": avg_in + avg_out,
             "input_cost_inr": avg_in_inr,
@@ -1002,6 +1240,9 @@ def build_ai_cost_summary(
             "metered_scans": metered_scans,
             "unmetered_scans": unmetered_scans,
             "tokens_in": grand_in,
+            "cache_creation_tokens": m_total_cache_create,
+            "cache_read_tokens": m_total_cache_read,
+            "cache_hit_savings_inr": grand_cache_saved_inr,
             "tokens_out": grand_out,
             "total_tokens": grand_in + grand_out,
             "input_cost_inr": grand_in_inr,
@@ -1010,8 +1251,8 @@ def build_ai_cost_summary(
             "cost_usd": grand_total_usd,
         },
         "why_this_cost": [
-            f"Input ({avg_in:,} tokens → ₹{avg_in_inr:.2f}/scan): Sends the 16,725-char clinical extraction prompt plus 2 page photos (resized up to 1400px JPEG Q80) on every scan at $3.00/1M tokens.",
-            f"Output ({avg_out:,} tokens → ₹{avg_out_inr:.2f}/scan): Claude generates [value, confidence] JSON for 60+ fields across 8 clinical tabs; output tokens cost 5× input ($15.00/1M tokens).",
+            input_why,
+            f"Output ({avg_out:,} tokens → ₹{avg_out_inr:.2f}/scan): Claude generates [value, confidence] JSON for populated & illegible fields only (blank keys omitted to cut output tokens at $15.00/1M).",
         ],
         "where_tokens_go": where_tokens_go,
         "recent_scans": recent_scans,

@@ -3340,6 +3340,39 @@ def log_usage_ledger(
         return cursor.lastrowid
 
 
+def compute_page_hash(page_bytes: bytes) -> str:
+    """Compute SHA-256 fingerprint for a single scanned sheet."""
+    import hashlib
+    return hashlib.sha256(page_bytes or b"").hexdigest()
+
+
+def is_valid_cached_extraction(cached: Any) -> bool:
+    """Return True if a cached extraction payload contains usable extracted fields."""
+    if not isinstance(cached, dict) or not cached.get("success", True):
+        return False
+    data_obj = cached.get("data") or cached
+    fields_obj = data_obj.get("fields") or {}
+    if any(v[0] is not None for v in fields_obj.values() if isinstance(v, list) and len(v) >= 1):
+        return True
+    return any(bool(data_obj.get(k)) for k in ("person_name", "blood_pressure", "height", "weight", "age"))
+
+
+def build_cached_scan_snapshot(
+    result_data: Dict[str, Any],
+    page1_hash: Optional[str] = None,
+    page2_hash: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a slim JSON-serializable extraction snapshot for 24h hash dedup & single-page retake."""
+    snapshot = dict(result_data)
+    if page1_hash:
+        snapshot["page1_hash"] = page1_hash
+    if page2_hash:
+        snapshot["page2_hash"] = page2_hash
+    snapshot["calls"] = []
+    snapshot["usage"] = {"tokens_in": 0, "tokens_out": 0, "tokens_think": 0, "cost_rs": 0.0, "cached_hit": True}
+    return snapshot
+
+
 def compute_scan_hash(sheet1_bytes: bytes, sheet2_bytes: bytes) -> str:
     """Compute SHA-256 fingerprint across both scanned pages."""
     import hashlib
@@ -3365,21 +3398,50 @@ def get_recent_scan_by_hash(
         if not row:
             return None
         try:
-            created_at = datetime.fromisoformat(row["created_at"])
+            created_at = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
             delta_hours = (datetime.now(timezone.utc) - created_at).total_seconds() / 3600.0
             if delta_hours <= max_hours:
                 cached = json.loads(row["result_json"])
-                data_obj = cached.get("data") or cached
-                fields_obj = data_obj.get("fields") or {}
-                has_valid_fields = any(v[0] is not None for v in fields_obj.values() if isinstance(v, list) and len(v) >= 1)
-                if not has_valid_fields:
-                    has_valid_fields = any(bool(data_obj.get(k)) for k in ("person_name", "blood_pressure", "height", "weight", "age"))
-                if has_valid_fields and cached.get("success", True):
+                if is_valid_cached_extraction(cached):
                     cached["duplicate_suppressed"] = True
                     cached["original_record_id"] = row["record_id"]
+                    cached["calls"] = []
+                    cached["usage"] = {"tokens_in": 0, "tokens_out": 0, "tokens_think": 0, "cost_rs": 0.0, "cached_hit": True}
                     return cached
         except Exception as e:
             logger.warning("Error reading cached scan hash: %s", e)
+        return None
+
+
+def get_recent_record_scan_for_retake(
+    record_id: Optional[str],
+    org_id: str = "org_default",
+    max_hours: int = 24,
+    db_path: str = DEFAULT_DB_PATH,
+) -> Optional[Dict[str, Any]]:
+    """Return latest valid extraction snapshot for (record_id, org_id) to power single-page retake."""
+    if not record_id:
+        return None
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        row = conn.cursor().execute(
+            "SELECT result_json, created_at FROM scan_hashes WHERE record_id = ? AND org_id = ? ORDER BY created_at DESC LIMIT 1;",
+            (record_id, org_id),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            created_at = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            if ((datetime.now(timezone.utc) - created_at).total_seconds() / 3600.0) <= max_hours:
+                cached = json.loads(row["result_json"])
+                if is_valid_cached_extraction(cached):
+                    return cached
+        except Exception as e:
+            logger.warning("Error reading recent record scan for retake: %s", e)
         return None
 
 
@@ -3388,14 +3450,17 @@ def save_scan_hash(
     record_id: str,
     org_id: str,
     result_data: Dict[str, Any],
-    db_path: str = DEFAULT_DB_PATH
+    db_path: str = DEFAULT_DB_PATH,
+    page1_hash: Optional[str] = None,
+    page2_hash: Optional[str] = None,
 ) -> None:
     """Save scan image hash for duplicate suppression."""
     init_db(db_path)
+    snapshot = build_cached_scan_snapshot(result_data, page1_hash=page1_hash, page2_hash=page2_hash)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         now_iso = datetime.now(timezone.utc).isoformat()
-        res_json = json.dumps(result_data)
+        res_json = json.dumps(snapshot)
         cursor.execute("""
             INSERT OR REPLACE INTO scan_hashes (hash, record_id, org_id, result_json, created_at)
             VALUES (?, ?, ?, ?, ?);

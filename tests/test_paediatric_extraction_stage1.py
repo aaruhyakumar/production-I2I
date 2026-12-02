@@ -528,3 +528,63 @@ def test_e2e_ai_extract_integration_with_coalescence(tmp_path):
         assert res.get("is_paediatric") == 1
         alerts = res.get("paediatric_alerts", [])
         assert any("Scoliosis" in a for a in alerts)
+
+
+def test_paediatric_omitted_blank_keys_vs_illegible_preserves_safety():
+    """Omitted blank keys normalize to status='empty' (never uncertain), required blanks populate missing_fields,
+    and [null, 0.3] marks status='unreadable' and triggers uncertain_fields + needs_escalation."""
+    assert "Omit blank fields" in PAEDIATRIC_EXTRACTION_PROMPT
+    assert "DO NOT omit it" in PAEDIATRIC_EXTRACTION_PROMPT
+
+    # 1. Clean scan where blank fields (including required age/blood_pressure and optional otoscope/ATR) are omitted
+    raw_with_omitted_blanks = {
+        "person_name": ["Meera Krishnan", 0.98],
+        "dob": ["10/04/2014", 0.95],
+        "gender": ["Female", 0.96],
+        "school_name": ["National Public School", 0.95],
+        "class_and_section": ["5-C", 0.95],
+        "admission_id": ["NPS-501", 0.95],
+        "screening_type": ["General Health", 0.95],
+        "parent_name": ["Karthik", 0.95],
+        "mobile_number": ["9876543210", 0.95],
+        "known_allergies": ["No", 0.95],
+        "vaccinated_for_age": ["Yes", 0.95],
+        "consent_screening": ["Yes", 0.95],
+        "consent_first_aid": ["Yes", 0.95],
+        "parent_signature": ["Signed", 0.95],
+        "exam_date": ["15/07/2026", 0.95],
+        "height": ["140.0", 0.95],
+        "weight": ["36.0", 0.95],
+        "doctor_name": ["Dr. S. Nair", 0.95],
+        "doctor_signature": ["Signed", 0.95],
+        # Omitted intentionally: age, blood_pressure, otoscope_right_ear, spinal_caliper_atr, dental_advice
+    }
+
+    p1_clean = default_extraction_pipeline.process_extracted_payload("tpl_paediatric_history_v9_3", raw_with_omitted_blanks)
+    p2_clean = default_extraction_pipeline.process_extracted_payload("tpl_paediatric_examination_v9_7", raw_with_omitted_blanks)
+    merged_clean = merge_multipage_normalized_records([p1_clean, p2_clean])
+
+    for omitted_key in ("otoscope_right_ear", "spinal_caliper_atr", "blood_pressure", "age"):
+        assert merged_clean["fields"][omitted_key]["status"] == "empty"
+        assert omitted_key not in merged_clean["uncertain_fields"]
+    assert "blood_pressure" in merged_clean["missing_fields"]
+    assert "age" in merged_clean["missing_fields"]
+    assert p2_clean["needs_escalation"] is False
+
+    # 2. Scan with illegible scribbles reported as [None, 0.3]
+    raw_with_illegible = {
+        **raw_with_omitted_blanks,
+        "age": ["11", 0.96],
+        "blood_pressure": [None, 0.3],
+        "otoscope_right_ear": [None, 0.3],
+        "spinal_caliper_atr": [None, 0.3],
+    }
+    p1_ill = default_extraction_pipeline.process_extracted_payload("tpl_paediatric_history_v9_3", raw_with_illegible)
+    p2_ill = default_extraction_pipeline.process_extracted_payload("tpl_paediatric_examination_v9_7", raw_with_illegible)
+    merged_ill = merge_multipage_normalized_records([p1_ill, p2_ill])
+
+    for ill_key in ("blood_pressure", "otoscope_right_ear", "spinal_caliper_atr"):
+        assert merged_ill["fields"][ill_key]["status"] == "unreadable"
+        assert ill_key in merged_ill["uncertain_fields"]
+    assert "blood_pressure" in merged_ill["missing_fields"]
+    assert p2_ill["needs_escalation"] is True

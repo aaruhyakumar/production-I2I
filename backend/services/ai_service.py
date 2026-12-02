@@ -44,13 +44,13 @@ APPENDIX_C_PROMPT = """You are reading two photographed pages of one person's me
 Image 1 is the student or staff form (filled by the person).
 Image 2 is the health assessment sheet (filled by the doctor).
 Read printed text, handwriting and ticked boxes.
-Return only JSON. For every field return [value, confidence], where value is
-a string or null and confidence is a number from 0 to 1.
+Return compact single-line JSON (no markdown fences, no indentation or extra newlines) mapping extracted field keys to [value, confidence], where value is a string or null and confidence is a number from 0 to 1.
 Rules:
-- Never guess. If a field is blank, return [null, 1].
-- If you cannot read it, return [null, a number below 0.5].
+- Omit blank fields: ONLY output a field key in the JSON if there is a visible entry, mark, tick, or text for it (or if it is illegible). Completely omit any blank/unmarked field key from the JSON instead of outputting [null, 1] — omitted keys are automatically treated as blank.
+- Never guess or fill defaults on blanks: if a field or section is blank/unmarked, omit its key (never fill 'Normal', 'No', or '0').
+- Illegible / unclear entries: if you cannot read handwriting or marks reliably, DO NOT omit the key — return [null, a number below 0.5] (e.g. [null, 0.3]) so it is flagged for review.
 - Yes or No fields (except ENT/system/dental abnormalities): return 'Yes', 'No', or null; if a medicine/allergy/surgery detail is written, ALSO put the written detail into the corresponding `_d` key (e.g. `current_medication_d`, `allergy_d`, `past_surgery_d`) or return `'Yes — <details>'`.
-- Normal or abnormal fields: for general toggles (`vital_signs_status`, `gait_status`, `dental_status`), return 'Normal', 'Abnormal', or null, with specifics in `vital_signs_details`, `gait_details`, `dental_abnormality`. For ENT/System fields (`otoscope_right_ear`, `otoscope_left_ear`, `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair`, `nose_d`, `throat_d`, `skin_d`, `hair_d`), extract the SPECIFIC finding directly (e.g. `'Wax'`, `'Ear Discharge'`, `'DNS'`, `'Tonsillitis'`, `'Normal'`, `'NAD'`) rather than bare `'Abnormal'`. If completely blank/unmarked, return `[null, 1]`.
+- Normal or abnormal fields: for general toggles (`vital_signs_status`, `gait_status`, `dental_status`), return 'Normal', 'Abnormal', or null, with specifics in `vital_signs_details`, `gait_details`, `dental_abnormality`. For ENT/System fields (`otoscope_right_ear`, `otoscope_left_ear`, `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair`, `nose_d`, `throat_d`, `skin_d`, `hair_d`), extract the SPECIFIC finding directly (e.g. `'Wax'`, `'Ear Discharge'`, `'DNS'`, `'Tonsillitis'`, `'Normal'`, `'NAD'`) rather than bare `'Abnormal'`. If completely blank/unmarked, omit the key.
 - Canonical Clinical Terminology (recognize handwritten/ticked terms accurately):
   * Hair / Trichology (`hair_d`, `sys_hair`): Dandruff, Seborrheic dermatitis of scalp, Hair fall (Alopecia), Thinning of hair, Dry hair, Oily scalp, Androgenetic alopecia, Premature greying of hair, Dry and brittle hair, Excessively oily scalp, Scalp psoriasis, Scalp fungal infection, Tinea capitis, Pediculosis capitis (Head lice), Scalp folliculitis, Traction alopecia, Split ends, Receding hairline.
   * Skin / Dermatology (`skin_d`, `sys_skin`): Acne vulgaris, Dry skin (Xerosis), Rashes, Redness, Comedones (Blackheads and whiteheads), Eczema, Atopic dermatitis, Contact dermatitis, Seborrheic dermatitis, Fungal infections (Tinea), Ringworm, Scabies, Impetigo, Folliculitis, Urticaria (Hives), Psoriasis, Vitiligo, Hyperpigmentation / pigmentation, Excessive sweating (Hyperhidrosis), Skin allergies, Warts, Molluscum contagiosum, Skin tags, Acanthosis nigricans, Dandruff-associated skin lesions.
@@ -58,7 +58,7 @@ Rules:
   * Nose (`nose_d`, `sys_nose`): Deviated nasal septum (DNS), Nasal polyps, Sinusitis, Nasal congestion, Epistaxis (Nosebleed), Nasal discharge, Nasal obstruction.
 - Abdomen: If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal"). Never include "Existing" in abdomen.
 - Central Nervous System (CNS): If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal").
-- Pediatric Social History: For paediatric / school screening sheets, children do not have smoking or alcohol history; return null or "N/A".
+- Pediatric Social History: For paediatric / school screening sheets, children do not have smoking or alcohol history; omit blank social history keys unless explicitly written.
 - Copy numbers exactly as written. Do not convert units.
 - Doctors' shorthand may appear: BP, PR, HR, Wt, Ht, RBS, NAD, WNL, HTN, T2DM, Adv, F/U, Ref, Rx, O/E, H/O, C/O.
 - Gender / Sex Checkboxes: Look for Gender / Sex options ('Male', 'Female', 'Other'). A tick (✓), check, cross (✗), slash, dot, or circled word indicates selection. Return strictly "Male", "Female", or "Other".
@@ -74,9 +74,9 @@ Rules:
 - Dental Checkboxes & Abnormality Extraction (CRITICAL — inspect every box carefully):
   * Inspect the Dental section (`NORMAL`, `ABNORMALITY` checkboxes, `Others: ____`, and `ADVICE`) pixel-by-pixel for pen marks: a checkmark (✓), tick, diagonal slash (/), cross (✗), dot (•), filled square, or circled label.
   * NEVER extract unticked/empty printed checkbox labels (`[ ]`). Only extract labels whose box actually contains or overlaps a pen mark.
-  * If `NORMAL` box is ticked (or `N`/`Normal`/`NAD`/`WNL` written) and NO abnormality boxes are ticked, return `dental`='Normal' and `dental_abnormality`=null.
+  * If `NORMAL` box is ticked (or `N`/`Normal`/`NAD`/`WNL` written) and NO abnormality boxes are ticked, return `dental`='Normal' and omit `dental_abnormality`.
   * If ANY abnormality checkbox is ticked (e.g., Caries, Calculus, Gingivitis, Plaque, Stains, Malocclusion, Mobile Teeth, Fractured Tooth, Fluorosis, Missing Tooth, Root Stump, Periodontitis, Abscess, Ulcer) or handwritten text is present in `ABNORMALITY` / `Others: ____` (including tooth numbers like `irt 36`, `LL6`), return `dental`='Abnormal' AND extract ALL ticked box labels + written details into `dental_abnormality` as a comma-separated string (e.g., 'Caries, Calculus' or 'Caries (irt 36); Others: Crowding').
-  * Never return bare 'Yes' or 'Abnormal' in `dental_abnormality` when ticked boxes or written terms are visible. If the Dental section is completely blank/unmarked, return [null, 1] for both.
+  * Never return bare 'Yes' or 'Abnormal' in `dental_abnormality` when ticked boxes or written terms are visible. If the Dental section is completely blank/unmarked, omit both keys.
 - Do not diagnose or add advice.
 
 Field keys to extract:
@@ -99,12 +99,13 @@ PAEDIATRIC_EXTRACTION_PROMPT = """You are reading two photographed pages of a sc
 Image 1 is the Paediatric Intake / Student Information Sheet (filled by parents/school).
 Image 2 is the Paediatric Clinical Assessment Sheet (filled by the paediatrician/screening doctor).
 Read printed text, handwriting, and ticked boxes.
-Return only valid JSON. For every field return [value, confidence], where value is a string or null and confidence is a number from 0 to 1.
+Return compact single-line valid JSON (no markdown fences, no indentation or extra newlines) mapping extracted field keys to [value, confidence], where value is a string or null and confidence is a number from 0 to 1.
 Rules:
-- Never guess. If a field is blank, return [null, 1].
-- If you cannot read it, return [null, a number below 0.5].
+- Omit blank fields: ONLY include a field key in the JSON if there is a visible entry, mark, tick, or text for it (or if it is illegible). Completely omit any blank or unmarked field key from the JSON instead of outputting [null, 1] — omitted keys are automatically treated as blank.
+- Never guess or fill defaults on blanks: if a field or section is completely blank/unmarked, omit its key (never fill 'Normal', 'No', or '0').
+- Illegible / ambiguous marks: if a field HAS writing, scribbles, or an ambiguous mark you cannot read reliably, DO NOT omit it — return that key with [null, a number below 0.5] (e.g. [null, 0.3]) so it is flagged for human review.
 - Yes or No fields (except ENT/system/dental abnormalities): return 'Yes', 'No', or null; if a medicine/allergy/surgery detail is written, ALSO put the written detail into the corresponding `_d` key (e.g. `current_medication_d`, `allergy_d`, `past_surgery_d`) or return `'Yes — <details>'`.
-- Normal or abnormal fields: for general toggles (`vital_signs_status`, `gait_status`, `dental_status`), return 'Normal', 'Abnormal', or null, with specifics in `vital_signs_details`, `gait_details`, `dental_abnormality`. For ENT/System fields (`otoscope_right_ear`, `otoscope_left_ear`, `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair`, `nose_d`, `throat_d`, `skin_d`, `hair_d`), extract the SPECIFIC finding directly (e.g. `'Wax'`, `'Ear Discharge'`, `'DNS'`, `'Tonsillitis'`, `'Normal'`, `'NAD'`) rather than bare `'Abnormal'`. If completely blank/unmarked, return `[null, 1]`.
+- Normal or abnormal fields: for general toggles (`vital_signs_status`, `gait_status`, `dental_status`), return 'Normal', 'Abnormal', or null, with specifics in `vital_signs_details`, `gait_details`, `dental_abnormality`. For ENT/System fields (`otoscope_right_ear`, `otoscope_left_ear`, `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair`, `nose_d`, `throat_d`, `skin_d`, `hair_d`), extract the SPECIFIC finding directly (e.g. `'Wax'`, `'Ear Discharge'`, `'DNS'`, `'Tonsillitis'`, `'Normal'`, `'NAD'`) rather than bare `'Abnormal'`. If completely blank/unmarked, omit the key.
 - Canonical Clinical Terminology (recognize handwritten/ticked terms accurately):
   * Hair / Trichology (`hair_d`, `sys_hair`): Dandruff, Seborrheic dermatitis of scalp, Hair fall (Alopecia), Thinning of hair, Dry hair, Oily scalp, Androgenetic alopecia, Premature greying of hair, Dry and brittle hair, Excessively oily scalp, Scalp psoriasis, Scalp fungal infection, Tinea capitis, Pediculosis capitis (Head lice), Scalp folliculitis, Traction alopecia, Split ends, Receding hairline.
   * Skin / Dermatology (`skin_d`, `sys_skin`): Acne vulgaris, Dry skin (Xerosis), Rashes, Redness, Comedones (Blackheads and whiteheads), Eczema, Atopic dermatitis, Contact dermatitis, Seborrheic dermatitis, Fungal infections (Tinea), Ringworm, Scabies, Impetigo, Folliculitis, Urticaria (Hives), Psoriasis, Vitiligo, Hyperpigmentation / pigmentation, Excessive sweating (Hyperhidrosis), Skin allergies, Warts, Molluscum contagiosum, Skin tags, Acanthosis nigricans, Dandruff-associated skin lesions.
@@ -112,7 +113,7 @@ Rules:
   * Nose (`nose_d`, `sys_nose`): Deviated nasal septum (DNS), Nasal polyps, Sinusitis, Nasal congestion, Epistaxis (Nosebleed), Nasal discharge, Nasal obstruction.
 - Abdomen: If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal"). Never include "Existing" in abdomen.
 - Central Nervous System (CNS): If normal, extract strictly as "Normal" or "NAD" (whichever is indicated on paper; default "Normal").
-- Pediatric Social History: For paediatric / school screening sheets, children do not have smoking or alcohol history; return null or "N/A".
+- Pediatric Social History: For paediatric / school screening sheets, children do not have smoking or alcohol history; omit social history keys unless explicitly written.
 - Checkboxes, tick marks & options:
   * Any checkmark (✓), tick, diagonal slash (/), vertical stroke (|), dot, filled square, or circled option indicates selected (Yes or the chosen option).
   * Circled or underlined words (e.g. circled 'General Health', circled 'Male', circled 'Female', circled 'Normal', circled 'Unaided') indicate that option is selected.
@@ -163,31 +164,31 @@ Rules:
 - Examination Form (supports BOTH v9.7 `ASF-D&A-PCS-9.7` AND v11.0 `ASF-D&A-PCS-11.0/11/26`) Specific Fields & Checkboxes:
   * Checkbox Orientation Rule (IMPORTANT): On both v9.7 and v11.0, EVERY checkbox `[ ]` is placed immediately to the RIGHT of its label (`Label [ ]`), separated by `/`. Do NOT confuse a tick in `LabelA [✓] / LabelB [ ]` with `LabelB` — the mark inside/overlapping `[ ]` belongs strictly to the label on its LEFT!
   * Vital Signs & Gait (`vital_signs_status`, `vital_signs_details`, `gait_status`, `gait_details`):
-    - On v9.7 (`ASF-D&A-PCS-9.7`), a `VITAL SIGNS: Normal [ ] Abnormal [ ] Details: ____` row is present — extract `vital_signs_status` and `vital_signs_details` if marked/written. On v11.0 (`ASF-D&A-PCS-11.0/11/26`), this row is omitted; if absent, return `[null, 1]` for `vital_signs_status` and `vital_signs_details`.
+    - On v9.7 (`ASF-D&A-PCS-9.7`), a `VITAL SIGNS: Normal [ ] Abnormal [ ] Details: ____` row is present — extract `vital_signs_status` and `vital_signs_details` if marked/written. On v11.0 (`ASF-D&A-PCS-11.0/11/26`), this row is omitted; if absent/unmarked, omit `vital_signs_status` and `vital_signs_details`.
     - Gait: `Gait: Normal [ ] Abnormal [ ] Details: ____` (present on both v9.7 and v11.0).
   * Otoscope Findings (SEPARATE Right Ear & Left Ear):
     - Capture `otoscope_right_ear` (Right Ear R) and `otoscope_left_ear` (Left Ear L) independently as SEPARATE fields. Never collapse them into one field or guess 'Normal' if the section was left blank!
     - Exact checkboxes per ear: `Wax [ ] / Ear Discharge [ ] / Foreign body [ ]` (line 1), `Tympanic membrane perforation [ ]` (line 2), and `Others: ____` (line 3).
-    - If Normal/NAD/WNL/Clear is marked or written, extract 'Normal' or 'NAD'. If completely blank/unexamined, extract [null, 1].
+    - If Normal/NAD/WNL/Clear is marked or written, extract 'Normal' or 'NAD'. If completely blank/unexamined, omit the key.
     - If any checkbox is ticked, extract ALL ticked conditions directly (e.g. 'Wax', 'Ear Discharge', 'Foreign body', 'Tympanic membrane perforation'). Never return bare 'Abnormal' when checkboxes/text are present.
     - CRITICAL for Others: If 'Others: ____' has handwritten or stamped text (e.g. 'Fungal debris', 'Otitis externa', 'Retracted TM', 'Dull TM', 'Erythema'), ALWAYS include 'Others: <handwritten text>' or append it directly (e.g. 'Wax; Others: Fungal debris').
   * Nose, Throat, Skin, Hair (SEPARATE fields):
     - Extract `sys_nose`, `sys_throat`, `sys_skin`, `sys_hair` independently.
-    - If NORMAL column is ticked or 'N'/'Normal'/'NAD'/'WNL' written, extract 'Normal' or 'NAD'. If left blank/unmarked, return [null, 1] (do NOT default blank to Normal).
-    - If SPECIFY DETAILS IF ABNORMAL has ANY written notes (e.g. 'DNS', 'Bilateral Tonsillitis Grade 2', 'Pityriasis alba', 'Pediculosis'), extract that SPECIFIC abnormality text directly into `sys_nose`, `sys_throat`, `sys_skin`, or `sys_hair` instead of bare 'Abnormal'! Recognize canonical terms across Nose (Deviated nasal septum (DNS), Nasal polyps, Sinusitis, Nasal congestion, Epistaxis (Nosebleed), Nasal discharge, Nasal obstruction), Throat (Tonsillitis, Enlarged tonsils, Tonsillectomy, Pharyngitis, Laryngitis, Sore throat, Hoarseness of voice, Recurrent throat infections, Oral ulcers, Enlarged adenoids, Adenoidectomy), Skin (Acne vulgaris, Dry skin (Xerosis), Rashes, Redness, Comedones (Blackheads and whiteheads), Eczema, Atopic dermatitis, Contact dermatitis, Seborrheic dermatitis, Fungal infections (Tinea), Ringworm, Scabies, Impetigo, Folliculitis, Urticaria (Hives), Psoriasis, Vitiligo, Hyperpigmentation / pigmentation, Excessive sweating (Hyperhidrosis), Skin allergies, Warts, Molluscum contagiosum, Skin tags, Acanthosis nigricans, Dandruff-associated skin lesions), and Hair/Trichology (Dandruff, Seborrheic dermatitis of scalp, Hair fall (Alopecia), Thinning of hair, Dry hair, Oily scalp, Androgenetic alopecia, Premature greying of hair, Dry and brittle hair, Excessively oily scalp, Scalp psoriasis, Scalp fungal infection, Tinea capitis, Pediculosis capitis (Head lice), Scalp folliculitis, Traction alopecia, Split ends, Receding hairline).
+    - If NORMAL column is ticked or 'N'/'Normal'/'NAD'/'WNL' written, extract 'Normal' or 'NAD'. If left blank/unmarked, omit the key (do NOT default blank to Normal).
+    - If SPECIFY DETAILS IF ABNORMAL has ANY written notes (e.g. 'DNS', 'Bilateral Tonsillitis Grade 2', 'Pityriasis alba', 'Pediculosis'), extract that SPECIFIC abnormality text directly into `sys_nose`, `sys_throat`, `sys_skin`, or `sys_hair` instead of bare 'Abnormal', using the Canonical Clinical Terminology listed above!
   * OTHER SYSTEMS EXAMINATION: Extract all handwritten text or notes in 'OTHER SYSTEMS EXAMINATION' (RS, CVS, Abdomen, CNS, or any other findings) into `sys_other_systems`. For Abdomen and CNS when normal, use 'Normal' or 'NAD'.
   * Vision: Exact checkboxes: `Unaided [ ] / Aided - Glass [ ] Lens [ ] / Not brought glass [ ] / couldn't be Assessed [ ]`. Remember each `[ ]` belongs to the label to its LEFT! Extract the selected category into `vision_aid_status`. Distant visual acuity `6/`___ for `RIGHT EYE` and `LEFT EYE` into `vision_distant_right` and `vision_distant_left`.
   * Dental (CRITICAL — supports BOTH v9.7 `DENTAL | NORMAL | ABNORMALITY | ADVICE` and v11.0 `DENTAL | NORMAL | ABNORMALITY`):
-    - Extract `dental_status` ('Normal' or 'Abnormal'), `dental_abnormality` (specific abnormality), AND `dental_advice` (if a Dental ADVICE column/text is present on v9.7; if absent on v11.0, return `[null, 1]` for `dental_advice`).
+    - Extract `dental_status` ('Normal' or 'Abnormal'), `dental_abnormality` (specific abnormality), AND `dental_advice` (if a Dental ADVICE column/text is present on v9.7; if absent on v11.0 or blank, omit `dental_advice`).
     - Inside the `ABNORMALITY` cell, inspect the exact 3-line layout pixel-by-pixel (each `[ ]` box is to the RIGHT of its label):
       * Line 1: `Caries [ ] / Calculus [ ] / Gingivitis [ ] / Plaque [ ] / Stains [ ]`
       * Line 2: `Malocclusion [ ] / Mobile Teeth [ ] / Fractured Tooth[ ] / Fluorosis[ ]`
       * Line 3: `Others: ____`
     - Inspect every `[ ]` box (and the `NORMAL` cell) for any pen stroke: checkmark (✓), tick, diagonal slash (/), cross (✗), dot (•), shaded square, or circled word.
     - NEVER extract unticked/empty printed labels (`[ ]`). Only extract checkbox labels whose `[ ]` box to their right actually has a pen mark!
-    - If `NORMAL` cell is ticked (or 'N'/'Normal'/'NAD'/'WNL' written) and NO abnormality boxes are ticked, set `dental_status`='Normal' and `dental_abnormality`=null.
+    - If `NORMAL` cell is ticked (or 'N'/'Normal'/'NAD'/'WNL' written) and NO abnormality boxes are ticked, set `dental_status`='Normal' and omit `dental_abnormality`.
     - If ONE OR MORE of the 9 ABNORMALITY boxes are ticked or handwritten notes/tooth numbers appear in `Others: ____` (e.g. `irt 36`, `LL6`, `lower anteriors`), ALWAYS set `dental_status`='Abnormal' AND extract ALL ticked box labels + written notes into `dental_abnormality` (e.g. 'Caries, Calculus' or 'Caries; Others: Crowding irt lower anteriors').
-    - Never return bare 'Yes' or 'Abnormal' in `dental_abnormality` when ticked boxes or written terms are visible. If the Dental section is completely blank/unmarked, return [null, 1] for both.
+    - Never return bare 'Yes' or 'Abnormal' in `dental_abnormality` when ticked boxes or written terms are visible. If the Dental section is completely blank/unmarked, omit both keys.
   * Doctor's Advice (`doctor_advice`): Transcribe 'Doctor’s Advice: ____' (located directly below the Dental table) into `doctor_advice`.
   * Specialist Referred to (`specialist_referred_to`): Transcribe 'Specialist Referred to: ____'.
 - Numerical fidelity:
@@ -1559,16 +1560,16 @@ def merge_multipage_normalized_records(
         if not _is_field_populated(merged_fields.get(m_key)):
             final_missing_fields.append(m_key)
 
-    # Reconcile uncertain fields
+    # Reconcile uncertain fields: omitted blanks (status='empty', conf >= 0.60) are never uncertain;
+    # explicit illegible/low-confidence fields (e.g. [null, 0.3]) stay flagged even if also required.
     final_uncertain_fields: List[str] = []
     for k, v in merged_fields.items():
         if not isinstance(v, dict):
             continue
-        conf = float(v.get("confidence") or 1.0)
+        conf = float(v["confidence"]) if v.get("confidence") is not None else 1.0
         status = v.get("status")
         if status in ("unreadable", "format_warning", "implausible_vitals", "conflict_warning") or conf < 0.60:
-            if k not in final_missing_fields:
-                final_uncertain_fields.append(k)
+            final_uncertain_fields.append(k)
 
     return {
         "template_id": p1_tid,
@@ -1625,12 +1626,25 @@ def extract(
     if not record_id:
         record_id = f"rec_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{os.urandom(3).hex()}"
 
-    # Step 1: Duplicate image fingerprint check (24-hour cache reuse)
+    # Step 1: Duplicate image fingerprint check (24-hour cache reuse across SQLite & PostgreSQL)
     img_hash = database.compute_scan_hash(student_form_bytes, health_assessment_bytes)
+    p1_hash = database.compute_page_hash(student_form_bytes)
+    p2_hash = database.compute_page_hash(health_assessment_bytes)
     pg_mode = database.is_postgres_mode(target_db)
     cached = None
-    if not pg_mode:
+    prior_scan = None
+    if pg_mode:
+        try:
+            from backend.services.postgres_service import postgres_service
+            cached = postgres_service.get_recent_scan_by_hash(img_hash, org_id=org_id, max_hours=24)
+            if not cached and record_id:
+                prior_scan = postgres_service.get_recent_record_scan_for_retake(record_id, org_id=org_id, max_hours=24)
+        except Exception as pg_cache_err:
+            logger.debug("PG scan hash lookup notice: %s", pg_cache_err)
+    else:
         cached = database.get_recent_scan_by_hash(img_hash, org_id=org_id, max_hours=24, db_path=target_db)
+        if not cached and record_id:
+            prior_scan = database.get_recent_record_scan_for_retake(record_id, org_id=org_id, max_hours=24, db_path=target_db)
     if cached:
         logger.info("Identical images scanned within 24h; returning cached extraction without calling AI")
         cached["cached"] = True
@@ -1845,18 +1859,39 @@ def extract(
                 "http_status": 503,
             }
 
+    # Step 2b: Detect single-page retake when only Page 1 or Page 2 changed for this record
+    retake_page_num: Optional[int] = None
+    kept_prior_fields: Optional[Dict[str, Any]] = None
+    if prior_scan and isinstance(prior_scan, dict):
+        prior_fields_map = (prior_scan.get("data") or {}).get("fields") or prior_scan.get("fields") or {}
+        prior_uncertain = set(prior_scan.get("uncertain_fields") or [])
+        if prior_fields_map and prior_scan.get("page1_hash") == p1_hash and prior_scan.get("page2_hash") != p2_hash:
+            p1_exclusive = set(PAGE1_DEMOGRAPHIC_KEYS) - set(SHARED_LINKING_KEYS)
+            if not (prior_uncertain & p1_exclusive):
+                retake_page_num = 2
+                kept_prior_fields = prior_fields_map
+        elif prior_fields_map and prior_scan.get("page2_hash") == p2_hash and prior_scan.get("page1_hash") != p1_hash:
+            p2_exclusive = set(PAGE2_EXAMINATION_KEYS) - set(SHARED_LINKING_KEYS)
+            if not (prior_uncertain & p2_exclusive):
+                retake_page_num = 1
+                kept_prior_fields = prior_fields_map
+
     extraction_exc = None
     extraction_res = None
     try:
         try:
-            extraction_res = service.extract_from_images(
+            ext_kwargs = dict(
                 student_form_bytes=student_form_bytes,
                 student_form_mime="image/jpeg",
                 health_assessment_bytes=health_assessment_bytes,
                 health_assessment_mime="image/jpeg",
                 prompt=prompt_to_use,
-                target_group=resolved_family
+                target_group=resolved_family,
             )
+            if retake_page_num in (1, 2) and kept_prior_fields:
+                ext_kwargs["single_page_number"] = retake_page_num
+                ext_kwargs["prior_fields"] = kept_prior_fields
+            extraction_res = service.extract_from_images(**ext_kwargs)
         except TypeError:
             extraction_res = service.extract_from_images(
                 student_form_bytes=student_form_bytes,
@@ -2047,9 +2082,30 @@ def extract(
     extraction_res["hash"] = img_hash
     extraction_res["http_status"] = 200
 
-    # Cache scan hash for 24-hour duplicate suppression
-    if record_id and not pg_mode:
-        database.save_scan_hash(img_hash, record_id, org_id, extraction_res, db_path=target_db)
+    # Cache scan hash for 24-hour duplicate suppression & single-page retake reuse
+    if pg_mode:
+        try:
+            from backend.services.postgres_service import postgres_service
+            postgres_service.save_scan_hash(
+                img_hash,
+                record_id or "",
+                org_id,
+                extraction_res,
+                page1_hash=p1_hash,
+                page2_hash=p2_hash,
+            )
+        except Exception as pg_save_err:
+            logger.debug("PG scan hash save skipped: %s", pg_save_err)
+    elif record_id:
+        database.save_scan_hash(
+            img_hash,
+            record_id,
+            org_id,
+            extraction_res,
+            db_path=target_db,
+            page1_hash=p1_hash,
+            page2_hash=p2_hash,
+        )
 
     return extraction_res
 

@@ -7289,7 +7289,9 @@ export function renderAdminAiBillingCard(billing) {
   if ($('ai-cost-per-scan-tokens')) {
     const tIn = Number(perScan.tokens_in || 0).toLocaleString();
     const tOut = Number(perScan.tokens_out || 0).toLocaleString();
-    $('ai-cost-per-scan-tokens').textContent = `${tIn} in + ${tOut} out`;
+    const cachedTok = Number(perScan.cache_read_tokens || 0);
+    const cacheTag = cachedTok > 0 ? ` · ${cachedTok.toLocaleString()} cached` : '';
+    $('ai-cost-per-scan-tokens').textContent = `${tIn} in + ${tOut} out${cacheTag}`;
   }
   if ($('ai-cost-total-scans')) {
     $('ai-cost-total-scans').textContent = Number(totals.total_scans || billing.used_scans || 0).toLocaleString();

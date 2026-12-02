@@ -347,3 +347,67 @@ def test_app_probes_recovery_before_503_supabase_unavailable(monkeypatch):
     # Reaches auth guard -> 401 MISSING_TOKEN instead of 503 SUPABASE_UNAVAILABLE!
     assert r_camps.status_code == 401
     assert state["up"] is True
+
+
+def test_pg_scan_hash_cache_and_chronological_retake_ordering():
+    """PostgresService caches/retrieves 24h image hashes and build_ai_cost_summary marks newer repeat as Retake."""
+    import json
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+    from backend.services.postgres_service import PostgresService
+    from backend.services.unified_pipeline import build_ai_cost_summary
+
+    pg = PostgresService(url="https://example.supabase.co", key="test_key")
+    org_uuid = "c86603d7-1916-4ee8-bcb8-28c73252fbd3"
+    stored_payload = {}
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        stored_payload.update(json or {})
+        m = MagicMock(status_code=201)
+        return m
+
+    pg._session.post = MagicMock(side_effect=_fake_post)
+    pg.save_scan_hash(
+        image_hash="pair_hash_abc123",
+        record_id="rec_pg_hash_1",
+        org_id=org_uuid,
+        result_data={
+            "success": True,
+            "data": {"person_name": "Lathika", "fields": {"person_name": ["Lathika", 0.98]}},
+            "calls": [{"success": True, "tokens_in": 12000}],
+        },
+        page1_hash="p1_h",
+        page2_hash="p2_h",
+    )
+    assert stored_payload["file_type"] == "scan_hash_cache"
+    snap = json.loads(stored_payload["storage_path"])
+    assert snap["page1_hash"] == "p1_h"
+    assert snap["calls"] == []
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    pg._session.get = MagicMock(return_value=MagicMock(
+        status_code=200,
+        json=lambda: [{
+            "id": stored_payload["id"],
+            "record_id": "rec_pg_hash_1",
+            "storage_path": stored_payload["storage_path"],
+            "created_at": now_iso,
+        }],
+    ))
+    hit = pg.get_recent_scan_by_hash("pair_hash_abc123", org_id=org_uuid)
+    assert hit is not None
+    assert hit["duplicate_suppressed"] is True
+    assert hit["usage"]["cost_rs"] == 0.0
+    retake_prior = pg.get_recent_record_scan_for_retake("rec_pg_hash_1", org_id=org_uuid)
+    assert retake_prior is not None and retake_prior["page2_hash"] == "p2_h"
+
+    # Chronological retake detection: newest scan (12:17:39) is Retake, older scan (12:17:22) is primary
+    events_desc = [
+        {"record_id": "rec_1", "person_name": "LATHIKA", "created_at": "2026-12-02T12:17:39Z", "tokens_in": 6000, "tokens_out": 800, "cost_rs": 3.0},
+        {"record_id": "rec_1", "person_name": "LATHIKA", "created_at": "2026-12-02T12:17:22Z", "tokens_in": 11500, "tokens_out": 1600, "cost_rs": 5.6},
+    ]
+    summary = build_ai_cost_summary(total_records=1, usage_events=events_desc, usd_inr=97.0)
+    assert summary["recent_scans"][0]["created_at"] == "2026-12-02T12:17:39Z"
+    assert summary["recent_scans"][0]["is_retake"] is True
+    assert summary["recent_scans"][1]["created_at"] == "2026-12-02T12:17:22Z"
+    assert summary["recent_scans"][1]["is_retake"] is False

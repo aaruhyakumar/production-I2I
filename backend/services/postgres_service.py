@@ -1780,6 +1780,120 @@ class PostgresService:
             logger.warning("Could not persist ai_usage_log event: %s", e)
             return None
 
+    def _read_scan_hash_row(
+        self,
+        query_filter: str,
+        org_id: str,
+        max_hours: int = 24,
+    ) -> Optional[Dict[str, Any]]:
+        """Read and validate a recent scan_hash_cache row from public.files within max_hours."""
+        if not org_id or not _is_valid_uuid_str(org_id):
+            return None
+        try:
+            from backend.database import is_valid_cached_extraction
+        except ImportError:
+            from database import is_valid_cached_extraction
+
+        url = (
+            f"{self.supabase_url}/rest/v1/files"
+            f"?file_type=eq.scan_hash_cache&org_id=eq.{urllib.parse.quote(str(org_id), safe='')}"
+            f"&{query_filter}&select=id,record_id,storage_path,created_at&order=created_at.desc&limit=1"
+        )
+        try:
+            r = self._session.get(url, headers=self._headers(), timeout=5)
+            if r.status_code != 200 or not r.json():
+                return None
+            row = r.json()[0]
+            created_raw = row.get("created_at")
+            if not created_raw:
+                return None
+            created_at = datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            if ((datetime.now(timezone.utc) - created_at).total_seconds() / 3600.0) > max_hours:
+                return None
+            cached = json.loads(row.get("storage_path") or "{}")
+            if is_valid_cached_extraction(cached):
+                cached.setdefault("original_record_id", row.get("record_id"))
+                return cached
+        except Exception as e:
+            logger.debug("PG scan hash cache lookup skipped: %s", e)
+        return None
+
+    def get_recent_scan_by_hash(
+        self,
+        image_hash: str,
+        org_id: str,
+        max_hours: int = 24,
+    ) -> Optional[Dict[str, Any]]:
+        """Return 24h cached extraction for identical two-page image fingerprint in PostgreSQL mode."""
+        if not image_hash:
+            return None
+        q_hash = urllib.parse.quote(str(image_hash), safe="")
+        cached = self._read_scan_hash_row(f"original_filename=eq.{q_hash}", org_id=org_id, max_hours=max_hours)
+        if not cached:
+            return None
+        cached["duplicate_suppressed"] = True
+        cached["calls"] = []
+        cached["usage"] = {"tokens_in": 0, "tokens_out": 0, "tokens_think": 0, "cost_rs": 0.0, "cached_hit": True}
+        return cached
+
+    def get_recent_record_scan_for_retake(
+        self,
+        record_id: Optional[str],
+        org_id: str,
+        max_hours: int = 24,
+    ) -> Optional[Dict[str, Any]]:
+        """Return latest scan_hash_cache entry for (record_id, org_id) to power single-page retake."""
+        if not record_id:
+            return None
+        q_rec = urllib.parse.quote(str(record_id), safe="")
+        return self._read_scan_hash_row(f"record_id=eq.{q_rec}", org_id=org_id, max_hours=max_hours)
+
+    def save_scan_hash(
+        self,
+        image_hash: str,
+        record_id: str,
+        org_id: str,
+        result_data: Dict[str, Any],
+        page1_hash: Optional[str] = None,
+        page2_hash: Optional[str] = None,
+    ) -> None:
+        """Persist extraction snapshot by image hash in public.files for 24h dedup and single-page retake."""
+        if not image_hash or not org_id or not _is_valid_uuid_str(org_id):
+            return
+        try:
+            from backend.database import build_cached_scan_snapshot
+        except ImportError:
+            from database import build_cached_scan_snapshot
+
+        snapshot = build_cached_scan_snapshot(result_data, page1_hash=page1_hash, page2_hash=page2_hash)
+        serialized = json.dumps(snapshot)
+        cache_id = f"shash_{str(org_id)[:8]}_{str(image_hash)[:24]}"
+        payload = {
+            "id": cache_id,
+            "org_id": str(org_id),
+            "record_id": str(record_id) if record_id else None,
+            "file_type": "scan_hash_cache",
+            "original_filename": str(image_hash),
+            "storage_path": serialized,
+            "mime_type": "application/json",
+            "file_size": len(serialized),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            self._session.post(
+                f"{self.supabase_url}/rest/v1/files",
+                headers={**self._headers(), "Prefer": "resolution=merge-duplicates"},
+                json=payload,
+                timeout=5,
+            )
+        except Exception as e:
+            logger.debug("PG scan hash cache save skipped: %s", e)
+        except Exception as e:
+            logger.warning("Could not persist ai_usage_log event: %s", e)
+            return None
+
     def list_ai_usage_events(self, community_ids: List[str], limit: int = 500) -> List[Dict[str, Any]]:
         """Fetch stored per-scan Claude token metering events for the given communities."""
         valid_comms = [str(c).strip() for c in (community_ids or []) if _is_valid_uuid_str(c)]

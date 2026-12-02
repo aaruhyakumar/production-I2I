@@ -109,10 +109,16 @@ Return strictly a JSON object."""
     ) -> Dict[str, Any]:
         """Validate single field against template rules and apply scoped glossary normalization."""
         raw_text = str(raw_val.get("raw_text") or "").strip()
-        confidence = float(raw_val.get("confidence") or 0.8)
+        raw_conf = raw_val.get("confidence")
+        confidence = float(raw_conf) if raw_conf is not None else 0.8
         field_type = field_def.get("type", "short_text")
         scope = field_def.get("glossary_scope")
         validation_regex = field_def.get("validation")
+
+        def _blank_or_unreadable() -> Dict[str, Any]:
+            if confidence <= 0.5:
+                return wrap_field_value(raw_text=raw_text, normalized_value=None, confidence=confidence, is_unreadable=True)
+            return wrap_field_value(raw_text=raw_text, normalized_value=None, confidence=confidence, status="empty")
 
         # Explicitly ensure gender fields receive gender scope
         if field_def.get("key") in ("gender", "sex", "patient_gender") or field_type == "gender":
@@ -130,7 +136,9 @@ Return strictly a JSON object."""
                     crop_bbox=field_def.get("page_region"),
                     rule_applied="atr_negative_noted"
                 )
-            if not raw_text or raw_clean in ("unreadable", "illegible", "???") or confidence < 0.25:
+            if not raw_text:
+                return _blank_or_unreadable()
+            if raw_clean in ("unreadable", "illegible", "???") or confidence < 0.25:
                 return wrap_field_value(raw_text=raw_text, normalized_value=None, confidence=confidence, is_unreadable=True)
             deg_match = re.match(r'^\s*(\d+(?:\.\d+)?)\s*(?:°|deg|degrees)?\s*$', raw_text, re.IGNORECASE)
             if deg_match:
@@ -153,11 +161,13 @@ Return strictly a JSON object."""
                 rule_applied="atr_ambiguous_format_warning"
             )
 
-        # Invariant 1: Unreadable handling
-        if not raw_text or raw_text.lower() in ("unreadable", "illegible", "???", "none", "nil"):
-            if not raw_text or raw_text.lower() in ("none", "nil"):
-                return wrap_field_value(raw_text=raw_text, normalized_value=None, confidence=confidence, status="empty")
+        # Invariant 1: Unreadable handling vs omitted blank handling
+        if not raw_text:
+            return _blank_or_unreadable()
+        if raw_text.lower() in ("unreadable", "illegible", "???"):
             return wrap_field_value(raw_text=raw_text, normalized_value=None, confidence=0.1, is_unreadable=True)
+        if raw_text.lower() in ("none", "nil"):
+            return wrap_field_value(raw_text=raw_text, normalized_value=None, confidence=confidence, status="empty")
 
         # Apply Scoped Glossary Normalization
         norm_result = self.glossary.normalize_text(raw_text, scope=scope, field_key=field_def.get("key"))

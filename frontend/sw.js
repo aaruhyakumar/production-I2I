@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261202_v80_supabase_resilience';
+const CACHE_VERSION = 'ink2i-v20261202_v81_prompt_cache_omit_blanks';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
