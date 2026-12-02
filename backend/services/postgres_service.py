@@ -1559,6 +1559,15 @@ class PostgresService:
             return r.json()[0]
         return None
 
+    def update_file_storage_path(self, file_id: str, storage_path: str) -> bool:
+        r = self._session.patch(
+            f"{self.supabase_url}/rest/v1/files?id=eq.{file_id}",
+            headers=self._headers(),
+            json={"storage_path": storage_path},
+            timeout=5
+        )
+        return r.status_code in (200, 204)
+
     # -------------------------------------------------------------------------
     # TEST DATA CLEANUP
     # -------------------------------------------------------------------------

@@ -6494,6 +6494,22 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     json.dump(job_record, jf)
             except Exception:
                 pass
+            if database.is_postgres_mode(db_path) and is_valid_uuid(str(target_org)):
+                try:
+                    from backend.services.postgres_service import postgres_service
+                    job_json = json.dumps(job_record)
+                    postgres_service.create_file_record({
+                        "id": job_id,
+                        "org_id": str(target_org),
+                        "record_id": record_id,
+                        "file_type": "extract_job",
+                        "original_filename": f"{job_id}.json",
+                        "storage_path": job_json,
+                        "mime_type": "application/json",
+                        "file_size": len(job_json),
+                    })
+                except Exception as pg_job_err:
+                    logger.warning("Failed to persist extraction job %s to Postgres: %s", job_id, pg_job_err)
 
             def _bg_worker():
                 payload_res, status_res = _execute_extract_sync()
@@ -6512,6 +6528,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     os.replace(tmp_path, job_file)
                 except Exception:
                     pass
+                if database.is_postgres_mode(db_path):
+                    try:
+                        from backend.services.postgres_service import postgres_service
+                        postgres_service.update_file_storage_path(job_id, json.dumps(updated_snapshot))
+                    except Exception as pg_upd_err:
+                        logger.warning("Failed to update extraction job %s in Postgres: %s", job_id, pg_upd_err)
 
             threading.Thread(target=_bg_worker, daemon=True).start()
             return jsonify({
@@ -6546,6 +6568,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                         job = json.load(jf) or {}
                 except Exception:
                     job = {}
+        if not job and database.is_postgres_mode(db_path):
+            try:
+                from backend.services.postgres_service import postgres_service
+                f_rec = postgres_service.get_file_by_id(job_id)
+                if f_rec and f_rec.get("file_type") == "extract_job" and f_rec.get("storage_path"):
+                    job = json.loads(f_rec["storage_path"]) or {}
+            except Exception:
+                job = {}
         if not job:
             return jsonify({"error": "not_found", "message": "Extraction job not found."}), 404
         caller_id = str(getattr(g, "user_id", None) or "")
