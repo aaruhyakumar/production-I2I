@@ -92,3 +92,51 @@ def test_claude_service_successful_extraction(mock_post):
     content_blocks = messages[0].get("content", [])
     assert any(b.get("type") == "image" for b in content_blocks)
     assert any(b.get("type") == "text" for b in content_blocks)
+
+
+@patch("backend.services.unified_pipeline.requests.post")
+def test_claude_service_parses_preamble_and_fenced_json(mock_post):
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "content": [
+            {
+                "type": "text",
+                "text": (
+                    "Here are the extracted fields:\n"
+                    "```json\n"
+                    '{"person_name": ["Aarav K", 0.96], "age": ["11", 0.94], "gender": ["Male", 0.99],}\n'
+                    "```\n"
+                    "Please review carefully."
+                ),
+            }
+        ],
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    }
+    mock_post.return_value = mock_resp
+
+    service = ClaudeService(api_key="sk-ant-valid_testing_key")
+    img = _valid_test_image_bytes()
+    res = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
+    assert res["success"] is True
+    assert res["data"]["person_name"] == "Aarav K"
+    assert res["data"]["age"] == "11"
+    assert res["data"]["gender"] == "Male"
+
+
+@patch("backend.services.unified_pipeline.requests.post")
+def test_claude_service_rejects_unparseable_output_instead_of_blank_success(mock_post):
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "content": [{"type": "text", "text": "Sorry, I could not read this form."}],
+        "usage": {"input_tokens": 100, "output_tokens": 20},
+    }
+    mock_post.return_value = mock_resp
+
+    service = ClaudeService(api_key="sk-ant-valid_testing_key")
+    img = _valid_test_image_bytes()
+    res = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
+    assert res["success"] is False
+    assert res["code"] == "EXTRACTION_PARSE_FAILED"
+    assert mock_post.call_count == 2

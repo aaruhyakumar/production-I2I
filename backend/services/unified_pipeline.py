@@ -706,31 +706,24 @@ class UnifiedAIPipeline(AIService):
                 err_res["http_status"] = 422 if sc == 400 else sc
             return err_res
 
-        # 3. Parse JSON & Validate Schema
+        # 3. Parse JSON & Validate Schema (handles markdown fences, preamble text, trailing commas, nested objects)
         t_norm_start = time.monotonic()
         raw_text = primary_res.get("raw_text", "")
-        clean_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.MULTILINE)
-
-        parsed_data = {}
-        try:
-            parsed_data = json.loads(clean_text)
-            if isinstance(parsed_data, list) and len(parsed_data) > 0 and isinstance(parsed_data[0], dict):
-                parsed_data = parsed_data[0]
-        except Exception as parse_err:
-            logger.warning("Primary model output is not valid JSON: %s", parse_err)
-            parsed_data = {}
-
-        sanitized = validate_and_sanitize_extraction(parsed_data)
+        sanitized = validate_and_sanitize_extraction(raw_text)
+        if not sanitized.get("schema_valid") or not sanitized.get("fields"):
+            logger.warning("Primary model output could not be parsed into structured fields (len=%d)", len(raw_text or ""))
         schema_norm_duration_ms = round((time.monotonic() - t_norm_start) * 1000, 2)
 
         # 4. Evaluate Server-side Escalation Rules
         should_escalate, esc_reason = self._should_escalate(sanitized)
 
-        # 5. Fallback Model Escalation if required
-        if should_escalate and self.fallback_model and self.fallback_model != self.model:
-            logger.info("Escalation triggered (%s). Re-running on fallback model: %s", esc_reason, self.fallback_model)
+        # 5. Fallback Model Escalation (or single retry when primary output was unparseable)
+        unparseable_primary = not sanitized.get("schema_valid") or not sanitized.get("fields")
+        retry_model = self.fallback_model or self.model
+        if (should_escalate and self.fallback_model and self.fallback_model != self.model) or (unparseable_primary and retry_model):
+            logger.info("Escalation/retry triggered (%s). Re-running on model: %s", esc_reason, retry_model)
             fb_res = self._call_model(
-                model=self.fallback_model,
+                model=retry_model,
                 prompt=prompt_text,
                 p1_bytes=p1_opt,
                 p2_bytes=p2_opt,
@@ -742,16 +735,23 @@ class UnifiedAIPipeline(AIService):
 
             if fb_res.get("success"):
                 fb_text = fb_res.get("raw_text", "")
-                fb_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", fb_text.strip(), flags=re.MULTILINE)
-                try:
-                    fb_data = json.loads(fb_clean)
-                    if isinstance(fb_data, list) and len(fb_data) > 0 and isinstance(fb_data[0], dict):
-                        fb_data = fb_data[0]
-                    sanitized = validate_and_sanitize_extraction(fb_data)
+                fb_sanitized = validate_and_sanitize_extraction(fb_text)
+                if fb_sanitized.get("schema_valid") and fb_sanitized.get("fields"):
+                    sanitized = fb_sanitized
                     sanitized["escalated"] = True
                     sanitized["escalation_reason"] = esc_reason
-                except Exception as fb_parse_err:
-                    logger.warning("Fallback model output could not be parsed: %s", fb_parse_err)
+                else:
+                    logger.warning("Fallback/retry model output could not be parsed (len=%d)", len(fb_text or ""))
+
+        if not sanitized.get("schema_valid") or not sanitized.get("fields"):
+            return {
+                "success": False,
+                "error": "AI returned an unreadable or invalid response. Please try again.",
+                "code": "EXTRACTION_PARSE_FAILED",
+                "http_status": 422,
+                "manual_entry_allowed": True,
+                "calls": calls,
+            }
 
         total_tokens_in = sum(c.get("tokens_in", 0) for c in calls if c.get("success"))
         total_tokens_out = sum(c.get("tokens_out", 0) for c in calls if c.get("success"))
