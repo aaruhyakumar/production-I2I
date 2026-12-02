@@ -188,11 +188,26 @@ export default function App() {
       const maxDocs = (data && typeof data.maxNumDocuments === 'number') ? data.maxNumDocuments : 2;
       const targetPageIndex = (data && data.targetPageIndex !== undefined) ? data.targetPageIndex : null;
 
-      const scanResult = await DocumentScanner.scanDocument({
+      // Allow Android Activity to resume cleanly after camera permission dialog
+      await new Promise((resolve) => setTimeout(resolve, 250));
+
+      const scanOpts = {
         maxNumDocuments: maxDocs,
         croppedImageQuality: 90,
         responseType: ResponseType.Base64,
-      });
+      };
+
+      let scanResult;
+      try {
+        scanResult = await DocumentScanner.scanDocument(scanOpts);
+      } catch (firstErr) {
+        if (String(firstErr?.message || firstErr).includes('NullPointerException')) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          scanResult = await DocumentScanner.scanDocument(scanOpts);
+        } else {
+          throw firstErr;
+        }
+      }
 
       const scanId = Date.now();
       if (scanResult && scanResult.status === 'success' && scanResult.scannedImages && scanResult.scannedImages.length > 0) {
