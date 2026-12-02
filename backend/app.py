@@ -1749,9 +1749,18 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         new_code = database.generate_unique_camp_code(db_path)
         now = datetime.now(timezone.utc).isoformat()
-        with database.get_db_connection(db_path) as conn:
-            conn.execute("UPDATE camps SET camp_code = ?, updated_at = ? WHERE id = ?;", (new_code, now, camp_id))
-            conn.commit()
+        if database.is_postgres_mode(db_path):
+            if is_supabase_enabled():
+                supabase_service._session.patch(
+                    f"{supabase_service.url}/rest/v1/camps?id=eq.{camp_id}",
+                    headers=supabase_service._headers(),
+                    json={"camp_code": new_code, "updated_at": now},
+                    timeout=5,
+                )
+        else:
+            with database.get_db_connection(db_path) as conn:
+                conn.execute("UPDATE camps SET camp_code = ?, updated_at = ? WHERE id = ?;", (new_code, now, camp_id))
+                conn.commit()
         updated = database.get_camp_by_id(camp_id, db_path) or {**camp, "camp_code": new_code}
         return jsonify({"success": True, "camp": updated, "camp_code": new_code}), 200
 
@@ -2985,7 +2994,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         person_name = data.get("person_name", "")
         phone = data.get("phone", "")
         exclude_id = data.get("exclude_id")
-        res = database.check_duplicate_record(camp_id, person_name, phone, exclude_id, db_path)
+        res = {"is_duplicate": False}
+        if not database.is_postgres_mode(db_path):
+            res = database.check_duplicate_record(camp_id, person_name, phone, exclude_id, db_path)
         if not res.get("is_duplicate") and is_supabase_enabled():
             caller_comms = get_caller_communities()
             real_comms = [c for c in caller_comms if is_valid_uuid(c)]
@@ -4472,7 +4483,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             except Exception as e:
                 logger.warning("Supabase community_members lookup notice: %s", e)
 
-        if not members:
+        if not members and not database.is_postgres_mode(db_path):
             with database.get_db_connection(db_path) as conn:
                 cur = conn.cursor()
                 cur.execute(
@@ -5692,19 +5703,23 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     "email_verification_required": True
                 }), 502
 
-            # Initialize local record keyed by Supabase UUID
+            # Initialize local record keyed by Supabase UUID (SQLite mode only)
             # Security Rule: Supplying community_code does NOT grant active membership during signup
             now = datetime.now(timezone.utc).isoformat()
-            with database.get_db_connection(db_path) as conn:
-                cur = conn.cursor()
-                cur.execute("SELECT id FROM doctors WHERE id = ? OR LOWER(email) = LOWER(?);", (user_id, email))
-                if not cur.fetchone():
-                    cur.execute(
-                        """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-                        (user_id, user_id, email, full_name, specialization, None, comm["code"] if comm else None, app_role, now, now)
-                    )
-                    conn.commit()
+            if not database.is_postgres_mode(db_path):
+                try:
+                    with database.get_db_connection(db_path) as conn:
+                        cur = conn.cursor()
+                        cur.execute("SELECT id FROM doctors WHERE id = ? OR LOWER(email) = LOWER(?);", (user_id, email))
+                        if not cur.fetchone():
+                            cur.execute(
+                                """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                                (user_id, user_id, email, full_name, specialization, None, comm["code"] if comm else None, app_role, now, now)
+                            )
+                            conn.commit()
+                except Exception as sql_su_err:
+                    logger.debug("SQLite signup doctor mirror skipped: %s", sql_su_err)
 
             resp_payload = {
                 "success": True,
@@ -5920,18 +5935,27 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             if auth_email:
                 allowed_identifiers.add(auth_email)
             # Query actual doctor record strictly from database without demo fallback
-            with database.get_db_connection(db_path) as conn:
-                cur = conn.cursor()
-                cur.execute(
-                    "SELECT id, auth_id, email, full_name FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);",
-                    (str(auth_user_id), str(auth_user_id), auth_email)
-                )
-                actual_row = cur.fetchone()
-                if actual_row:
+            if database.is_postgres_mode(db_path):
+                from backend.services.postgres_service import postgres_service
+                pg_doc = postgres_service.get_doctor_profile(str(auth_user_id))
+                if pg_doc:
                     for field in ("id", "auth_id", "email", "full_name"):
-                        val = actual_row[field]
+                        val = pg_doc.get(field)
                         if val:
                             allowed_identifiers.add(str(val).lower())
+            else:
+                with database.get_db_connection(db_path) as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT id, auth_id, email, full_name FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);",
+                        (str(auth_user_id), str(auth_user_id), auth_email)
+                    )
+                    actual_row = cur.fetchone()
+                    if actual_row:
+                        for field in ("id", "auth_id", "email", "full_name"):
+                            val = actual_row[field]
+                            if val:
+                                allowed_identifiers.add(str(val).lower())
 
             if override_id.lower() not in allowed_identifiers:
                 return jsonify({
