@@ -415,7 +415,7 @@ export class OfflineQueue {
         // 5. Submit to backend
         this._emit('syncing', { id: entry.id, attempt: (entry.attempts || 0) + 1 });
         try {
-          const result = await extractFn(page1Blob, page2Blob, headersToSend);
+          const result = await extractFn(page1Blob, page2Blob, headersToSend, meta);
           // Confirm success before deletion: only delete when extractFn resolves without throwing
           await idbDelete(this._db, entry.id);
           stats.synced++;

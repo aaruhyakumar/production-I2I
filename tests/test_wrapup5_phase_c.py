@@ -99,5 +99,5 @@ def test_c2_frontend_draft_uuid_lifecycle():
     app_js = (ROOT / "frontend" / "js" / "app.js").read_text(encoding="utf-8")
     assert "draftRecordId: null" in app_js
     assert "_generateUuidV4" in app_js
-    assert "id: state.draftRecordId" in app_js
+    assert "id: draftId || undefined" in app_js and "state.draftRecordId" in app_js
     assert "state.draftRecordId = null;" in app_js

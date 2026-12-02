@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261128_v13';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261116_bug07';
-import { realtimeManager } from './realtime.js?v=20261125_rt_fix';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261202_v84';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261202_v84';
+import { realtimeManager } from './realtime.js?v=20261202_v84';
 
 
 // DOM Selector Utility
@@ -63,17 +63,119 @@ window.USE_TEMPLATE_UI = (urlParams && urlParams.get('use_template_ui') === '1')
 
 // Demo Mode & Secure Context Utilities
 export function isServerDemoMode() {
+  try {
+    const qp = new URLSearchParams(window.location.search);
+    if (qp.get('demo') === '0') return false;
+    if (qp.get('demo') === '1') return true;
+  } catch (e) { }
   if (window.SERVER_DEMO_MODE !== undefined) {
     return window.SERVER_DEMO_MODE === true || window.SERVER_DEMO_MODE === '1';
   }
-  try {
-    const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.get('demo') === '1') return true;
-  } catch (e) { }
   if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
     return true;
   }
   return false;
+}
+
+function buildRecordPayloadFromExtract(extractRes, campId, draftId, nameInput = '', templateIds = null) {
+  const ext = (extractRes && extractRes.data) ? extractRes.data : (extractRes || {});
+  const page1Url = (extractRes && (extractRes.page1_url || (extractRes.data && extractRes.data.page1_url))) || state.pageUrls[0];
+  const page2Url = (extractRes && (extractRes.page2_url || (extractRes.data && extractRes.data.page2_url))) || state.pageUrls[1];
+  const personName = nameInput || ext.person_name || 'Patient';
+  const tIds = templateIds || state.detectedTemplateIds;
+  const tplPrimary = (Array.isArray(tIds) && tIds[0]) || 'tpl_paediatric_history_v9_3';
+  return {
+    id: draftId || undefined,
+    camp_id: campId || 'camp_default',
+    person_name: personName,
+    template_id: tplPrimary,
+    template_version: '9.3',
+    form_family: 'paediatric',
+    target_group: 'paediatric',
+    is_paediatric: 1,
+    age: ext.age || ext.personal_information?.age?.value || '',
+    gender: (ext.gender && ext.gender.toLowerCase().startsWith('f')) ? 'Female' : ((ext.gender && ext.gender.toLowerCase().startsWith('m')) ? 'Male' : (ext.gender || '')),
+    dob: ext.dob || '',
+    blood_group: ext.blood_group || '',
+    class_and_section: ext.class_and_section || '',
+    admission_id: ext.admission_id || '',
+    moc_doc_id: ext.moc_doc_id || '',
+    school_name: ext.school_name || '',
+    parent_guardian_name: ext.parent_guardian_name || '',
+    parent_spouse_name: ext.parent_spouse_name || '',
+    mobile_number: ext.mobile_number || '',
+    email: ext.email || '',
+    address: ext.address || '',
+    height: ext.height || '',
+    weight: ext.weight || '',
+    bmi: ext.bmi || '',
+    blood_pressure: ext.blood_pressure || '',
+    pulse: ext.pulse || '',
+    waist_circumference: ext.waist_circumference || '',
+    spinal_caliper_atr: ext.spinal_caliper_atr ?? ext.atr_degrees ?? '',
+    exam_date: ext.exam_date || '',
+    vital_signs_status: ext.vital_signs_status || '',
+    vital_signs_details: ext.vital_signs_details || '',
+    gait_status: ext.gait_status || '',
+    gait_details: ext.gait_details || '',
+    vaccinated_for_age: ext.vaccinated_for_age || '',
+    immunization_status: ext.immunization_status || ext.vaccinated_for_age || '',
+    current_medication: ext.current_medication || '',
+    known_allergies: ext.known_allergies || '',
+    family_adults_count: ext.family_adults_count || '',
+    family_minors_count: ext.family_minors_count || '',
+    otoscope_right_ear: ext.otoscope_right_ear || '',
+    otoscope_left_ear: ext.otoscope_left_ear || '',
+    sys_nose: ext.sys_nose || '',
+    sys_throat: ext.sys_throat || '',
+    sys_other_systems: ext.sys_other_systems || '',
+    dental_abnormality: ext.dental_abnormality || '',
+    doctor_advice: ext.doctor_advice || '',
+    examination_details: ext.examination_details || '',
+    referral_details: ext.referral_details || '',
+    missing_fields: ext.missing_fields || [],
+    uncertain_fields: ext.uncertain_fields || [],
+    extraction_notes: ext.extraction_notes || 'Extracted via Vision AI',
+    structured_record: ext.structured_record || {},
+    status: 'needs_review',
+    page1_preview: page1Url,
+    page2_preview: page2Url,
+    quality_bypassed: Boolean(state.qualityBypassed || (ext && ext.quality_bypassed)),
+    quality_warning_bypassed: (state.qualityWarningsBypassed && state.qualityWarningsBypassed.length > 0) ? state.qualityWarningsBypassed : []
+  };
+}
+
+function savePendingExtract(draftId, payload) {
+  if (!draftId || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(`i2i_pending_extract_${draftId}`, JSON.stringify(payload));
+  } catch (_) { }
+}
+
+function loadPendingExtract(draftId) {
+  if (!draftId || typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(`i2i_pending_extract_${draftId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function clearPendingExtract(draftId) {
+  if (!draftId || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(`i2i_pending_extract_${draftId}`);
+  } catch (_) { }
+}
+
+async function syncQueuedOfflineScan(p1, p2, hdrs, meta = {}) {
+  const extractRes = await api.extractPagesDirect(p1, p2, hdrs, meta);
+  const campId = meta?.campId || state.selectedCampId || 'camp_default';
+  const draftId = _generateUuidV4();
+  const payload = buildRecordPayloadFromExtract(extractRes, campId, draftId, '', meta?.templateIds);
+  await api.saveRecord(payload);
+  return extractRes;
 }
 
 export function isDemoSheetAllowed() {
@@ -548,7 +650,7 @@ export async function login() {
     // Resume/retry any queued offline scans using the fresh authenticated token
     try {
       if (navigator.onLine && typeof offlineQueue !== 'undefined') {
-        offlineQueue.drain((p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs), { retryBlocked: true }).catch(() => { });
+        offlineQueue.drain((p1, p2, hdrs, meta) => syncQueuedOfflineScan(p1, p2, hdrs, meta), { retryBlocked: true }).catch(() => { });
       }
     } catch { }
   } catch (e) {
@@ -880,6 +982,7 @@ export async function register() {
 
 export function logout() {
   realtimeManager.unsubscribe();
+  if (typeof api.clearReadCaches === 'function') api.clearReadCaches();
   localStorage.removeItem('auth_token');
   localStorage.removeItem('supabase_access_token');
   localStorage.removeItem('refresh_token');
@@ -1807,14 +1910,10 @@ export async function renderHome() {
       state.selectedCampId = state.camps[0].id;
     }
 
-    // Subscribe to live camp updates if community and camp are active
+    // Subscribe to live camp updates if community and camp are active (notifications updated inside throttled handler)
     const activeCommunityId = localStorage.getItem('clinic_community_id');
     if (state.selectedCampId && activeCommunityId) {
-      realtimeManager.subscribeToCamp(state.selectedCampId, activeCommunityId, () => {
-        if (state.currentScreen === 'home') {
-          loadAdminNotifications();
-        }
-      });
+      realtimeManager.subscribeToCamp(state.selectedCampId, activeCommunityId);
     }
     loadAdminNotifications();
 
@@ -3613,146 +3712,117 @@ export async function saveAndExtract() {
   }, 200);
   try {
     const templateIds = state.detectedTemplateIds;
-    // Pass quality bypass flag to prevent redundant 422 round-trip re-uploads
-    state.qualityBypassed = true;
-    const [uploadP1, uploadP2] = await Promise.all([
-      compressImageBlob(p1, 1600, 0.85).catch(() => p1),
-      compressImageBlob(p2, 1600, 0.85).catch(() => p2)
-    ]);
-    setExtStage(45, 'Vision AI Transcribing…', 'Uploading & reading clinical fields from both pages');
-    const tUploadStart = performance.now();
-    const extractRes = await api.extractPages(uploadP1, uploadP2, campId, true, templateIds, requestId, state.draftRecordId);
-    const tUploadEnd = performance.now();
-    const clientUploadDurationMs = Math.round((tUploadEnd - tUploadStart) * 10) / 10;
+    // Recover already-paid extraction if saveRecord failed earlier on this draft (₹0.00 AI cost)
+    let recordPayload = loadPendingExtract(state.draftRecordId);
+    let extractRes = null;
+    let clientUploadDurationMs = 0;
 
-    // Debug line comparing client and server blur scores for the same photo
-    const clientBlurP1 = (state.clientPageQualities && state.clientPageQualities[0]) ? state.clientPageQualities[0].blur_score : 'N/A';
-    const clientBlurP2 = (state.clientPageQualities && state.clientPageQualities[1]) ? state.clientPageQualities[1].blur_score : 'N/A';
-    const serverBlurP1 = (extractRes && extractRes.quality && extractRes.quality.page1) ? extractRes.quality.page1.blur_score : 'N/A';
-    const serverBlurP2 = (extractRes && extractRes.quality && extractRes.quality.page2) ? extractRes.quality.page2.blur_score : 'N/A';
-    console.log(`[QualityParity] Blur Scores — Client P1: ${clientBlurP1} | Server P1: ${serverBlurP1}  ──  Client P2: ${clientBlurP2} | Server P2: ${serverBlurP2}`);
-
-    // Show on screen behind ?debug=1
-    updateQualityDebugOnScreen(clientBlurP1, serverBlurP1, clientBlurP2, serverBlurP2);
-
-    // ── Offline Queue sentinel: scan was encrypted + queued ──────────────
-    if (extractRes && extractRes._offline_queued) {
-      toast(extractRes.message || '📵 Scan saved to offline queue.');
-      state.offlineQueueLength = extractRes.queue_length || (state.offlineQueueLength + 1);
-      _updateOfflineBadge(state.offlineQueueLength);
-      // Reset scanner for next patient
-      if (scanner) scanner.resetAllPages();
-      state.pageBlobs = [null, null];
-      state.pageUrls = [null, null];
-      state.draftRecordId = null;
-      if (runBtn) {
-        runBtn.disabled = false;
-        runBtn.innerHTML = `✅ Saved Offline — Scan Next Patient`;
-      }
-      return;  // Skip normal record save flow
-    }
-    // ── End offline sentinel ──────────────────────────────────────────────
-
-    const ext = (extractRes && extractRes.data) ? extractRes.data : (extractRes || {});
-
-    // Prefer permanent backend image URLs over ephemeral blob URLs
-    const page1Url = (extractRes && (extractRes.page1_url || (extractRes.data && extractRes.data.page1_url))) || state.pageUrls[0];
-    const page2Url = (extractRes && (extractRes.page2_url || (extractRes.data && extractRes.data.page2_url))) || state.pageUrls[1];
-
-    // Build the record payload with extracted structured data
-    const personName = nameInput || ext.person_name || 'Patient';
-    const tplPrimary = (templateIds && templateIds[0]) || 'tpl_paediatric_history_v9_3';
-    const recordPayload = {
-      id: state.draftRecordId,
-      camp_id: campId,
-      person_name: personName,
-      template_id: tplPrimary,
-      template_version: '9.3',
-      form_family: 'paediatric',
-      target_group: 'paediatric',
-      is_paediatric: 1,
-      age: ext.age || ext.personal_information?.age?.value || '',
-      gender: (ext.gender && ext.gender.toLowerCase().startsWith('f')) ? 'Female' : ((ext.gender && ext.gender.toLowerCase().startsWith('m')) ? 'Male' : (ext.gender || '')),
-      dob: ext.dob || '',
-      blood_group: ext.blood_group || '',
-      class_and_section: ext.class_and_section || '',
-      admission_id: ext.admission_id || '',
-      moc_doc_id: ext.moc_doc_id || '',
-      school_name: ext.school_name || '',
-      parent_guardian_name: ext.parent_guardian_name || '',
-      parent_spouse_name: ext.parent_spouse_name || '',
-      mobile_number: ext.mobile_number || '',
-      email: ext.email || '',
-      address: ext.address || '',
-      height: ext.height || '',
-      weight: ext.weight || '',
-      bmi: ext.bmi || '',
-      blood_pressure: ext.blood_pressure || '',
-      pulse: ext.pulse || '',
-      waist_circumference: ext.waist_circumference || '',
-      spinal_caliper_atr: ext.spinal_caliper_atr ?? ext.atr_degrees ?? '',
-      exam_date: ext.exam_date || '',
-      vital_signs_status: ext.vital_signs_status || '',
-      vital_signs_details: ext.vital_signs_details || '',
-      gait_status: ext.gait_status || '',
-      gait_details: ext.gait_details || '',
-      vaccinated_for_age: ext.vaccinated_for_age || '',
-      immunization_status: ext.immunization_status || ext.vaccinated_for_age || '',
-      current_medication: ext.current_medication || '',
-      known_allergies: ext.known_allergies || '',
-      family_adults_count: ext.family_adults_count || '',
-      family_minors_count: ext.family_minors_count || '',
-      otoscope_right_ear: ext.otoscope_right_ear || '',
-      otoscope_left_ear: ext.otoscope_left_ear || '',
-      sys_nose: ext.sys_nose || '',
-      sys_throat: ext.sys_throat || '',
-      sys_other_systems: ext.sys_other_systems || '',
-      dental_abnormality: ext.dental_abnormality || '',
-      doctor_advice: ext.doctor_advice || '',
-      examination_details: ext.examination_details || '',
-      referral_details: ext.referral_details || '',
-      missing_fields: ext.missing_fields || [],
-      uncertain_fields: ext.uncertain_fields || [],
-      extraction_notes: ext.extraction_notes || 'Extracted via Vision AI',
-      structured_record: ext.structured_record || {},
-      status: 'needs_review',
-      page1_preview: page1Url,
-      page2_preview: page2Url,
-      quality_bypassed: Boolean(state.qualityBypassed || (ext && ext.quality_bypassed)),
-      quality_warning_bypassed: (state.qualityWarningsBypassed && state.qualityWarningsBypassed.length > 0) ? state.qualityWarningsBypassed : []
-    };
-
-    // Check for duplicate patient in this camp BEFORE creating a new record
-    try {
-      const dupRes = await api.checkDuplicate(campId, personName, ext.mobile_number || '');
-      if (dupRes && (dupRes.is_duplicate || dupRes.has_duplicate) && dupRes.existing_record && dupRes.existing_record.id) {
-        if (extOverlay) extOverlay.style.display = 'none';
-        const openExisting = confirm(
-          `⚠️ Duplicate Scan Detected\n\n"${personName}" already exists in this camp.\n\nClick OK to open the existing record (recommended, prevents duplicate), or Cancel to save as a new scan anyway.`
-        );
-        if (openExisting) {
-          state.draftRecordId = null;
-          toast(`Opened existing record for ${personName}`);
-          await openReview(dupRes.existing_record.id);
-          return;
+    if (recordPayload) {
+      setExtStage(75, 'Recovering Scan…', 'Saving already-transcribed record without re-calling AI');
+    } else {
+      // Pre-AI duplicate check if name was manually entered before calling Claude
+      if (nameInput) {
+        try {
+          const preDup = await api.checkDuplicate(campId, nameInput, '');
+          if (preDup && (preDup.is_duplicate || preDup.has_duplicate) && preDup.existing_record && preDup.existing_record.id) {
+            if (extOverlay) extOverlay.style.display = 'none';
+            const openExisting = confirm(
+              `⚠️ Duplicate Scan Detected\n\n"${nameInput}" already exists in this camp.\n\nClick OK to open the existing record (prevents duplicate & saves AI cost), or Cancel to scan anyway.`
+            );
+            if (openExisting) {
+              state.draftRecordId = null;
+              toast(`Opened existing record for ${nameInput}`);
+              await openReview(preDup.existing_record.id);
+              return;
+            }
+            if (extOverlay) extOverlay.style.display = 'flex';
+          }
+        } catch (preDupErr) {
+          console.warn('Pre-AI duplicate check skipped:', preDupErr);
         }
-        if (extOverlay) extOverlay.style.display = 'flex';
       }
-    } catch (dupErr) {
-      console.warn('Pre-save duplicate check skipped:', dupErr);
+
+      // Compress straight to backend target resolution (1400px Q80) so Render skips resize/re-encode CPU
+      state.qualityBypassed = true;
+      const [uploadP1, uploadP2] = await Promise.all([
+        compressImageBlob(p1, 1400, 0.80).catch(() => p1),
+        compressImageBlob(p2, 1400, 0.80).catch(() => p2)
+      ]);
+      setExtStage(45, 'Vision AI Transcribing…', 'Uploading & reading clinical fields from both pages');
+      const tUploadStart = performance.now();
+      extractRes = await api.extractPages(uploadP1, uploadP2, campId, true, templateIds, requestId, state.draftRecordId);
+      const tUploadEnd = performance.now();
+      clientUploadDurationMs = Math.round((tUploadEnd - tUploadStart) * 10) / 10;
+
+      // Debug line comparing client and server blur scores for the same photo
+      const clientBlurP1 = (state.clientPageQualities && state.clientPageQualities[0]) ? state.clientPageQualities[0].blur_score : 'N/A';
+      const clientBlurP2 = (state.clientPageQualities && state.clientPageQualities[1]) ? state.clientPageQualities[1].blur_score : 'N/A';
+      const serverBlurP1 = (extractRes && extractRes.quality && extractRes.quality.page1) ? extractRes.quality.page1.blur_score : 'N/A';
+      const serverBlurP2 = (extractRes && extractRes.quality && extractRes.quality.page2) ? extractRes.quality.page2.blur_score : 'N/A';
+      console.log(`[QualityParity] Blur Scores — Client P1: ${clientBlurP1} | Server P1: ${serverBlurP1}  ──  Client P2: ${clientBlurP2} | Server P2: ${serverBlurP2}`);
+
+      // Show on screen behind ?debug=1
+      updateQualityDebugOnScreen(clientBlurP1, serverBlurP1, clientBlurP2, serverBlurP2);
+
+      // ── Offline Queue sentinel: scan was encrypted + queued ──────────────
+      if (extractRes && extractRes._offline_queued) {
+        toast(extractRes.message || '📵 Scan saved to offline queue.');
+        state.offlineQueueLength = extractRes.queue_length || (state.offlineQueueLength + 1);
+        _updateOfflineBadge(state.offlineQueueLength);
+        if (scanner) scanner.resetAllPages();
+        state.pageBlobs = [null, null];
+        state.pageUrls = [null, null];
+        state.draftRecordId = null;
+        if (runBtn) {
+          runBtn.disabled = false;
+          runBtn.innerHTML = `✅ Saved Offline — Scan Next Patient`;
+        }
+        return;
+      }
+
+      recordPayload = buildRecordPayloadFromExtract(extractRes, campId, state.draftRecordId, nameInput, templateIds);
+      savePendingExtract(state.draftRecordId, recordPayload);
+    }
+
+    const personName = recordPayload.person_name || 'Patient';
+    const extPhone = recordPayload.mobile_number || '';
+
+    // Check for duplicate patient in this camp BEFORE saving a new record
+    if (!nameInput) {
+      try {
+        const dupRes = await api.checkDuplicate(campId, personName, extPhone);
+        if (dupRes && (dupRes.is_duplicate || dupRes.has_duplicate) && dupRes.existing_record && dupRes.existing_record.id) {
+          if (extOverlay) extOverlay.style.display = 'none';
+          const openExisting = confirm(
+            `⚠️ Duplicate Scan Detected\n\n"${personName}" already exists in this camp.\n\nClick OK to open the existing record (recommended, prevents duplicate), or Cancel to save as a new scan anyway.`
+          );
+          if (openExisting) {
+            clearPendingExtract(state.draftRecordId);
+            state.draftRecordId = null;
+            toast(`Opened existing record for ${personName}`);
+            await openReview(dupRes.existing_record.id);
+            return;
+          }
+          if (extOverlay) extOverlay.style.display = 'flex';
+        }
+      } catch (dupErr) {
+        console.warn('Pre-save duplicate check skipped:', dupErr);
+      }
     }
 
     setExtStage(80, 'Saving Record…', `Filing ${personName} to clinical database`);
     const tSaveStart = performance.now();
     const saved = await api.saveRecord(recordPayload, requestId);
+    clearPendingExtract(state.draftRecordId);
     state.draftRecordId = null;
+    state._qualityRetryAttempted = false;
     const tSaveEnd = performance.now();
     const clientSaveDurationMs = Math.round((tSaveEnd - tSaveStart) * 10) / 10;
     setExtStage(100, 'Opening Verification…', 'Loading extracted fields for review');
 
-    // Automatically load into Review Screen
+    // Automatically load into Review Screen reusing saved record (avoids redundant GET + duplicate check)
     const tRenderStart = performance.now();
-    await openReview(saved.id);
+    await openReview(saved.id, { prefetchedRecord: saved, skipDuplicateCheck: true });
     const tRenderEnd = performance.now();
     const clientRenderDurationMs = Math.round((tRenderEnd - tRenderStart) * 10) / 10;
     const totalUserPerceivedMs = Math.round((tRenderEnd - tUserClick) * 10) / 10;
@@ -3773,21 +3843,23 @@ export async function saveAndExtract() {
   } catch (ex) {
     console.error('Extraction error:', ex);
 
-    // Server-side quality rejection (HTTP 422 unreadable) -> SKIP ALERT, AUTO PROCEED
-    if (ex.status === 422 && ex.data && ex.data.error === 'unreadable') {
-      console.warn('Server detected quality issue but proceeding anyway (demo mode)');
-      // SKIP the modal - just retry with bypass
+    // Server-side quality rejection (HTTP 422 unreadable) -> single bounded auto-bypass retry
+    if (ex.status === 422 && ex.data && ex.data.error === 'unreadable' && !state._qualityRetryAttempted) {
+      state._qualityRetryAttempted = true;
       state.qualityBypassed = true;
       saveAndExtract();
       return;
     }
 
+    const recovered = Boolean(state.draftRecordId && loadPendingExtract(state.draftRecordId));
     const errCode = (ex.data && ex.data.code) || '';
-    const errMsg = (errCode === 'EXTRACTION_OUTCOME_UNCERTAIN' || errCode === 'EXTRACTION_PENDING_RECONCILIATION')
-      ? 'AI extraction outcome is uncertain or pending reconciliation. Please do not rescan blindly; ask an administrator to resolve it.'
-      : (ex.message || (ex.data && ex.data.error) || 'AI extraction failed. Please check network connection and retry.');
-    toast(`Extraction failed: ${errMsg}`, true);
-    if (err) err.textContent = `Extraction failed: ${errMsg}`;
+    const errMsg = recovered
+      ? 'AI scan succeeded and was saved locally, but database filing hit a temporary error. Tap Save again to file without re-scanning.'
+      : ((errCode === 'EXTRACTION_OUTCOME_UNCERTAIN' || errCode === 'EXTRACTION_PENDING_RECONCILIATION')
+        ? 'AI extraction outcome is uncertain or pending reconciliation. Please do not rescan blindly; ask an administrator to resolve it.'
+        : (ex.message || (ex.data && ex.data.error) || 'AI extraction failed. Please check network connection and retry.'));
+    toast(recovered ? errMsg : `Extraction failed: ${errMsg}`, true);
+    if (err) err.textContent = recovered ? errMsg : `Extraction failed: ${errMsg}`;
   } finally {
     clearInterval(_extTimer);
     state.isExtracting = false;
@@ -3807,9 +3879,12 @@ export async function saveAndExtract() {
 // 6. Clinical Review & Verification Workflow
 // ==========================================================================
 
-export async function openReview(recordId) {
+export async function openReview(recordId, options = {}) {
   try {
-    const record = await api.getRecord(recordId);
+    const { prefetchedRecord = null, skipDuplicateCheck = false } = (options && typeof options === 'object') ? options : {};
+    const record = (prefetchedRecord && prefetchedRecord.id === recordId)
+      ? prefetchedRecord
+      : await api.getRecord(recordId);
     state.activeRecord = record;
     state.reviewDirty = false;
     const revScreen = $('review');
@@ -3858,21 +3933,9 @@ export async function openReview(recordId) {
       }
     }
 
-    // Concurrency Lock: Try locking record for current reviewing doctor
     const lockAlert = $('review-lock-alert');
     const lockMsg = $('review-lock-msg');
-    try {
-      const lockRes = await api.lockRecord(recordId, state.doctorName || 'Camp Admin');
-      if (lockRes && lockRes.locked && lockRes.locked_by && lockRes.locked_by !== (state.doctorName || 'Camp Admin')) {
-        if (lockAlert) lockAlert.style.display = 'flex';
-        if (lockMsg) lockMsg.textContent = `🔒 Concurrency Notice: Record is locked for review by ${lockRes.locked_by}. Concurrent edits may be overwritten.`;
-      } else if (lockAlert) {
-        lockAlert.style.display = 'none';
-      }
-    } catch (e) {
-      console.warn('Could not acquire record lock:', e);
-      if (lockAlert) lockAlert.style.display = 'none';
-    }
+    if (lockAlert) lockAlert.style.display = 'none';
 
     // Phase 5: Dynamic review screen integration gated by USE_TEMPLATE_UI=1
     if (window.USE_TEMPLATE_UI === 1 && record.template_id) {
@@ -3881,8 +3944,24 @@ export async function openReview(recordId) {
       renderStaticReview(record);
     }
 
-    checkDuplicatePatient();
+    // Navigate immediately, then acquire concurrency lock (+ duplicate check if not just checked) non-blockingly
     go('review');
+
+    api.lockRecord(recordId, state.doctorName || 'Camp Admin').then(lockRes => {
+      if (state.activeRecord?.id !== recordId) return;
+      if (lockRes && lockRes.locked && lockRes.locked_by && lockRes.locked_by !== (state.doctorName || 'Camp Admin')) {
+        if (lockAlert) lockAlert.style.display = 'flex';
+        if (lockMsg) lockMsg.textContent = `🔒 Concurrency Notice: Record is locked for review by ${lockRes.locked_by}. Concurrent edits may be overwritten.`;
+      } else if (lockAlert) {
+        lockAlert.style.display = 'none';
+      }
+    }).catch(e => {
+      console.warn('Could not acquire record lock:', e);
+    });
+
+    if (!skipDuplicateCheck) {
+      checkDuplicatePatient();
+    }
 
   } catch (err) {
     toast('Error loading record: ' + err.message, true);
@@ -7672,13 +7751,19 @@ export async function revokeCommunityInviteAction(inviteId) {
   }
 }
 
-export async function loadAdminNotifications() {
+let _lastAdminNotifAt = 0;
+export async function loadAdminNotifications(force = false) {
   const role = getCurrentUserRole();
   if (role !== 'community_admin') return null;
   const commId = state.activeCommunity?.community_id || state.activeCommunity?.id || localStorage.getItem('clinic_community_id') || null;
   if (!commId || /^(comm_default|comm_main_hub|org_default|comm_demo)$/i.test(commId)) return null;
+  const now = Date.now();
+  if (!force && state.adminNotifications && (now - _lastAdminNotifAt) < 4000) {
+    return state.adminNotifications;
+  }
   try {
     const notif = await api.getCommunityNotifications(commId);
+    _lastAdminNotifAt = Date.now();
     state.adminNotifications = notif;
     if ($('header-notif-count') && notif && typeof notif.unread_count === 'number') {
       $('header-notif-count').textContent = notif.unread_count;
@@ -7707,7 +7792,7 @@ export async function openNotificationsModal() {
   }
   modal.style.display = 'flex';
   body.innerHTML = '<div style="text-align:center;padding:16px;color:#64748B;font-size:12.5px;">Loading alerts…</div>';
-  const notif = await loadAdminNotifications();
+  const notif = await loadAdminNotifications(true);
   if (!notif) {
     body.innerHTML = '<div style="text-align:center;padding:16px;color:#64748B;font-size:12.5px;">No notifications available right now.</div>';
     return;
@@ -8501,46 +8586,66 @@ function showOfflineQueueStatus() {
   });
 }
 
+let _realtimeRefreshTimer = null;
+let _lastRealtimeRefreshAt = 0;
+
+async function _executeRealtimeCampRefresh(event, currentCampId) {
+  _lastRealtimeRefreshAt = Date.now();
+  try {
+    const [campsRes, statsRes] = await Promise.all([
+      api.getCamps().catch(() => []),
+      api.getStats().catch(() => null)
+    ]);
+    if (Array.isArray(campsRes)) {
+      state.camps = campsRes;
+      renderCampsList();
+      const activeCamp = state.camps.find(c => c.id === currentCampId) || state.camps[0];
+      if (activeCamp) {
+        const toCheckBadge = $('bento-tocheck-badge');
+        if (toCheckBadge) toCheckBadge.textContent = `${activeCamp.to_check || 0} to check`;
+      }
+    }
+    if (statsRes) {
+      state.stats = statsRes;
+      if ($('kpi-scanned')) $('kpi-scanned').textContent = statsRes.total_scanned ?? 0;
+      if ($('kpi-tocheck')) $('kpi-tocheck').textContent = statsRes.to_check ?? 0;
+      if ($('kpi-verified')) $('kpi-verified').textContent = statsRes.reviewed ?? 0;
+      loadAdminNotifications();
+    }
+    if (state.currentScreen === 'records') {
+      const recordsRes = await api.getRecords(currentCampId, null).catch(() => []);
+      if (Array.isArray(recordsRes)) {
+        state.records = recordsRes;
+        filterRecords();
+      }
+    }
+    if (!event.silent && (event.event_type === 'RECORD_APPROVED' || event.event_type === 'INTAKE_COMPLETED')) {
+      const label = event.event_type === 'RECORD_APPROVED' ? 'Record reviewed' : 'New screening recorded';
+      toast(`⚡ Live update: ${label}`);
+    }
+  } catch (err) {
+    console.debug('[Realtime] UI update error:', err);
+  }
+}
+
 async function onRealtimeCampUpdate(event) {
   if (!event) return;
   const currentCampId = state.selectedCampId;
-  if (!currentCampId || event.camp_id === currentCampId) {
-    try {
-      const [campsRes, statsRes] = await Promise.all([
-        api.getCamps().catch(() => []),
-        api.getStats().catch(() => null)
-      ]);
-      if (Array.isArray(campsRes)) {
-        state.camps = campsRes;
-        renderCampsList();
-        const activeCamp = state.camps.find(c => c.id === currentCampId) || state.camps[0];
-        if (activeCamp) {
-          const toCheckBadge = $('bento-tocheck-badge');
-          if (toCheckBadge) toCheckBadge.textContent = `${activeCamp.to_check || 0} to check`;
-        }
-      }
-      if (statsRes) {
-        state.stats = statsRes;
-        if ($('kpi-scanned')) $('kpi-scanned').textContent = statsRes.total_scanned ?? 0;
-        if ($('kpi-tocheck')) $('kpi-tocheck').textContent = statsRes.to_check ?? 0;
-        if ($('kpi-verified')) $('kpi-verified').textContent = statsRes.reviewed ?? 0;
-        loadAdminNotifications();
-      }
-      if (state.currentScreen === 'records') {
-        const recordsRes = await api.getRecords(currentCampId, null).catch(() => []);
-        if (Array.isArray(recordsRes)) {
-          state.records = recordsRes;
-          filterRecords();
-        }
-      }
-      if (!event.silent && (event.event_type === 'RECORD_APPROVED' || event.event_type === 'INTAKE_COMPLETED')) {
-        const label = event.event_type === 'RECORD_APPROVED' ? 'Record reviewed' : 'New screening recorded';
-        toast(`⚡ Live update: ${label}`);
-      }
-    } catch (err) {
-      console.debug('[Realtime] UI update error:', err);
-    }
+  if (currentCampId && event.camp_id && event.camp_id !== currentCampId) return;
+
+  const elapsed = Date.now() - _lastRealtimeRefreshAt;
+  if (_realtimeRefreshTimer) {
+    clearTimeout(_realtimeRefreshTimer);
+    _realtimeRefreshTimer = null;
   }
+  if (elapsed >= 3000) {
+    await _executeRealtimeCampRefresh(event, currentCampId);
+    return;
+  }
+  _realtimeRefreshTimer = setTimeout(() => {
+    _realtimeRefreshTimer = null;
+    _executeRealtimeCampRefresh(event, state.selectedCampId);
+  }, 3000 - elapsed);
 }
 
 export function openWorkerJoinCampModal() {
@@ -8806,13 +8911,13 @@ function initApp() {
       if (supported) {
         state.offlineQueueLength = queueLength;
         _updateOfflineBadge(queueLength);
-        // Register SW and wire drain to the direct extract API call
+        // Register SW and wire drain to full extract + saveRecord flow
         await registerOfflineSupport(
-          (p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs)
+          (p1, p2, hdrs, meta) => syncQueuedOfflineScan(p1, p2, hdrs, meta)
         );
         // Drain immediately if we're online and have pending scans
         if (navigator.onLine && queueLength > 0) {
-          offlineQueue.drain((p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs));
+          offlineQueue.drain((p1, p2, hdrs, meta) => syncQueuedOfflineScan(p1, p2, hdrs, meta));
         }
       }
     } catch (err) {

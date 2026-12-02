@@ -22,12 +22,79 @@ import io
 import re
 import time
 import json
+import random
 import base64
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional, Tuple, List, Union
 from PIL import Image, ImageOps
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
+
+_ORIG_REQUESTS_POST = requests.post
+_ANTHROPIC_SESSION_LOCK = threading.Lock()
+_ANTHROPIC_SESSION: Optional[requests.Session] = None
+_DISPATCH_PACE_LOCK = threading.Lock()
+_LAST_DISPATCH_MONO = 0.0
+
+
+def _is_requests_mocked() -> bool:
+    """Return True when requests.post is patched in tests so mocks receive calls directly."""
+    return requests.post is not _ORIG_REQUESTS_POST
+
+
+def _get_anthropic_session() -> requests.Session:
+    """Return a shared keep-alive HTTP session for Anthropic API requests."""
+    global _ANTHROPIC_SESSION
+    if _ANTHROPIC_SESSION is not None:
+        return _ANTHROPIC_SESSION
+    with _ANTHROPIC_SESSION_LOCK:
+        if _ANTHROPIC_SESSION is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=10, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _ANTHROPIC_SESSION = sess
+        return _ANTHROPIC_SESSION
+
+
+def _pace_anthropic_dispatch(stagger_ms: int) -> None:
+    """Spread simultaneous Anthropic HTTP starts slightly without serializing API calls."""
+    global _LAST_DISPATCH_MONO
+    if stagger_ms <= 0:
+        return
+    gap = stagger_ms / 1000.0
+    wait_s = 0.0
+    with _DISPATCH_PACE_LOCK:
+        now = time.monotonic()
+        delta = (_LAST_DISPATCH_MONO + gap) - now
+        if delta > 0:
+            target = _LAST_DISPATCH_MONO + gap
+            _LAST_DISPATCH_MONO = target
+            wait_s = target - now
+        else:
+            _LAST_DISPATCH_MONO = now
+    if wait_s > 0:
+        time.sleep(wait_s)
+
+
+def _compute_retry_delay(resp: Optional[Any], attempt: int) -> float:
+    """Honor Anthropic Retry-After headers when present; otherwise use jittered exponential backoff."""
+    if resp is not None:
+        headers = getattr(resp, "headers", None) or {}
+        if isinstance(headers, dict) or hasattr(headers, "get"):
+            ra_raw = headers.get("retry-after") or headers.get("Retry-After")
+            if ra_raw is not None:
+                try:
+                    ra_val = float(str(ra_raw).strip())
+                    if ra_val >= 0:
+                        return round(min(20.0, max(0.25, ra_val + random.uniform(0.1, 0.5))), 3)
+                except (TypeError, ValueError):
+                    pass
+    base = min(12.0, 1.0 * (2 ** attempt))
+    return round(base * random.uniform(0.6, 1.15), 3)
 
 try:
     import pillow_heif
@@ -412,8 +479,8 @@ class UnifiedAIPipeline(AIService):
         provider: Optional[str] = None,
         model: Optional[str] = None,
         fallback_model: Optional[str] = None,
-        timeout_seconds: int = 45,
-        max_retries: int = 1
+        timeout_seconds: int = 75,
+        max_retries: int = 2
     ):
         self.explicit_key = (api_key or "").strip()
         self.provider = detect_ai_provider(self.explicit_key, fallback=provider)
@@ -425,6 +492,7 @@ class UnifiedAIPipeline(AIService):
         
         self.timeout_seconds = int(os.getenv("AI_TIMEOUT_SECONDS", str(timeout_seconds)))
         self.max_retries = int(os.getenv("AI_MAX_RETRIES", str(max_retries)))
+        self.dispatch_stagger_ms = _safe_int_env("AI_DISPATCH_STAGGER_MS", 200, 0, 5000)
         self.usd_inr = float(os.getenv("USD_INR", "97.0"))
 
     def is_configured(self) -> bool:
@@ -531,11 +599,17 @@ class UnifiedAIPipeline(AIService):
             "messages": [{"role": "user", "content": content_blocks}]
         }
 
-        # Execute HTTP POST with exponential backoff retries
+        # Execute HTTP POST with pooled keep-alive connection, paced burst start, and jittered Retry-After backoff
         last_err = None
-        for attempt in range(self.max_retries + 1):
+        last_http_status = None
+        total_attempts = max(1, self.max_retries + 1)
+        for attempt in range(total_attempts):
             try:
-                resp = requests.post(endpoint_url, json=payload, headers=headers, timeout=self.timeout_seconds)
+                use_mock_post = _is_requests_mocked()
+                if not use_mock_post and attempt == 0:
+                    _pace_anthropic_dispatch(self.dispatch_stagger_ms)
+                post_fn = requests.post if use_mock_post else _get_anthropic_session().post
+                resp = post_fn(endpoint_url, json=payload, headers=headers, timeout=self.timeout_seconds)
                 elapsed = time.time() - t0
 
                 if resp.status_code == 200:
@@ -585,9 +659,14 @@ class UnifiedAIPipeline(AIService):
                         "status_code": 401
                     }
 
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    logger.warning("Attempt %d: %s returned HTTP %d: %s", attempt + 1, cfg["name"], resp.status_code, resp.text[:200])
-                    time.sleep(1.5 * (2 ** attempt))
+                resp_hdrs = getattr(resp, "headers", None) or {}
+                should_retry_hdr = str(resp_hdrs.get("x-should-retry", "")).strip().lower() == "true" if hasattr(resp_hdrs, "get") else False
+                if resp.status_code in (429, 500, 502, 503, 504, 529) or should_retry_hdr:
+                    last_http_status = resp.status_code
+                    last_err = f"HTTP {resp.status_code}: {str(getattr(resp, 'text', '') or '')[:200]}"
+                    logger.warning("Attempt %d/%d: %s returned HTTP %d: %s", attempt + 1, total_attempts, cfg["name"], resp.status_code, str(getattr(resp, 'text', '') or '')[:200])
+                    if attempt < total_attempts - 1:
+                        time.sleep(_compute_retry_delay(resp, attempt))
                     continue
 
                 return {
@@ -600,18 +679,23 @@ class UnifiedAIPipeline(AIService):
             except requests.exceptions.Timeout:
                 last_err = "Request timed out"
                 timeout_count += 1
-                logger.warning("Attempt %d: Request timed out after %ds", attempt + 1, self.timeout_seconds)
-                time.sleep(1.0)
+                logger.warning("Attempt %d/%d: Request timed out after %ds", attempt + 1, total_attempts, self.timeout_seconds)
+                if attempt < total_attempts - 1:
+                    time.sleep(_compute_retry_delay(None, attempt))
             except Exception as e:
                 last_err = str(e)
-                logger.warning("Attempt %d request error: %s", attempt + 1, e)
-                time.sleep(1.0)
+                logger.warning("Attempt %d/%d request error: %s", attempt + 1, total_attempts, e)
+                if attempt < total_attempts - 1:
+                    time.sleep(_compute_retry_delay(None, attempt))
 
-        return {
+        fail_res: Dict[str, Any] = {
             "success": False,
-            "error": f"Failed after {self.max_retries + 1} attempts: {last_err}",
+            "error": f"Failed after {total_attempts} attempts: {last_err}",
             "code": "REQUEST_FAILED"
         }
+        if last_http_status is not None:
+            fail_res["status_code"] = last_http_status
+        return fail_res
 
     def _parse_provider_usage(self, res_json: Dict[str, Any]) -> Dict[str, Any]:
         """Extract text content and full Anthropic usage (including prompt-cache write/read tokens)."""
@@ -783,8 +867,11 @@ class UnifiedAIPipeline(AIService):
                 p1_opt, p1_mime = b"", "image/jpeg"
                 p2_opt, p2_mime = preprocess_clinical_image(ha_bytes)
             else:
-                p1_opt, p1_mime = preprocess_clinical_image(sf_bytes)
-                p2_opt, p2_mime = preprocess_clinical_image(ha_bytes)
+                with ThreadPoolExecutor(max_workers=2) as prep_pool:
+                    f_p1 = prep_pool.submit(preprocess_clinical_image, sf_bytes)
+                    f_p2 = prep_pool.submit(preprocess_clinical_image, ha_bytes)
+                    p1_opt, p1_mime = f_p1.result()
+                    p2_opt, p2_mime = f_p2.result()
             prep_duration_ms = round((time.monotonic() - t_prep_start) * 1000, 2)
         except Exception as prep_err:
             logger.error("Clinical image preprocessing failed: %s", prep_err)

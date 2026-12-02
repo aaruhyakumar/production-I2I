@@ -8,8 +8,8 @@ import { offlineQueue, registerOfflineSupport } from './offline-queue.js';
 export { offlineQueue, registerOfflineSupport };
 
 const API_BASE = (window.location.origin && window.location.origin.startsWith('http'))
-  ? '' 
-  : 'http://localhost:5001';
+  ? ''
+  : (window.location?.port === '5000' ? 'http://localhost:5000' : 'http://localhost:5001');
 
 async function request(path, options = {}) {
   const url = `${API_BASE}${path}`;
@@ -192,14 +192,47 @@ if (typeof window !== 'undefined') {
   setInterval(refreshAuthSession, 10 * 60 * 1000);
 }
 
+// In-flight GET deduplication + short /api/status cache to avoid duplicate network bursts
+const _inflightGets = new Map();
+let _statusCache = { ts: 0, data: null };
+
+function _dedupeGet(key, fetcher) {
+  if (_inflightGets.has(key)) {
+    return _inflightGets.get(key);
+  }
+  const p = Promise.resolve().then(fetcher).finally(() => {
+    if (_inflightGets.get(key) === p) {
+      _inflightGets.delete(key);
+    }
+  });
+  _inflightGets.set(key, p);
+  return p;
+}
+
 export const api = {
   refreshAuthSession,
-  async getStatus() {
-    return request('/api/status');
+  clearReadCaches() {
+    _statusCache = { ts: 0, data: null };
+    _inflightGets.clear();
+  },
+
+  async getStatus({ force = false, includeStats = false } = {}) {
+    const now = Date.now();
+    if (!force && !includeStats && _statusCache.data && (now - _statusCache.ts) < 15000) {
+      return _statusCache.data;
+    }
+    const qs = includeStats ? '' : '?include_stats=0';
+    return _dedupeGet(`/api/status${qs}`, async () => {
+      const data = await request(`/api/status${qs}`);
+      if (!includeStats && data) {
+        _statusCache = { ts: Date.now(), data };
+      }
+      return data;
+    });
   },
 
   async getMe() {
-    return request('/api/auth/me');
+    return _dedupeGet('/api/auth/me', () => request('/api/auth/me'));
   },
 
   async getRealtimeConfig() {
@@ -227,7 +260,8 @@ export const api = {
   async getStats(communityId = null) {
     const commId = communityId || (typeof localStorage !== 'undefined' ? localStorage.getItem('clinic_community_id') : null);
     const qs = commId ? `?community_id=${encodeURIComponent(commId)}` : '';
-    return request(`/api/stats${qs}`);
+    const path = `/api/stats${qs}`;
+    return _dedupeGet(path, () => request(path));
   },
 
   /**
@@ -236,7 +270,8 @@ export const api = {
    * Dramatically reduces cold-start latency vs 4 separate API calls.
    */
   async getDashboard(limit = 100) {
-    return request(`/api/dashboard?limit=${limit}`);
+    const path = `/api/dashboard?limit=${limit}`;
+    return _dedupeGet(path, () => request(path));
   },
 
   async login(payload) {
@@ -412,7 +447,7 @@ export const api = {
   },
 
   async getCamps() {
-    return request('/api/camps');
+    return _dedupeGet('/api/camps', () => request('/api/camps'));
   },
 
   async createCamp(name, expectedRecords = 100, dateStr = 'Today', location = 'Chennai Health Camp', targetGroup = 'adult') {
@@ -542,7 +577,7 @@ export const api = {
       const deadline = Date.now() + 120000;
       let transientPollErrors = 0;
       while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 1200));
+        await new Promise((r) => setTimeout(r, 1000));
         let job;
         try {
           job = await request(`/api/extract/jobs/${encodeURIComponent(initialRes.job_id)}`);
@@ -578,14 +613,20 @@ export const api = {
    * Direct extract function for internal queue-drain usage.
    * Always makes the live HTTP call (no offline check).
    */
-  async extractPagesDirect(page1Blob, page2Blob, extraHeaders = {}) {
+  async extractPagesDirect(page1Blob, page2Blob, extraHeaders = {}, meta = {}) {
     const formData = new FormData();
     formData.append('page1', page1Blob, 'page1.jpg');
     formData.append('page2', page2Blob, 'page2.jpg');
+    formData.append('quality_bypassed', '1');
+    if (meta && meta.campId) formData.append('camp_id', meta.campId);
+    if (meta && meta.templateIds) {
+      const tIds = Array.isArray(meta.templateIds) ? meta.templateIds.join(',') : meta.templateIds;
+      formData.append('template_ids', tIds);
+    }
     return request('/api/extract', {
       method: 'POST',
       body: formData,
-      headers: extraHeaders,
+      headers: { 'X-Quality-Bypassed': '1', ...extraHeaders },
     });
   },
 
@@ -674,7 +715,8 @@ export const api = {
 
   async getCommunityNotifications(communityId = null) {
     const qs = communityId ? `?community_id=${encodeURIComponent(communityId)}` : '';
-    return request(`/api/community/notifications${qs}`);
+    const path = `/api/community/notifications${qs}`;
+    return _dedupeGet(path, () => request(path));
   },
 
   async inviteDoctorToCommunity(email, role = 'worker', expiresHours = 72) {

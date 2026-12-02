@@ -16,6 +16,7 @@ import time
 import uuid
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Tuple, Dict, Any, Optional, List
 from flask import Flask, request, jsonify, Response, send_from_directory, send_file, g
@@ -560,13 +561,26 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         5. SQLite doctor-community lookup is permitted in DEMO_MODE or local development environment.
         """
         from flask import g
-        communities = set()
         current_user = getattr(g, "current_user", None) or {}
         user_id = getattr(g, "user_id", None) or current_user.get("sub") or current_user.get("user_id")
+        cache_key = str(user_id or "")
+        req_comm_cache = getattr(g, "_caller_communities_cache", None)
+        if isinstance(req_comm_cache, dict) and cache_key in req_comm_cache:
+            return set(req_comm_cache[cache_key])
+
+        def _cache_return(val: set) -> set:
+            c = getattr(g, "_caller_communities_cache", None)
+            if not isinstance(c, dict):
+                c = {}
+                g._caller_communities_cache = c
+            c[cache_key] = set(val)
+            return val
+
+        communities = set()
 
         # Cryptographically verified signed file URL (HMAC verified in before_request)
         if str(user_id) == "signed_url" and getattr(g, "org_id", None):
-            return {str(g.org_id)}
+            return _cache_return({str(g.org_id)})
 
         app_env = os.getenv("APP_ENV", "production").strip().lower()
         demo_mode_active = os.getenv("DEMO_MODE", "0").lower() in ("1", "true")
@@ -575,7 +589,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         # Fast-track demo account across all environments
         if str(user_id) == "doc_demo" or str(user_id).startswith("demo_") or current_user.get("email") == "demo@clinic.camp":
-            return {"comm_demo", "comm_main_hub", "org_default", "comm_default"}
+            return _cache_return({"comm_demo", "comm_main_hub", "org_default", "comm_default"})
 
         # Camp-code Field Workers (no Supabase Auth UUID) inherit communities solely from their active camp_members rows
         if str(user_id or "").startswith("wrk_"):
@@ -585,7 +599,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     assigned = supabase_service.list_worker_assigned_camps(str(user_id)) or []
                 wrk_comms = {str(c.get("community_id")).strip() for c in assigned if c.get("community_id")}
                 if wrk_comms:
-                    return wrk_comms
+                    return _cache_return(wrk_comms)
             except Exception as wrk_err:
                 logger.debug("Worker assigned camp lookup error: %s", wrk_err)
 
@@ -599,13 +613,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                         if cid and cid.lower() not in ("none", "null", "unassigned", "unassigned_inaccessible"):
                             communities.add(cid)
                 if communities:
-                    return communities
+                    return _cache_return(communities)
                 if is_strict_prod or is_valid_uuid(user_id):
-                    return set()
+                    return _cache_return(set())
             except Exception as e:
                 logger.error("Supabase membership query error: %s", e)
                 if is_strict_prod or is_valid_uuid(user_id):
-                    return set()
+                    return _cache_return(set())
 
         # 2. Check token claims (cryptographically signed by JWT secret)
         for key in ("community_id", "org_id"):
@@ -664,7 +678,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             communities.add("comm_main_hub")
             communities.add("org_default")
 
-        return communities
+        return _cache_return(communities)
 
     _DEV_EXTRA_COMMUNITIES = frozenset({"comm_demo", "comm_main_hub", "org_default"})
 
@@ -720,7 +734,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             if database.is_postgres_mode():
                 from backend.services.postgres_service import postgres_service
                 doc = postgres_service.get_doctor_profile(str(user_id))
-                if doc and doc.get("community_role"):
+                if doc and str(doc.get("community_id") or "").strip() == clean_cid and doc.get("community_role"):
                     return str(doc["community_role"]).strip().lower()
             else:
                 with database.get_db_connection(db_path) as conn:
@@ -1279,7 +1293,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     @app.route("/api/status", methods=["GET"])
     def status():
         ai = get_ai_service()
-        stats = database.get_overall_stats(db_path)
+        include_stats = str(request.args.get("include_stats", "1")).strip().lower() not in ("0", "false", "no")
+        stats = database.get_overall_stats(db_path) if include_stats else None
         tables_exist = {"camps": False, "records": False}
         supabase_ready = False
         if not is_supabase_enabled():
@@ -1349,18 +1364,23 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         records_limit = min(int(request.args.get("limit", 100)), 500)
         scanned_by_filter = str(user_id) if user_role == "worker" else None
-
-        # Local SQLite baseline (merged with Supabase below if enabled)
-        if user_role == "worker" and user_id:
-            local_camps = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
-            if not local_camps and is_supabase_enabled():
-                local_camps = supabase_service.list_worker_assigned_camps(str(user_id)) or []
-        else:
-            local_camps = [c for c in (database.list_camps_with_stats(db_path) or []) if get_resource_community(c) in caller_comms]
-
         is_pg = database.is_postgres_mode(db_path)
-        local_recs = []
-        if not (is_pg and comm_id in _DEV_SLUGS):
+        single_comm = comm_id if (len(caller_comms) == 1 and comm_id not in _DEV_SLUGS) else None
+
+        def _load_camps_branch():
+            if user_role == "worker" and user_id:
+                camps = database.list_worker_assigned_camps(str(user_id), db_path=db_path) or []
+                if not camps and not is_pg and is_supabase_enabled():
+                    camps = supabase_service.list_worker_assigned_camps(str(user_id)) or []
+                return camps
+            return [
+                c for c in (database.list_camps_with_stats(db_path, community_id=single_comm) or [])
+                if get_resource_community(c) in caller_comms
+            ]
+
+        def _load_records_branch():
+            if is_pg and comm_id in _DEV_SLUGS:
+                return []
             raw_local = database.list_records(
                 community_id=comm_id if len(caller_comms) == 1 else None,
                 limit=records_limit,
@@ -1368,10 +1388,21 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 db_path=db_path
             ) or []
             raw_local = raw_local.get("records", raw_local) if isinstance(raw_local, dict) else raw_local
-            local_recs = [r for r in raw_local if get_resource_community(r) in caller_comms]
+            return [r for r in raw_local if get_resource_community(r) in caller_comms]
 
-        # Supabase path: single aggregate call (camps + records in parallel), merged with local
-        if is_supabase_enabled():
+        if is_pg:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as _dash_pool:
+                fut_camps = _dash_pool.submit(_load_camps_branch)
+                fut_recs = _dash_pool.submit(_load_records_branch)
+                local_camps = fut_camps.result()
+                local_recs = fut_recs.result()
+        else:
+            local_camps = _load_camps_branch()
+            local_recs = _load_records_branch()
+
+        # Legacy SQLite+Supabase sync merge (skipped in PG mode where database.* already queries Supabase)
+        if is_supabase_enabled() and (not is_pg or bool(app.config.get("SUPABASE_ENABLED"))):
             try:
                 sup_comm = comm_id if (comm_id and comm_id not in _DEV_SLUGS) else None
                 agg = supabase_service.get_dashboard_aggregate(
@@ -1422,12 +1453,17 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             except Exception as e:
                 logger.warning("Dashboard aggregate Supabase error: %s — falling back to local", e)
 
-        # Local-only fallback
-        if database.is_postgres_mode():
-            from backend.services.postgres_service import postgres_service
-            stats_data = postgres_service.get_overall_stats(community_id=comm_id)
-        else:
-            stats_data = database.get_overall_stats(db_path)
+        # Direct local/PG path: derive stats directly from camps without extra full-table DB round-trip
+        if is_pg:
+            final_recs = local_recs[:records_limit]
+            stats_data = {
+                "total_camps": len(local_camps),
+                "total_scanned": sum(c.get("total_scanned", 0) for c in local_camps) if local_camps else len(final_recs),
+                "to_check": sum(c.get("to_check", 0) for c in local_camps) if local_camps else sum(1 for r in final_recs if r.get("status") == "needs_review"),
+                "reviewed": sum(c.get("reviewed", 0) for c in local_camps) if local_camps else sum(1 for r in final_recs if r.get("status") in ("reviewed", "approved")),
+            }
+            return jsonify({"camps": local_camps, "stats": stats_data, "records": final_recs}), 200
+        stats_data = database.get_overall_stats(db_path)
         return jsonify({"camps": local_camps, "stats": stats_data, "records": local_recs[:records_limit]}), 200
 
     @app.route("/api/config/quality", methods=["GET"])
@@ -1495,10 +1531,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "code": "MISSING_TENANT_IDENTITY"
             }), 403
 
-        local_camps = database.list_camps_with_stats(db_path) or []
+        is_pg = database.is_postgres_mode(db_path)
+        single_comm = next(iter(caller_comms)) if len(caller_comms) == 1 else None
+        local_camps = database.list_camps_with_stats(db_path, community_id=single_comm if is_pg else None) or []
         local_filtered = [c for c in local_camps if get_resource_community(c) in caller_comms]
 
-        if is_supabase_enabled():
+        if is_supabase_enabled() and (not is_pg or bool(app.config.get("SUPABASE_ENABLED"))):
             try:
                 camps = supabase_service.list_camps_with_stats()
                 if camps is not None:
@@ -2136,7 +2174,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                         all_recs.append(r)
             local_recs = all_recs[:limit]
 
-        if is_supabase_enabled():
+        if is_supabase_enabled() and (not is_pg or bool(app.config.get("SUPABASE_ENABLED"))):
             try:
                 sup_recs = supabase_service.list_records(
                     camp_id=camp_id,
@@ -2467,9 +2505,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             payload["scanned_by"] = payload.get("scanned_by") or 'demo_user'
         req_id = getattr(g, 'request_id', None) or request.headers.get("X-Request-ID") or f"req_{int(time.time()*1000)}_{os.urandom(3).hex()}"
         try:
-            # 1. Local-First: Persist to SQLite immediately (< 2 ms)
+            # 1. Primary persistence (SQLite or direct PostgreSQL)
             t_sqlite_start = time.monotonic()
-            created = record_service.create_record(payload)
+            created = record_service.create_record(
+                payload,
+                validated_camp=existing_camp,
+                skip_existing_check=True,
+            )
             sqlite_persistence_ms = round((time.monotonic() - t_sqlite_start) * 1000, 2)
             created["sqlite_persistence_ms"] = sqlite_persistence_ms
             logger.info(
@@ -2623,8 +2665,19 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             payload["structured_record"] = merged_sr
             payload["paediatric_alerts"] = list(paed_res.get("paediatric_alerts") or [])
 
-        # 1. Local-First: Update record in SQLite immediately (< 1 ms)
-        updated = database.update_record(record_id, payload, db_path)
+        # 1. Local-First / Postgres: Update record with optional optimistic version & lock check
+        current_user = getattr(g, 'current_user', {}) or {}
+        payload["_actor_name"] = current_user.get("name") or user_id
+        try:
+            updated = database.update_record(record_id, payload, db_path)
+        except ValueError as ve:
+            if str(ve) == "VERSION_CONFLICT":
+                return jsonify({"error": "conflict", "code": "VERSION_CONFLICT", "message": "Record was updated by another user. Please refresh before saving."}), 409
+            return jsonify({"error": str(ve)}), 400
+        except PermissionError as pe:
+            holder = str(pe).split(":", 1)[1] if ":" in str(pe) else "another doctor"
+            return jsonify({"error": "locked", "code": "RECORD_LOCKED", "message": f"Record is currently locked for review by {holder}."}), 423
+        payload.pop("_actor_name", None)
         if not updated:
             return jsonify({"error": "Record not found"}), 404
         if isinstance(updated.get("structured_record"), dict) and isinstance(updated["structured_record"].get("paediatric_screening"), dict):
@@ -2689,7 +2742,18 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "message": "Workers may only delete their own records."
             }), 403
 
-        if is_supabase_enabled():
+        # Clean up any locally stored scan files referenced by this record
+        for p_key in ("page1_preview", "page2_preview"):
+            p_url = str(existing.get(p_key) or "")
+            if "/api/files/" in p_url:
+                fid = p_url.rsplit("/api/files/", 1)[-1].split("?", 1)[0].strip()
+                if fid:
+                    try:
+                        database.delete_file_by_id(fid, db_path=db_path)
+                    except Exception:
+                        pass
+
+        if not pg_mode and is_supabase_enabled():
             try:
                 supabase_service.delete_record(record_id)
             except Exception as e:
@@ -2922,8 +2986,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         from flask import g
         user_role = getattr(g, "user_role", None)
         user_id = getattr(g, "user_id", None)
-        if str(user_id) == "signed_url" and user_role == "authenticated" and getattr(g, "org_id", None):
-            return None
 
         if user_role not in ("community_admin", "worker"):
             return jsonify({
@@ -4778,7 +4840,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         quality_alerts: List[Dict[str, Any]] = []
         needs_review_count = 0
 
-        if is_supabase_enabled():
+        if pg_mode and not is_supabase_enabled():
+            return jsonify({
+                "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                "code": "SUPABASE_UNAVAILABLE"
+            }), 503
+
+        def _fetch_pending():
+            if not is_supabase_enabled():
+                return []
             try:
                 p_res = supabase_service._session.get(
                     f"{supabase_service.url}/rest/v1/community_memberships"
@@ -4787,25 +4857,35 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     timeout=4,
                 )
                 if p_res.status_code == 200:
-                    pending_items = p_res.json() or []
+                    return p_res.json() or []
             except Exception as e:
                 logger.debug("Pending membership notif lookup notice: %s", e)
+            return []
+
+        def _fetch_recs():
+            if pg_mode and is_supabase_enabled():
+                try:
+                    from backend.services.postgres_service import postgres_service
+                    return postgres_service.list_records(
+                        community_id=comm_id,
+                        limit=200,
+                        select_cols="id,person_name,scanned_by,status,quality_bypassed,quality_warning_bypassed,created_at",
+                    ) or []
+                except Exception:
+                    return []
+            local = database.list_records(community_id=comm_id, limit=200, db_path=db_path) or []
+            return local.get("records", []) if isinstance(local, dict) else local
 
         if pg_mode and is_supabase_enabled():
-            try:
-                from backend.services.postgres_service import postgres_service
-                recs = postgres_service.list_records(community_id=comm_id, limit=200) or []
-            except Exception:
-                recs = []
-        elif pg_mode:
-            return jsonify({
-                "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
-                "code": "SUPABASE_UNAVAILABLE"
-            }), 503
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as _notif_pool:
+                f_p = _notif_pool.submit(_fetch_pending)
+                f_r = _notif_pool.submit(_fetch_recs)
+                pending_items = f_p.result()
+                recs = f_r.result()
         else:
-            recs = database.list_records(community_id=comm_id, limit=200, db_path=db_path) or []
-            if isinstance(recs, dict):
-                recs = recs.get("records", [])
+            pending_items = _fetch_pending()
+            recs = _fetch_recs()
 
         for r in recs:
             if r.get("status") == "needs_review":
@@ -5822,9 +5902,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         # Requirement 1: Supabase Auth handles email/password signup
         # Requirement 12: Handle partial signup failures safely without creating inconsistent profiles
         if supabase_service.is_configured():
-            client_origin = request.headers.get("Origin") or getattr(request, "host_url", "http://localhost:5001/")
-            if client_origin and ("127.0.0.1:5001" in client_origin or "localhost:5001" in client_origin):
-                target_redirect = client_origin.rstrip("/") + "/"
+            client_origin = (request.headers.get("Origin") or getattr(request, "host_url", "") or "").rstrip("/")
+            public_base = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+            if public_base.startswith(("http://", "https://")):
+                target_redirect = f"{public_base}/"
+            elif client_origin.startswith(("http://127.0.0.1:", "http://localhost:", "https://")):
+                target_redirect = f"{client_origin}/"
             else:
                 target_redirect = "ink2insight://auth/callback"
 
@@ -6284,27 +6367,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if not target_org:
             target_org = getattr(g, "org_id", None) or org_id or "org_default"
 
-        f1_id = database.save_private_file(
-            org_id=target_org,
-            record_id=record_id,
-            file_type="scan_page1",
-            filename=f"{camp_id}_p1.jpg",
-            data=sf_bytes,
-            mime_type="image/jpeg",
-            db_path=db_path
-        )
-        f2_id = database.save_private_file(
-            org_id=target_org,
-            record_id=record_id,
-            file_type="scan_page2",
-            filename=f"{camp_id}_p2.jpg",
-            data=ha_bytes,
-            mime_type="image/jpeg",
-            db_path=db_path
-        )
-        page1_permanent_url = f"/api/files/{f1_id}"
-        page2_permanent_url = f"/api/files/{f2_id}"
-
         # Dynamic AI API Key, Provider, and Model overrides
         dynamic_key = (
             request.headers.get("X-AI-API-Key")
@@ -6323,8 +6385,19 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             or request.args.get("model")
         )
 
-        # Emergency AI Kill Switch Check (Fail fast before image analysis or reservations)
-        if not database.is_postgres_mode(db_path):
+        # Emergency AI Kill Switch Check (Fail fast before file writes, image analysis, or reservations)
+        if database.is_postgres_mode(db_path):
+            try:
+                from backend.services.postgres_service import postgres_service
+                if postgres_service.get_ai_pause(org_id=str(target_org)):
+                    return jsonify({
+                        "success": False,
+                        "error": "AI processing is currently paused by administrator kill switch.",
+                        "code": "AI_PAUSED"
+                    }), 403
+            except Exception as pg_pause_err:
+                logger.warning("Failed to check PG AI pause status: %s", pg_pause_err)
+        else:
             try:
                 with database.get_db_connection(db_path) as conn:
                     cursor = conn.cursor()
@@ -6339,58 +6412,96 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             except Exception as ai_pause_check_error:
                 logger.warning("Failed to check AI pause status for org %s: %s", org_id, ai_pause_check_error)
 
-        # Task 2: Server-side Quality Pre-flight Check
-        from backend.services.quality_service import assess_image_quality
-        q1 = assess_image_quality(sf_bytes)
-        q2 = assess_image_quality(ha_bytes)
-        quality_ok = bool((q1.get("ok") is not False) and (q2.get("ok") is not False))
-        combined_issues = []
-        if q1.get("ok") is False and q1.get("issues"):
-            combined_issues.extend([f"Page 1: {iss}" for iss in q1["issues"]])
-        if q2.get("ok") is False and q2.get("issues"):
-            combined_issues.extend([f"Page 2: {iss}" for iss in q2["issues"]])
-
         quality_bypassed = (
             request.headers.get("X-Quality-Bypassed", "").strip().lower() in ("1", "true")
             or request.form.get("quality_bypassed", "").strip().lower() in ("1", "true")
             or request.args.get("quality_bypassed", "").strip().lower() in ("1", "true")
         )
-
-        quality_summary = {
-            "page1": q1,
-            "page2": q2,
-            "blur_score": min(q1.get("blur_score", 0), q2.get("blur_score", 0)),
-            "brightness": round((q1.get("brightness", 0) + q2.get("brightness", 0)) / 2.0, 2),
-            "glare_pct": max(q1.get("glare_pct", 0), q2.get("glare_pct", 0)),
-            "ok": quality_ok,
-            "issues": combined_issues
-        }
-
-        if not quality_ok and not quality_bypassed:
-            if record_id:
-                try:
-                    database.release_paper(org_id=org_id, record_id=record_id, db_path=db_path)
-                except Exception as paper_release_error:
-                    logger.error("Failed to release paper quota for record %s: %s", record_id, paper_release_error)
-            return jsonify({
-                "success": False,
-                "error": "unreadable",
-                "message": f"Image quality check failed. Please retake the photo. Issues: {', '.join(combined_issues)}",
-                "reason": f"Image quality check failed: {', '.join(combined_issues)}",
-                "quality": quality_summary,
-                "code": "IMAGE_UNREADABLE"
-            }), 422
-
+        use_async = (request.args.get("async") or request.form.get("async") or "").strip().lower() in ("1", "true", "yes")
         template_ids_raw = request.form.get("template_ids") or request.args.get("template_ids")
         template_ids_list = [t.strip() for t in template_ids_raw.split(",") if t.strip()] if template_ids_raw else None
 
+        def _save_scan_pages() -> Tuple[str, str]:
+            args1 = dict(org_id=target_org, record_id=record_id, file_type="scan_page1", filename=f"{camp_id}_p1.jpg", data=sf_bytes, mime_type="image/jpeg", db_path=db_path)
+            args2 = dict(org_id=target_org, record_id=record_id, file_type="scan_page2", filename=f"{camp_id}_p2.jpg", data=ha_bytes, mime_type="image/jpeg", db_path=db_path)
+            if database.is_postgres_mode(db_path):
+                with ThreadPoolExecutor(max_workers=2) as save_pool:
+                    fut1 = save_pool.submit(database.save_private_file, **args1)
+                    fut2 = save_pool.submit(database.save_private_file, **args2)
+                    return f"/api/files/{fut1.result()}", f"/api/files/{fut2.result()}"
+            f1_id = database.save_private_file(**args1)
+            f2_id = database.save_private_file(**args2)
+            return f"/api/files/{f1_id}", f"/api/files/{f2_id}"
+
+        def _assess_scan_quality() -> Tuple[bool, List[str], Dict[str, Any]]:
+            from backend.services.quality_service import assess_image_quality
+            with ThreadPoolExecutor(max_workers=2) as qual_pool:
+                fq1 = qual_pool.submit(assess_image_quality, sf_bytes)
+                fq2 = qual_pool.submit(assess_image_quality, ha_bytes)
+                q1 = fq1.result()
+                q2 = fq2.result()
+            ok = bool((q1.get("ok") is not False) and (q2.get("ok") is not False))
+            issues: List[str] = []
+            if q1.get("ok") is False and q1.get("issues"):
+                issues.extend([f"Page 1: {iss}" for iss in q1["issues"]])
+            if q2.get("ok") is False and q2.get("issues"):
+                issues.extend([f"Page 2: {iss}" for iss in q2["issues"]])
+            summary = {
+                "page1": q1,
+                "page2": q2,
+                "blur_score": min(q1.get("blur_score", 0), q2.get("blur_score", 0)),
+                "brightness": round((q1.get("brightness", 0) + q2.get("brightness", 0)) / 2.0, 2),
+                "glare_pct": max(q1.get("glare_pct", 0), q2.get("glare_pct", 0)),
+                "ok": ok,
+                "issues": issues,
+            }
+            return ok, issues, summary
+
+        # When async + client already cleared quality check, defer file persistence & server blur metrics
+        # into the background worker in parallel with Claude Vision so mobile upload gets 202 immediately.
+        defer_preflight = bool(use_async and quality_bypassed)
+        page1_url_init = ""
+        page2_url_init = ""
+        combined_issues_init: List[str] = []
+        quality_summary_init: Dict[str, Any] = {}
+
+        if not defer_preflight:
+            with ThreadPoolExecutor(max_workers=2) as pre_pool:
+                f_save = pre_pool.submit(_save_scan_pages)
+                f_qual = pre_pool.submit(_assess_scan_quality)
+                quality_ok, combined_issues_init, quality_summary_init = f_qual.result()
+                page1_url_init, page2_url_init = f_save.result()
+
+            if not quality_ok and not quality_bypassed:
+                if record_id:
+                    try:
+                        database.release_paper(org_id=org_id, record_id=record_id, db_path=db_path)
+                    except Exception as paper_release_error:
+                        logger.error("Failed to release paper quota for record %s: %s", record_id, paper_release_error)
+                return jsonify({
+                    "success": False,
+                    "error": "unreadable",
+                    "message": f"Image quality check failed. Please retake the photo. Issues: {', '.join(combined_issues_init)}",
+                    "reason": f"Image quality check failed: {', '.join(combined_issues_init)}",
+                    "quality": quality_summary_init,
+                    "code": "IMAGE_UNREADABLE"
+                }), 422
+
         reception_duration_ms = round((time.monotonic() - t_recv) * 1000, 2)
         logger.info(
-            "[LATENCY_STAGE] request_id=%s stage=backend_reception duration_ms=%.2f mode=sync",
-            req_id, reception_duration_ms
+            "[LATENCY_STAGE] request_id=%s stage=backend_reception duration_ms=%.2f mode=%s",
+            req_id, reception_duration_ms, "async" if use_async else "sync"
         )
 
         def _execute_extract_sync() -> Tuple[Dict[str, Any], int]:
+            p1_perm = page1_url_init
+            p2_perm = page2_url_init
+            c_issues = combined_issues_init
+            q_summary = quality_summary_init
+
+            io_pool = ThreadPoolExecutor(max_workers=2) if defer_preflight else None
+            save_fut = io_pool.submit(_save_scan_pages) if io_pool else None
+            qual_fut = io_pool.submit(_assess_scan_quality) if io_pool else None
             try:
                 result = ai_extract(
                     student_form_bytes=sf_bytes,
@@ -6414,6 +6525,18 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     "code": "EXTRACTION_FAILED",
                     "request_id": req_id,
                 }, 502
+            finally:
+                if save_fut is not None and qual_fut is not None:
+                    try:
+                        p1_perm, p2_perm = save_fut.result()
+                    except Exception as save_err:
+                        logger.warning("Deferred scan page persistence failed for req_id=%s: %s", req_id, save_err)
+                    try:
+                        _, c_issues, q_summary = qual_fut.result()
+                    except Exception as qual_err:
+                        logger.warning("Deferred quality check failed for req_id=%s: %s", req_id, qual_err)
+                if io_pool:
+                    io_pool.shutdown(wait=True)
 
             if not isinstance(result, dict):
                 logger.error("AI extraction returned malformed payload for req_id=%s", req_id)
@@ -6501,24 +6624,23 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             }
             result["stage_timings"] = stage_timings
 
-            result["quality"] = quality_summary
+            result["quality"] = q_summary
             result["quality_bypassed"] = quality_bypassed
             if isinstance(result.get("data"), dict):
-                result["data"]["quality"] = quality_summary
+                result["data"]["quality"] = q_summary
                 result["data"]["quality_bypassed"] = quality_bypassed
-                if quality_bypassed and combined_issues:
-                    result["data"]["quality_warning_bypassed"] = combined_issues
+                if quality_bypassed and c_issues:
+                    result["data"]["quality_warning_bypassed"] = c_issues
 
-            result["page1_url"] = page1_permanent_url
-            result["page2_url"] = page2_permanent_url
+            result["page1_url"] = p1_perm
+            result["page2_url"] = p2_perm
             if isinstance(result.get("data"), dict):
-                result["data"]["page1_url"] = page1_permanent_url
-                result["data"]["page2_url"] = page2_permanent_url
+                result["data"]["page1_url"] = p1_perm
+                result["data"]["page2_url"] = p2_perm
 
             http_code = result.get("http_status", 200 if result.get("success") else 422)
             return result, http_code
 
-        use_async = (request.args.get("async") or request.form.get("async") or "").strip().lower() in ("1", "true", "yes")
         if use_async:
             import tempfile
             job_id = f"extjob_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
@@ -6541,16 +6663,26 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "http_status": 202,
             }
             with app._extraction_jobs_lock:
-                stale = [k for k, v in app._extraction_jobs.items() if now_ts - v.get("created_at", 0) > 1800]
+                # Keep RAM bounded on 512 MB Render containers: expire completed payloads after 120s.
+                stale = [
+                    k for k, v in app._extraction_jobs.items()
+                    if (now_ts - v.get("created_at", 0) > 1800)
+                    or (v.get("status") in ("completed", "failed") and (now_ts - float(v.get("finished_at") or v.get("created_at") or 0) > 120))
+                ]
                 for sk in stale:
                     app._extraction_jobs.pop(sk, None)
                 app._extraction_jobs[job_id] = dict(job_record)
+                if not hasattr(app, "_extract_executor"):
+                    max_workers = max(1, min(8, int(os.getenv("AI_CONCURRENCY_MAX_WORKERS", "4"))))
+                    app._extract_executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="i2i-extract")
+                extract_executor = app._extract_executor
             try:
                 with open(job_file, "w", encoding="utf-8") as jf:
                     json.dump(job_record, jf)
             except Exception:
                 pass
-            if database.is_postgres_mode(db_path) and is_valid_uuid(str(target_org)):
+            is_serverless = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+            if is_serverless and database.is_postgres_mode(db_path) and is_valid_uuid(str(target_org)):
                 try:
                     from backend.services.postgres_service import postgres_service
                     job_json = json.dumps(job_record)
@@ -6575,6 +6707,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     job["stage"] = "completed" if job["status"] == "completed" else "failed"
                     job["result"] = payload_res
                     job["http_status"] = status_res
+                    job["finished_at"] = time.time()
                     app._extraction_jobs[job_id] = job
                     updated_snapshot = dict(job)
                 try:
@@ -6584,14 +6717,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     os.replace(tmp_path, job_file)
                 except Exception:
                     pass
-                if database.is_postgres_mode(db_path):
+                if is_serverless and database.is_postgres_mode(db_path):
                     try:
                         from backend.services.postgres_service import postgres_service
                         postgres_service.update_file_storage_path(job_id, json.dumps(updated_snapshot))
                     except Exception as pg_upd_err:
                         logger.warning("Failed to update extraction job %s in Postgres: %s", job_id, pg_upd_err)
 
-            threading.Thread(target=_bg_worker, daemon=True).start()
+            extract_executor.submit(_bg_worker)
             return jsonify({
                 "success": True,
                 "async": True,
@@ -6781,8 +6914,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
             from backend.services.postgres_service import postgres_service
             caller_comms = get_caller_communities()
-            used = sum(len(postgres_service.list_records(community_id=cid, limit=10000) or []) for cid in caller_comms)
-            return jsonify({"org_id": org_id, "papers_included": 5000, "papers_used": used, "papers_left": max(0, 5000 - used), "addon_papers": 0, "cost_inr": 0.0})
+            used = sum(postgres_service.count_records(community_id=cid) for cid in caller_comms)
+            quota_limit = max(1, int(os.getenv("MONTHLY_QUOTA_LIMIT", "5000")))
+            return jsonify({"org_id": org_id, "papers_included": quota_limit, "papers_used": used, "papers_left": max(0, quota_limit - used), "addon_papers": 0, "cost_inr": 0.0})
         summary = database.get_usage_summary(org_id=org_id, db_path=db_path)
         return jsonify(summary)
 
@@ -6824,7 +6958,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         org_id = data.get("org_id")
         paused = bool(data.get("paused", True))
         if pg_mode:
-            return jsonify({"success": True, "ai_paused": paused, "org_id": org_id or "global"})
+            from backend.services.postgres_service import postgres_service
+            ok = postgres_service.set_ai_pause(org_id=org_id, paused=paused)
+            return jsonify({
+                "success": ok,
+                "paused": paused,
+                "ai_paused": paused,
+                "org_id": org_id or "global",
+                "message": "AI processing paused" if paused else "AI processing resumed"
+            })
         success = database.set_ai_pause(org_id=org_id, paused=paused, db_path=db_path)
         return jsonify({
             "success": success,

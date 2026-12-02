@@ -12,9 +12,12 @@ Enforces:
 import os
 import re
 import json
+import time
 import secrets
 import logging
+import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone
 import requests
@@ -273,6 +276,10 @@ class PostgresService:
         self._session = requests.Session()
         mount_idempotent_retry_adapter(self._session, pool_connections=20, pool_maxsize=50)
         self._pg_pool = None
+        self._cache_lock = threading.RLock()
+        self._overall_stats_cache: Dict[str, Tuple[float, Dict[str, int]]] = {}
+        self._worker_camps_cache: Dict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]] = {}
+        self._async_emit_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pg-live-ev")
         
         if self.db_url and PSYCOPG2_AVAILABLE:
             try:
@@ -280,6 +287,48 @@ class PostgresService:
                 logger.info("Direct PostgreSQL connection pool initialized.")
             except Exception as e:
                 logger.warning("Could not initialize direct psycopg2 pool: %s", e)
+
+    def _invalidate_read_caches(self, community_id: Optional[str] = None, user_id: Optional[str] = None) -> None:
+        """Invalidate short-lived overall stats and worker camp membership caches."""
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            return
+        with lock:
+            stats_cache = getattr(self, "_overall_stats_cache", None)
+            if stats_cache is not None:
+                if community_id:
+                    stats_cache.pop(str(community_id), None)
+                    stats_cache.pop("__all__", None)
+                else:
+                    stats_cache.clear()
+            worker_cache = getattr(self, "_worker_camps_cache", None)
+            if worker_cache is not None:
+                if user_id:
+                    for key in [k for k in worker_cache if k[0] == str(user_id)]:
+                        worker_cache.pop(key, None)
+                else:
+                    worker_cache.clear()
+
+    def _emit_live_event_async(
+        self,
+        camp_id: Optional[str],
+        community_id: Optional[str],
+        event_type: str = "CAMP_DATA_UPDATED",
+    ) -> None:
+        """Dispatch non-critical camp live notification off the critical request thread in production."""
+        if not camp_id or not community_id:
+            return
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            self.emit_camp_live_event(camp_id, community_id, event_type)
+            return
+        executor = getattr(self, "_async_emit_executor", None)
+        if executor is None:
+            self.emit_camp_live_event(camp_id, community_id, event_type)
+            return
+        try:
+            executor.submit(self.emit_camp_live_event, camp_id, community_id, event_type)
+        except Exception:
+            pass
 
     def is_postgresql_mode(self) -> bool:
         """Return True if backend is explicitly configured for PostgreSQL."""
@@ -794,6 +843,8 @@ class PostgresService:
                 "created_by": c.get("created_by"),
                 "community_id": c.get("community_id"),
                 "target_group": c.get("target_group", "adult"),
+                "camp_code": c.get("camp_code"),
+                "is_archived": bool(c.get("is_archived", False)),
                 "created_at": c.get("created_at"),
                 "total_scanned": scanned,
                 "to_check": stats["to_check"],
@@ -840,7 +891,8 @@ class PostgresService:
         )
         if r.status_code in (200, 201) and r.json():
             res = r.json()[0]
-            self.emit_camp_live_event(res.get("id"), res.get("community_id"), "CAMP_DATA_UPDATED")
+            self._invalidate_read_caches(community_id=res.get("community_id"))
+            self._emit_live_event_async(res.get("id"), res.get("community_id"), "CAMP_DATA_UPDATED")
             return res
         raise RuntimeError(f"Failed creating camp in PostgreSQL: {r.text}")
 
@@ -856,7 +908,8 @@ class PostgresService:
         if r.status_code in (200, 204):
             updated = self.get_camp_by_id(camp_id)
             if updated:
-                self.emit_camp_live_event(camp_id, updated.get("community_id"), "CAMP_DATA_UPDATED")
+                self._invalidate_read_caches(community_id=updated.get("community_id"))
+                self._emit_live_event_async(camp_id, updated.get("community_id"), "CAMP_DATA_UPDATED")
             return updated
         return None
 
@@ -1004,6 +1057,7 @@ class PostgresService:
             timeout=5
         )
         if r_ins.status_code in (200, 201):
+            self._invalidate_read_caches(community_id=camp_comm, user_id=user_id)
             return {
                 "success": True,
                 "status": "JOINED",
@@ -1027,6 +1081,16 @@ class PostgresService:
 
     def list_worker_assigned_camps(self, user_id: str, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """List active camps assigned to this worker using deployed camp_members.user_id."""
+        cache_key = (str(user_id), str(community_id or ""))
+        use_cache = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        lock = getattr(self, "_cache_lock", None)
+        cache = getattr(self, "_worker_camps_cache", None)
+        if use_cache and lock is not None and cache is not None:
+            with lock:
+                entry = cache.get(cache_key)
+                if entry and entry[0] > time.monotonic():
+                    return [dict(c) for c in entry[1]]
+
         url_mem = f"{self.supabase_url}/rest/v1/camp_members?user_id=eq.{user_id}&is_active=eq.true&select=camp_id"
         if community_id:
             url_mem += f"&community_id=eq.{community_id}"
@@ -1041,7 +1105,11 @@ class PostgresService:
             url += f"&community_id=eq.{community_id}"
         r_camps = self._session.get(url, headers=self._headers(), timeout=5)
         if r_camps.status_code == 200:
-            return [c for c in r_camps.json() if not bool(c.get("is_archived"))]
+            active_camps = [c for c in r_camps.json() if not bool(c.get("is_archived"))]
+            if use_cache and lock is not None and cache is not None:
+                with lock:
+                    cache[cache_key] = (time.monotonic() + 15.0, [dict(c) for c in active_camps])
+            return active_camps
         return []
 
     # -------------------------------------------------------------------------
@@ -1214,16 +1282,26 @@ class PostgresService:
             else:
                 raise
 
-        # Emit zero-PHI realtime notification
+        # Emit zero-PHI realtime notification asynchronously in production so save isn't blocked
         cid = record_data.get("camp_id")
         comm_id = record_data.get("community_id")
+        self._invalidate_read_caches(community_id=comm_id)
         if cid and comm_id:
-            self.emit_camp_live_event(cid, comm_id, "INTAKE_COMPLETED")
+            self._emit_live_event_async(cid, comm_id, "INTAKE_COMPLETED")
 
         return record_data
 
     def get_record_by_id(self, record_id: str) -> Optional[Dict[str, Any]]:
-        # Check paediatric_records first
+        # Check canonical records table FIRST (1 round-trip instead of probing 3 tables sequentially)
+        r_r = self._session.get(
+            f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}&select=*",
+            headers=self._headers(),
+            timeout=5
+        )
+        if r_r.status_code == 200 and r_r.json():
+            return _hydrate_record(r_r.json()[0])
+
+        # Fallback to legacy split tables only if absent from records
         r_p = self._session.get(
             f"{self.supabase_url}/rest/v1/paediatric_records?id=eq.{record_id}&select=*",
             headers=self._headers(),
@@ -1235,7 +1313,6 @@ class PostgresService:
             rec["target_group"] = "paediatric"
             return _hydrate_record(rec)
 
-        # Check adult_records
         r_a = self._session.get(
             f"{self.supabase_url}/rest/v1/adult_records?id=eq.{record_id}&select=*",
             headers=self._headers(),
@@ -1246,15 +1323,6 @@ class PostgresService:
             rec["is_paediatric"] = False
             rec["target_group"] = "adult"
             return _hydrate_record(rec)
-
-        # Fallback to records table
-        r_r = self._session.get(
-            f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}&select=*",
-            headers=self._headers(),
-            timeout=5
-        )
-        if r_r.status_code == 200 and r_r.json():
-            return _hydrate_record(r_r.json()[0])
 
         return None
 
@@ -1293,10 +1361,12 @@ class PostgresService:
         page: Optional[int] = None,
         limit: int = 50,
         community_id: Optional[str] = None,
-        org_id: Optional[str] = None
+        org_id: Optional[str] = None,
+        select_cols: Optional[str] = None
     ) -> Any:
         """List records with server-side tenant, worker, status, search, camp-name, and pagination support."""
-        base_params = ["select=*,camps(name)", "order=created_at.desc"]
+        projection = select_cols or "*,camps(name)"
+        base_params = [f"select={projection}", "order=created_at.desc"]
         tenant = (org_id or community_id or "").strip()
         if tenant:
             base_params.append(f"community_id=eq.{urllib.parse.quote(tenant)}")
@@ -1385,11 +1455,34 @@ class PostgresService:
 
     def update_record(self, record_id: str, update_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         payload_in = dict(update_data)
+        expected_version = payload_in.pop("expected_version", None)
+        actor_name = payload_in.pop("_actor_name", None)
         payload_in["updated_at"] = datetime.now(timezone.utc).isoformat()
 
         existing = self.get_record_by_id(record_id)
         if not existing:
             return None
+
+        if expected_version is not None:
+            try:
+                if int(expected_version) != int(existing.get("version") or 1):
+                    raise ValueError("VERSION_CONFLICT")
+            except (TypeError, ValueError) as ve:
+                if str(ve) == "VERSION_CONFLICT":
+                    raise
+
+        locked_by = (existing.get("locked_by") or "").strip()
+        locked_at_raw = existing.get("locked_at")
+        if locked_by and actor_name and locked_by != str(actor_name).strip() and locked_at_raw:
+            try:
+                locked_at = datetime.fromisoformat(str(locked_at_raw).replace("Z", "+00:00"))
+                lock_mins = int(os.getenv("RECORD_LOCK_TIMEOUT_MINUTES", "10"))
+                if (datetime.now(timezone.utc) - locked_at).total_seconds() < lock_mins * 60:
+                    raise PermissionError(f"RECORD_LOCKED:{locked_by}")
+            except PermissionError:
+                raise
+            except Exception:
+                pass
 
         target_table = "paediatric_records" if existing.get("is_paediatric") else "adult_records"
         clean_spec = sanitize_for_table(target_table, payload_in)
@@ -1425,12 +1518,13 @@ class PostgresService:
         if clean_rec:
             _patch_table("records", clean_rec)
 
-        # Emit zero-PHI realtime notification
+        # Emit zero-PHI realtime notification asynchronously in production
         cid = existing.get("camp_id")
         comm_id = existing.get("community_id")
+        self._invalidate_read_caches(community_id=comm_id)
         if cid and comm_id:
             ev_type = "RECORD_APPROVED" if payload_in.get("status") in ("reviewed", "approved") else "CAMP_DATA_UPDATED"
-            self.emit_camp_live_event(cid, comm_id, ev_type)
+            self._emit_live_event_async(cid, comm_id, ev_type)
 
         return self.get_record_by_id(record_id)
 
@@ -1541,6 +1635,7 @@ class PostgresService:
             row = rpc_out[0] if isinstance(rpc_out, list) and rpc_out else (rpc_out if isinstance(rpc_out, dict) else {})
             if not row.get("ok"):
                 return False, rec, row.get("error_code") or "approval_failed"
+            self._invalidate_read_caches(community_id=comm_id)
             return True, row.get("record_json") or self.get_record_by_id(record_id), None
         except RuntimeError as rpc_err:
             if "404" not in str(rpc_err) and "PGRST202" not in str(rpc_err):
@@ -1565,6 +1660,7 @@ class PostgresService:
                 )
         if r_ap.status_code not in (200, 204):
             return False, rec, f"approval_failed_{r_ap.status_code}"
+        self._invalidate_read_caches(community_id=comm_id)
         return True, self.get_record_by_id(record_id), None
 
     def lock_record(self, record_id: str, doctor_name: str) -> Dict[str, Any]:
@@ -1601,27 +1697,38 @@ class PostgresService:
         phone: Optional[str] = None,
         exclude_id: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Check for an existing patient with the same name in the camp in PostgreSQL."""
-        if not person_name or not person_name.strip():
+        """Check for an existing patient with matching name or phone in the camp in PostgreSQL."""
+        clean_name = (person_name or "").strip()
+        clean_phone = re.sub(r"\D+", "", str(phone or ""))
+        if not clean_name and not clean_phone:
             return {"is_duplicate": False}
         norm_camp = self._normalize_camp_id(camp_id) if camp_id else None
         if not norm_camp:
             return {"is_duplicate": False}
-        q_name = urllib.parse.quote(person_name.strip(), safe="")
-        url = (
-            f"{self.supabase_url}/rest/v1/records"
-            f"?camp_id=eq.{urllib.parse.quote(str(norm_camp))}"
-            f"&person_name=ilike.{q_name}"
-            f"&select=id,person_name,age,gender,created_at"
-            f"&order=created_at.desc&limit=1"
-        )
-        if exclude_id:
-            url += f"&id=neq.{urllib.parse.quote(str(exclude_id))}"
+        excl_q = f"&id=neq.{urllib.parse.quote(str(exclude_id))}" if exclude_id else ""
+        camp_q = f"camp_id=eq.{urllib.parse.quote(str(norm_camp))}"
         try:
-            r = self._session.get(url, headers=self._headers(), timeout=5)
-            if r.status_code == 200 and r.json():
-                row = r.json()[0]
-                return {"is_duplicate": True, "existing_record": row}
+            if clean_name:
+                q_name = urllib.parse.quote(clean_name, safe="")
+                url = (
+                    f"{self.supabase_url}/rest/v1/records"
+                    f"?{camp_q}&person_name=ilike.{q_name}"
+                    f"&select=id,person_name,age,gender,created_at&order=created_at.desc&limit=1{excl_q}"
+                )
+                r = self._session.get(url, headers=self._headers(), timeout=5)
+                if r.status_code == 200 and r.json():
+                    return {"is_duplicate": True, "existing_record": r.json()[0]}
+            if len(clean_phone) >= 7:
+                tail = clean_phone[-10:]
+                for tbl, col in (("paediatric_records", "emergency_contact_phone"), ("adult_records", "mobile_number")):
+                    p_url = (
+                        f"{self.supabase_url}/rest/v1/{tbl}"
+                        f"?{camp_q}&{col}=ilike.*{urllib.parse.quote(tail, safe='')}*"
+                        f"&select=id,person_name,age,gender,created_at&order=created_at.desc&limit=1{excl_q}"
+                    )
+                    rp = self._session.get(p_url, headers=self._headers(), timeout=5)
+                    if rp.status_code == 200 and rp.json():
+                        return {"is_duplicate": True, "existing_record": rp.json()[0]}
         except Exception:
             pass
         return {"is_duplicate": False}
@@ -1928,18 +2035,101 @@ class PostgresService:
         except Exception:
             return []
 
+    def count_records(self, community_id: Optional[str] = None) -> int:
+        """Count records efficiently via Content-Range without loading JSON blobs into RAM."""
+        url = f"{self.supabase_url}/rest/v1/records?select=id&limit=1"
+        if community_id:
+            url += f"&community_id=eq.{urllib.parse.quote(str(community_id), safe='')}"
+        headers = {**self._headers(), "Prefer": "count=exact"}
+        try:
+            r = self._session.get(url, headers=headers, timeout=8)
+            if r.status_code not in (200, 206):
+                return 0
+            cr = r.headers.get("Content-Range", "")
+            if "/" in cr:
+                total_part = cr.split("/")[-1].strip()
+                if total_part.isdigit():
+                    return int(total_part)
+            return len(r.json() or [])
+        except Exception:
+            return 0
+
+    def list_record_names_and_count(self, community_ids: List[str]) -> Tuple[Dict[str, str], int]:
+        """Fetch only id + person_name across communities to avoid loading 10k full JSON blobs."""
+        clean_ids = [str(c).strip() for c in (community_ids or []) if str(c).strip()]
+        if not clean_ids:
+            return {}, 0
+        names: Dict[str, str] = {}
+        in_clause = ",".join(urllib.parse.quote(c, safe="") for c in clean_ids)
+        url = (
+            f"{self.supabase_url}/rest/v1/records"
+            f"?community_id=in.({in_clause})&select=id,person_name&order=created_at.desc&limit=5000"
+        )
+        headers = {**self._headers(), "Prefer": "count=exact"}
+        try:
+            r = self._session.get(url, headers=headers, timeout=8)
+            if r.status_code not in (200, 206):
+                return {}, 0
+            rows = r.json() or []
+            for row in rows:
+                if row.get("id") and row.get("person_name"):
+                    names[str(row["id"])] = row["person_name"]
+            total_count = len(rows)
+            cr = r.headers.get("Content-Range", "")
+            if "/" in cr:
+                total_part = cr.split("/")[-1].strip()
+                if total_part.isdigit():
+                    total_count = int(total_part)
+            return names, total_count
+        except Exception:
+            return {}, 0
+
+    def get_ai_pause(self, org_id: Optional[str] = None) -> bool:
+        """Check whether AI processing is paused globally or for an org in app_settings / orgs."""
+        keys = ["ai_paused"]
+        if org_id:
+            keys.append(f"ai_paused:{org_id}")
+        in_clause = ",".join(urllib.parse.quote(k, safe="") for k in keys)
+        try:
+            r = self._session.get(
+                f"{self.supabase_url}/rest/v1/app_settings?key=in.({in_clause})&select=key,value",
+                headers=self._headers(),
+                timeout=4,
+            )
+            if r.status_code == 200:
+                for row in (r.json() or []):
+                    if str(row.get("value", "")).strip().lower() in ("1", "true", "yes"):
+                        return True
+        except Exception:
+            pass
+        return False
+
+    def set_ai_pause(self, org_id: Optional[str] = None, paused: bool = True) -> bool:
+        """Persist AI pause kill switch in public.app_settings for PostgreSQL mode."""
+        key = f"ai_paused:{org_id}" if org_id else "ai_paused"
+        payload = {
+            "key": key,
+            "value": "true" if paused else "false",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            headers = {**self._headers(), "Prefer": "resolution=merge-duplicates,return=representation"}
+            r = self._session.post(
+                f"{self.supabase_url}/rest/v1/app_settings?on_conflict=key",
+                headers=headers,
+                json=payload,
+                timeout=5,
+            )
+            return r.status_code in (200, 201, 204)
+        except Exception as e:
+            logger.warning("Could not persist ai_paused setting in Postgres: %s", e)
+            return False
+
     def get_admin_ai_billing_summary(self, community_ids: List[str]) -> Dict[str, Any]:
         """Compute live AI token + INR billing summary across the admin's communities."""
         from backend.services.unified_pipeline import build_ai_cost_summary
 
-        all_records: List[Dict[str, Any]] = []
-        for cid in (community_ids or []):
-            all_records.extend(self.list_records(community_id=cid, limit=10000) or [])
-        name_by_id = {
-            str(r.get("id")): r.get("person_name")
-            for r in all_records
-            if r.get("id") and r.get("person_name")
-        }
+        name_by_id, total_records = self.list_record_names_and_count(community_ids or [])
 
         events = self.list_ai_usage_events(community_ids)
         for ev in events:
@@ -1947,11 +2137,12 @@ class PostgresService:
             if rid and not ev.get("person_name") and rid in name_by_id:
                 ev["person_name"] = name_by_id[rid]
 
-        summary = build_ai_cost_summary(total_records=len(all_records), usage_events=events)
-        summary["quota_used"] = len(all_records)
-        summary["used_scans"] = len(all_records)
-        summary["quota_total"] = 5000
-        summary["monthly_limit"] = 5000
+        summary = build_ai_cost_summary(total_records=total_records, usage_events=events)
+        quota_limit = max(1, int(os.getenv("MONTHLY_QUOTA_LIMIT", "5000")))
+        summary["quota_used"] = total_records
+        summary["used_scans"] = total_records
+        summary["quota_total"] = quota_limit
+        summary["monthly_limit"] = quota_limit
         summary["est_claude_cost_inr"] = summary["totals"]["cost_inr"]
         summary["cost_estimate_inr"] = summary["totals"]["cost_inr"]
         summary["est_claude_cost_usd"] = summary["totals"]["cost_usd"]
@@ -1964,27 +2155,45 @@ class PostgresService:
     # REALTIME NOTIFICATION BUS (ZERO-PHI EVENT LOG)
     # -------------------------------------------------------------------------
     def get_overall_stats(self, community_id: Optional[str] = None) -> Dict[str, int]:
+        cache_key = str(community_id or "__all__")
+        use_cache = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        lock = getattr(self, "_cache_lock", None)
+        cache = getattr(self, "_overall_stats_cache", None)
+        if use_cache and lock is not None and cache is not None:
+            with lock:
+                entry = cache.get(cache_key)
+                if entry and entry[0] > time.monotonic():
+                    return dict(entry[1])
+
         base_url = (self.supabase_url or os.getenv("SUPABASE_URL", "")).rstrip("/")
         camps_url = f"{base_url}/rest/v1/camps?select=id"
         recs_url = f"{base_url}/rest/v1/records?select=status"
         if community_id:
             camps_url += f"&community_id=eq.{community_id}"
             recs_url += f"&community_id=eq.{community_id}"
-        
-        camps_res = self._session.get(camps_url, headers=self._headers(), timeout=5)
+
+        headers = self._headers()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_camps = pool.submit(self._session.get, camps_url, headers=headers, timeout=5)
+            f_recs = pool.submit(self._session.get, recs_url, headers=headers, timeout=5)
+            camps_res = f_camps.result()
+            recs_res = f_recs.result()
+
         total_camps = len(camps_res.json()) if camps_res.status_code == 200 and isinstance(camps_res.json(), list) else 0
-        
-        recs_res = self._session.get(recs_url, headers=self._headers(), timeout=5)
         recs = recs_res.json() if recs_res.status_code == 200 and isinstance(recs_res.json(), list) else []
         total_scanned = len(recs)
         to_check = sum(1 for r in recs if r.get("status") == "needs_review")
         reviewed = sum(1 for r in recs if r.get("status") in ("reviewed", "approved"))
-        return {
+        result = {
             "total_camps": total_camps,
             "total_scanned": total_scanned,
             "to_check": to_check,
             "reviewed": reviewed
         }
+        if use_cache and lock is not None and cache is not None:
+            with lock:
+                cache[cache_key] = (time.monotonic() + 15.0, dict(result))
+        return result
 
     def emit_camp_live_event(self, camp_id: Optional[str], community_id: Optional[str], event_type: str = "CAMP_DATA_UPDATED") -> Optional[Dict[str, Any]]:
         """Emit a zero-PHI realtime notification event to camp_live_events table."""

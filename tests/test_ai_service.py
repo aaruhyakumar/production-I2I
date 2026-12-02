@@ -387,3 +387,80 @@ def test_single_page_retake_sends_only_changed_image_and_hits_hash_cache(mock_po
         assert res3["normalized_fields"]["height"]["normalized_value"] == "136.5"
         assert res3["normalized_fields"]["blood_pressure"]["normalized_value"] == "104/66"
         assert res3["normalized_fields"]["otoscope_right_ear"]["normalized_value"] == "Normal examination"
+
+
+@patch("backend.services.unified_pipeline.requests.post")
+def test_retry_after_529_jittered_backoff_and_dispatch_pacing(mock_post):
+    """429 Retry-After + 529 overloaded retry with jitter, preserve status_code on exhaustion, and pace dispatch."""
+    import json
+    import threading
+    from backend.services.unified_pipeline import _pace_anthropic_dispatch, _compute_retry_delay
+
+    r_429 = MagicMock(status_code=429, text="Rate limited", headers={"Retry-After": "1.2"})
+    r_529 = MagicMock(status_code=529, text="Overloaded", headers={})
+    r_200 = MagicMock(status_code=200)
+    r_200.json.return_value = {
+        "content": [{"type": "text", "text": json.dumps({"person_name": ["Kavya R", 0.98], "age": ["11", 0.95]})}],
+        "usage": {"input_tokens": 500, "output_tokens": 80},
+    }
+    mock_post.side_effect = [r_429, r_529, r_200]
+
+    sleep_delays = []
+    with patch("backend.services.unified_pipeline.time.sleep", side_effect=lambda s: sleep_delays.append(s)):
+        service = ClaudeService(api_key="sk-ant-valid_testing_key_123")
+        img = _valid_test_image_bytes()
+        res = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
+
+    assert res["success"] is True
+    assert res["data"]["person_name"] == "Kavya R"
+    assert len(sleep_delays) == 2
+    assert 1.2 <= sleep_delays[0] <= 2.0  # Retry-After: 1.2 + small jitter
+
+    # Exhausted 429 preserves exact HTTP 429 status_code
+    mock_post.side_effect = [r_429, r_429, r_429]
+    with patch("backend.services.unified_pipeline.time.sleep"):
+        service2 = ClaudeService(api_key="sk-ant-valid_testing_key_123")
+        res_fail = service2.extract_from_images(img, "image/jpeg", img, "image/jpeg")
+    assert res_fail["success"] is False
+    assert res_fail["status_code"] == 429
+
+    # Dispatch pacing spaces 3 simultaneous calls cleanly without serializing inside lock
+    assert 0.25 <= _compute_retry_delay(r_429, 0) <= 2.0
+    stamps = []
+    stamp_lock = threading.Lock()
+
+    def _hit():
+        _pace_anthropic_dispatch(40)
+        with stamp_lock:
+            stamps.append(len(stamps))
+
+    threads = [threading.Thread(target=_hit) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2)
+    assert len(stamps) == 3
+
+
+@patch("backend.services.unified_pipeline.requests.post")
+def test_salvage_truncated_json_recovers_fields_without_second_call(mock_post):
+    """Truncated JSON at max_tokens recovers valid fields locally for Rs.0 instead of firing a 2nd Vision call."""
+    r_trunc = MagicMock(status_code=200)
+    r_trunc.json.return_value = {
+        "content": [{
+            "type": "text",
+            "text": '{"person_name":["Ananya P",0.97],"age":["11",0.95],"gender":["Female",0.99],"doctor_advice":["Drink plenty',
+        }],
+        "usage": {"input_tokens": 5000, "output_tokens": 120},
+    }
+    mock_post.return_value = r_trunc
+
+    service = ClaudeService(api_key="sk-ant-valid_testing_key_123")
+    img = _valid_test_image_bytes()
+    res = service.extract_from_images(img, "image/jpeg", img, "image/jpeg")
+
+    assert res["success"] is True
+    assert mock_post.call_count == 1
+    assert res["data"]["person_name"] == "Ananya P"
+    assert res["data"]["age"] == "11"
+    assert res["data"]["gender"] == "Female"

@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: ink2insights-api
+    runtime: python
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: gunicorn backend.app:app --worker-class gthread --workers 1 --threads 8 --timeout 120 --keep-alive 5
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEMO_MODE
+        value: "0"
+      - key: DATABASE_BACKEND
+        value: postgresql
+      - key: IMAGE_MAX_EDGE_PX
+        value: "1400"
+      - key: IMAGE_JPEG_QUALITY
+        value: "80"
+      - key: AI_TIMEOUT_SECONDS
+        value: "75"
+      - key: AI_MAX_RETRIES
+        value: "2"
+      - key: AI_CONCURRENCY_MAX_WORKERS
+        value: "4"
+      - key: AI_DISPATCH_STAGGER_MS
+        value: "200"

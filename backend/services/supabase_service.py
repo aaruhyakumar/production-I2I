@@ -185,7 +185,23 @@ class SupabaseService:
 
     def is_configured(self) -> bool:
         """Check if Supabase URL and Key are provided."""
-        return bool(self.url and self.key and "supabase.co" in self.url)
+        return bool(self.url and self.key and self.url.startswith(("http://", "https://")))
+
+    @staticmethod
+    def _resolve_email_redirect(redirect_to: Optional[str]) -> str:
+        """Validate email auth redirect URL against configured app origins and mobile deep links."""
+        target = (redirect_to or "ink2insight://auth/callback").strip()
+        approved = ["ink2insight://auth/callback", "ink2insight://auth", "http://127.0.0.1:", "http://localhost:"]
+        public_base = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+        if public_base.startswith(("http://", "https://")):
+            approved.append(public_base)
+        for origin in (os.getenv("CORS_ALLOWED_ORIGINS") or "").split(","):
+            o = origin.strip().rstrip("/")
+            if o.startswith(("http://", "https://")):
+                approved.append(o)
+        if any(target.startswith(p) for p in approved):
+            return target
+        return "ink2insight://auth/callback"
 
     def invalidate_read_cache(self) -> None:
         """Clear short-TTL list_camps / list_records cache after any write."""
@@ -1877,10 +1893,7 @@ class SupabaseService:
             "password": password,
             "data": user_data
         }
-        target_redirect = email_redirect_to or "ink2insight://auth/callback"
-        approved_prefixes = ("ink2insight://auth/callback", "ink2insight://auth", "http://127.0.0.1:5001", "http://localhost:5001")
-        if not any(target_redirect.startswith(p) for p in approved_prefixes):
-            target_redirect = "ink2insight://auth/callback"
+        target_redirect = self._resolve_email_redirect(email_redirect_to)
         try:
             res = self._session.post(
                 url,
@@ -1996,10 +2009,7 @@ class SupabaseService:
             "apikey": self.key,
             "Content-Type": "application/json"
         }
-        target_redirect = redirect_to or "ink2insight://auth/callback"
-        approved_prefixes = ("ink2insight://auth/callback", "ink2insight://auth", "http://127.0.0.1:5001", "http://localhost:5001")
-        if not any(target_redirect.startswith(p) for p in approved_prefixes):
-            target_redirect = "ink2insight://auth/callback"
+        target_redirect = self._resolve_email_redirect(redirect_to)
         try:
             res = self._session.post(
                 url,

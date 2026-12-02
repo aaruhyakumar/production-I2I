@@ -23,6 +23,7 @@ def test_setup(tmp_path, monkeypatch):
     private_dir = str(tmp_path / "private_uploads")
     os.makedirs(private_dir, exist_ok=True)
 
+    monkeypatch.setenv("DATABASE_BACKEND", "sqlite")
     monkeypatch.setenv("DATABASE_PATH", db_file)
     monkeypatch.setenv("PRIVATE_UPLOAD_DIR", private_dir)
     monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
@@ -118,7 +119,7 @@ def test_strict_production_fails_closed_without_fallback(test_setup):
     client = app.test_client()
     token = create_access_token(
         user_id="doc_prod_auth",
-        role="doctor",
+        role="community_admin",
         org_id="comm_clinic_prod",
         email="doctor_prod@example.com"
     )

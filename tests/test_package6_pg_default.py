@@ -411,3 +411,48 @@ def test_pg_scan_hash_cache_and_chronological_retake_ordering():
     assert summary["recent_scans"][0]["is_retake"] is True
     assert summary["recent_scans"][1]["created_at"] == "2026-12-02T12:17:22Z"
     assert summary["recent_scans"][1]["is_retake"] is False
+
+
+def test_pg_kill_switch_version_conflict_and_camp_code_fields():
+    """Verify PostgresService ai_paused kill switch, list_camps_with_stats camp_code, narrow billing query, and version conflict."""
+    from unittest.mock import MagicMock
+    import pytest
+    from backend.services.postgres_service import PostgresService
+
+    pg = PostgresService(url="https://example.supabase.co", key="test_key")
+
+    # 1. Kill switch persistence + check
+    pg._session.post = MagicMock(return_value=MagicMock(status_code=201, json=lambda: [{"key": "ai_paused", "value": "true"}]))
+    assert pg.set_ai_pause(paused=True) is True
+    pg._session.get = MagicMock(return_value=MagicMock(status_code=200, json=lambda: [{"key": "ai_paused", "value": "true"}]))
+    assert pg.get_ai_pause() is True
+
+    # 2. list_camps_with_stats preserves camp_code and is_archived
+    pg.list_camps = MagicMock(return_value=[{
+        "id": "camp_1", "name": "School A", "date_str": "Today", "expected_records": 50,
+        "camp_code": "CAMP-XYZ123", "is_archived": True, "community_id": "comm_1",
+    }])
+    pg._pg_pool = None
+    pg._session.get = MagicMock(return_value=MagicMock(status_code=200, json=lambda: []))
+    camps_stats = pg.list_camps_with_stats("comm_1")
+    assert camps_stats[0]["camp_code"] == "CAMP-XYZ123"
+    assert camps_stats[0]["is_archived"] is True
+
+    # 3. update_record enforces expected_version conflict
+    pg.get_record_by_id = MagicMock(return_value={"id": "rec_v", "is_paediatric": True, "version": 3, "camp_id": "camp_1", "community_id": "comm_1"})
+    with pytest.raises(ValueError, match="VERSION_CONFLICT"):
+        pg.update_record("rec_v", {"person_name": "Updated", "expected_version": 2})
+
+    # 4. Billing summary uses narrow select=id,person_name instead of select=*
+    observed_urls = []
+
+    def _narrow_get(url, headers=None, timeout=None):
+        observed_urls.append(url)
+        if "select=id,person_name" in url:
+            return MagicMock(status_code=200, headers={"Content-Range": "0-0/1"}, json=lambda: [{"id": "rec_1", "person_name": "Asha"}])
+        return MagicMock(status_code=200, headers={}, json=lambda: [])
+
+    pg._session.get = MagicMock(side_effect=_narrow_get)
+    billing = pg.get_admin_ai_billing_summary(["comm_1"])
+    assert billing["quota_used"] == 1
+    assert any("select=id,person_name" in u for u in observed_urls)

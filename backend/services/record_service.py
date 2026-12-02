@@ -153,13 +153,18 @@ class RecordService:
                 pass
         return camp
 
-    def create_record(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    def create_record(
+        self,
+        data: Dict[str, Any],
+        validated_camp: Optional[Dict[str, Any]] = None,
+        skip_existing_check: bool = False,
+    ) -> Dict[str, Any]:
         """Validate and create a new scanned record in 'needs_review' state."""
         camp_id = data.get("camp_id")
         if not camp_id:
             raise ValueError("Camp ID is required.")
 
-        camp = self.validate_camp(camp_id)
+        camp = validated_camp if (validated_camp and validated_camp.get("id") == camp_id) else self.validate_camp(camp_id)
         if not camp:
             raise ValueError(f"Camp '{camp_id}' does not exist.")
 
@@ -201,8 +206,8 @@ class RecordService:
             "reviewed_at": None
         }
 
-        # Check for duplicate submission if an explicit ID was passed
-        if record_payload["id"]:
+        # Check for duplicate submission if an explicit ID was passed and not already checked by caller
+        if record_payload["id"] and not skip_existing_check:
             existing = database.get_record_by_id(record_payload["id"], self.db_path)
             if existing:
                 return existing
@@ -267,19 +272,20 @@ class RecordService:
             db_path=self.db_path
         ) or []
         remote_records = []
-        try:
-            from backend.services.supabase_service import supabase_service
-            if supabase_service.is_available():
-                sup_recs = supabase_service.list_records(
-                    camp_id=camp_id,
-                    status=status_filter,
-                    community_id=target_org,
-                    limit=10000
-                )
-                if sup_recs:
-                    remote_records = sup_recs
-        except Exception:
-            pass
+        if not database.is_postgres_mode(self.db_path):
+            try:
+                from backend.services.supabase_service import supabase_service
+                if supabase_service.is_available():
+                    sup_recs = supabase_service.list_records(
+                        camp_id=camp_id,
+                        status=status_filter,
+                        community_id=target_org,
+                        limit=10000
+                    )
+                    if sup_recs:
+                        remote_records = sup_recs
+            except Exception:
+                pass
         merged_map = {r["id"]: r for r in remote_records}
         for r in local_records:
             merged_map[r["id"]] = r
@@ -503,22 +509,23 @@ class RecordService:
         local_camps = database.list_camps_with_stats(self.db_path, community_id=target_org) or []
         remote_records = []
         camps = None
-        try:
-            from backend.services.supabase_service import supabase_service
-            if supabase_service.is_available():
-                sup_recs = supabase_service.list_records(
-                    camp_id=camp_id,
-                    status=status_filter,
-                    community_id=target_org,
-                    limit=10000
-                )
-                if sup_recs:
-                    remote_records = sup_recs
-                c_list = supabase_service.list_camps_with_stats(community_id=target_org)
-                if c_list is not None:
-                    camps = c_list
-        except Exception as sup_exp_err:
-            logger.warning("Supabase export record retrieval notice: %s", sup_exp_err)
+        if not database.is_postgres_mode(self.db_path):
+            try:
+                from backend.services.supabase_service import supabase_service
+                if supabase_service.is_available():
+                    sup_recs = supabase_service.list_records(
+                        camp_id=camp_id,
+                        status=status_filter,
+                        community_id=target_org,
+                        limit=10000
+                    )
+                    if sup_recs:
+                        remote_records = sup_recs
+                    c_list = supabase_service.list_camps_with_stats(community_id=target_org)
+                    if c_list is not None:
+                        camps = c_list
+            except Exception as sup_exp_err:
+                logger.warning("Supabase export record retrieval notice: %s", sup_exp_err)
 
         merged_map = {r["id"]: r for r in remote_records}
         for r in local_records:

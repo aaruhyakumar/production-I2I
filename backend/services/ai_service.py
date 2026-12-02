@@ -425,6 +425,54 @@ def coalesce_and_standardize_class_section(target: Dict[str, Any]) -> None:
         target["class_section"] = [cleaned, s_conf]
 
 
+def _salvage_truncated_json(text: str) -> Optional[Dict[str, Any]]:
+    """Recover completed top-level key/value pairs from a truncated JSON object (e.g. max_tokens cutoff)."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    in_str = False
+    escape = False
+    stack: List[str] = []
+    cut_candidates: List[int] = []
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if escape:
+            escape = False
+            continue
+        if in_str:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in ("{", "["):
+            stack.append(ch)
+        elif ch == "}" or ch == "]":
+            if not stack:
+                break
+            open_ch = stack[-1]
+            if (ch == "}" and open_ch == "{") or (ch == "]" and open_ch == "["):
+                stack.pop()
+                if len(stack) == 1 and stack[0] == "{":
+                    cut_candidates.append(idx + 1)
+            else:
+                break
+        elif ch == "," and len(stack) == 1 and stack[0] == "{":
+            cut_candidates.append(idx)
+
+    for end_pos in reversed(cut_candidates):
+        candidate = text[start:end_pos].rstrip().rstrip(",") + "}"
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and len(parsed) >= 2:
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
 def parse_and_validate_schema(raw_text: str) -> Tuple[bool, Dict[str, Any], Optional[str]]:
     """Parse JSON string and validate that each entry is [value, confidence].
     Returns (is_valid: bool, fields_dict: dict, error_msg: str).
@@ -441,18 +489,26 @@ def parse_and_validate_schema(raw_text: str) -> Tuple[bool, Dict[str, Any], Opti
     try:
         data = json.loads(cleaned)
     except Exception:
-        # Fallback substring extraction
+        # Fallback substring extraction, then truncated-JSON salvage
         s_candidates = [i for i in (cleaned.find('{'), cleaned.find('[')) if i != -1]
         s_idx = min(s_candidates) if s_candidates else -1
         e_idx = max(cleaned.rfind('}'), cleaned.rfind(']'))
+        data = None
+        last_err: Optional[Exception] = None
         if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
             sub = re.sub(r',\s*([}\]])', r'\1', cleaned[s_idx:e_idx+1])
             try:
                 data = json.loads(sub)
             except Exception as e:
-                return False, {}, f"JSON decode error: {e}"
-        else:
-            return False, {}, "No JSON found in model output"
+                last_err = e
+        if data is None:
+            salvaged = _salvage_truncated_json(cleaned)
+            if salvaged is not None:
+                data = salvaged
+            elif last_err is not None:
+                return False, {}, f"JSON decode error: {last_err}"
+            else:
+                return False, {}, "No JSON found in model output"
 
     if isinstance(data, list):
         merged = {}

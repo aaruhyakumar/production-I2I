@@ -184,3 +184,89 @@ def test_async_extraction_job_lifecycle(tmp_path, monkeypatch):
 
         assert final_job["status"] == "completed"
         assert final_job["result"]["person_name"] == "Async Child"
+
+
+def test_four_concurrent_async_extractions_run_in_parallel_with_deferred_preflight(tmp_path, monkeypatch):
+    """Four simultaneous users running async bypass scans execute truly concurrently and populate urls + quality."""
+    import io
+    import threading
+    from PIL import Image
+    from backend import database
+    from backend.app import create_app
+    from backend.services.auth_service import create_access_token
+
+    db = str(tmp_path / "concurrent4.db")
+    monkeypatch.setenv("DATABASE_BACKEND", "sqlite")
+    monkeypatch.setenv("DATABASE_PATH", db)
+    monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("TESTING", "1")
+    monkeypatch.setenv("JWT_SECRET", "concurrent_test_jwt_secret_key_32chars!!")
+    monkeypatch.setenv("AI_CONCURRENCY_MAX_WORKERS", "4")
+    database.init_db(db)
+
+    app = create_app(db_path=db)
+    app.config["TESTING"] = True
+    database.get_or_create_doctor("adm_c@t.org", "Admin C", auth_id="adm_c", community_id="comm_c", community_role="community_admin", db_path=db)
+    tok = create_access_token("adm_c", role="community_admin", org_id="comm_c", email="adm_c@t.org")
+
+    buf = io.BytesIO()
+    Image.new("RGB", (600, 800), color="white").save(buf, format="JPEG")
+    img_bytes = buf.getvalue()
+
+    barrier = threading.Barrier(4, timeout=5.0)
+    active_lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def _parallel_ai_extract(**kwargs):
+        with active_lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            barrier.wait()
+            return {
+                "success": True,
+                "data": {"person_name": f"Child {kwargs.get('record_id', 'x')[-4:]}", "age": "10"},
+                "timings": {"image_preprocessing_ms": 2.0, "claude_api_ms": 40.0, "normalization_ms": 2.0},
+                "usage": {"tokens_in": 100, "tokens_out": 40},
+            }
+        finally:
+            with active_lock:
+                state["active"] -= 1
+
+    with patch("backend.app.ai_extract", side_effect=_parallel_ai_extract):
+        job_ids = []
+        client = app.test_client()
+        for idx in range(4):
+            r_start = client.post(
+                "/api/extract?async=1",
+                headers={"Authorization": f"Bearer {tok}", "X-Quality-Bypassed": "1"},
+                data={
+                    "page1": (io.BytesIO(img_bytes), f"p1_{idx}.jpg", "image/jpeg"),
+                    "page2": (io.BytesIO(img_bytes), f"p2_{idx}.jpg", "image/jpeg"),
+                    "camp_id": "camp_default",
+                    "record_id": f"rec_conc_{idx}",
+                },
+                content_type="multipart/form-data",
+            )
+            assert r_start.status_code == 202
+            job_ids.append(r_start.get_json()["job_id"])
+
+        completed = []
+        for jid in job_ids:
+            final_job = None
+            for _ in range(60):
+                r_poll = client.get(f"/api/extract/jobs/{jid}", headers={"Authorization": f"Bearer {tok}"})
+                assert r_poll.status_code == 200
+                final_job = r_poll.get_json()
+                if final_job["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            assert final_job is not None
+            assert final_job["status"] == "completed"
+            assert final_job["result"]["page1_url"].startswith("/api/files/")
+            assert final_job["result"]["page2_url"].startswith("/api/files/")
+            assert "page1" in final_job["result"]["quality"]
+            completed.append(final_job)
+
+    assert len(completed) == 4
+    assert state["peak"] == 4

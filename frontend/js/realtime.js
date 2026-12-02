@@ -295,9 +295,6 @@ class CampRealtimeManager {
           }
         }
       }
-      if (typeof window !== 'undefined' && window.app && typeof window.app.onRealtimeCampUpdate === 'function') {
-        window.app.onRealtimeCampUpdate({ event_type: 'CAMP_DATA_UPDATED', camp_id: campId, community_id: this.activeCommunityId, event_id: Date.now(), silent: true });
-      }
     } catch (recErr) {
       console.debug('[Realtime] Missed event reconciliation skipped:', recErr);
     }

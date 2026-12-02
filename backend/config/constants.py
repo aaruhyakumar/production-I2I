@@ -38,10 +38,10 @@ MAX_FILE_SIZE_MB = 10
 MAX_IMAGE_SIZE_BYTES = 15 * 1024 * 1024  # 15MB for high-res photos
 
 # Image Processing
-IMAGE_MAX_EDGE_PX = 1568  # Maximum dimension for processed images
+IMAGE_MAX_EDGE_PX = 1400  # Maximum dimension for processed images
 IMAGE_MAX_BYTES = 1000000  # 1MB for compressed images
-IMAGE_QUALITY_JPEG = 85  # JPEG compression quality (0-100)
-IMAGE_RESIZE_WIDTH = 1920  # Max width for mobile uploads
+IMAGE_QUALITY_JPEG = 80  # JPEG compression quality (0-100)
+IMAGE_RESIZE_WIDTH = 1400  # Max width for mobile uploads
 
 # Allowed File Types
 ALLOWED_IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif']
@@ -132,7 +132,7 @@ BP_STAGE2_DIASTOLIC = 120
 
 # AI Provider Settings
 AI_MAX_OUTPUT_TOKENS = 4000
-AI_TIMEOUT_SECONDS = 30
+AI_TIMEOUT_SECONDS = 75
 AI_MAX_RETRIES = 2
 
 # Quality Assessment Thresholds
@@ -172,10 +172,10 @@ DEFAULT_PAPERS_ROLLOVER = 0
 OVERAGE_BUFFER_PERCENT = 5  # 5% buffer over quota
 
 # Pricing (USD)
-PRICE_IN_USD_PER_MILLION = 1.50
-PRICE_OUT_USD_PER_MILLION = 7.50
-FALLBACK_PRICE_IN_USD_PER_MILLION = 2.00
-FALLBACK_PRICE_OUT_USD_PER_MILLION = 12.00
+PRICE_IN_USD_PER_MILLION = 3.00
+PRICE_OUT_USD_PER_MILLION = 15.00
+FALLBACK_PRICE_IN_USD_PER_MILLION = 3.00
+FALLBACK_PRICE_OUT_USD_PER_MILLION = 15.00
 
 # Currency
 USD_TO_INR = 97  # Exchange rate
