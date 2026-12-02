@@ -2738,7 +2738,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         reviewer = current_user.get("name") or payload.get("reviewed_by") or user_id
 
         try:
-            if is_supabase_enabled():
+            if not database.is_postgres_mode(db_path) and is_supabase_enabled():
                 try:
                     supabase_service.update_reviewed_record(record_id, payload, reviewer)
                 except Exception as e:
@@ -2823,7 +2823,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "message": f"Approval refused: {len(unresolved_flags)} flagged fields remain unresolved."
             }), 409
 
-        if is_supabase_enabled():
+        if not database.is_postgres_mode(db_path) and is_supabase_enabled():
             try:
                 supabase_service.approve_record(record_id, doctor)
             except Exception as e:

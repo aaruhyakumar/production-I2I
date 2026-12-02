@@ -209,10 +209,8 @@ def sanitize_for_table(table_name: str, payload: Dict[str, Any]) -> Dict[str, An
         elif is_record_table and k in DATE_RECORD_FIELDS:
             v = _coerce_iso_date(v)
         elif is_record_table and k in DOCTOR_FK_FIELDS:
-            s_fk = str(v).strip() if v is not None else ""
-            if not s_fk or not (_is_valid_uuid_str(s_fk) or s_fk.startswith("wrk_")):
-                continue
-            v = s_fk
+            if isinstance(v, str) and not v.strip():
+                v = None
         elif is_record_table and k in ("community_id", "camp_id", "student_id", "screening_event_id") and v == "":
             v = None
         sanitized[k] = v
@@ -1560,9 +1558,68 @@ class PostgresService:
                     json=patch_body,
                     timeout=8,
                 )
-            if r_ap.status_code not in (200, 204):
-                return False, rec, f"approval_failed_{r_ap.status_code}"
-            return True, self.get_record_by_id(record_id), None
+        if r_ap.status_code not in (200, 204):
+            return False, rec, f"approval_failed_{r_ap.status_code}"
+        return True, self.get_record_by_id(record_id), None
+
+    def lock_record(self, record_id: str, doctor_name: str) -> Dict[str, Any]:
+        """Acquire a review lock on a record in PostgreSQL."""
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            r = self._session.patch(
+                f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}",
+                headers=self._headers(),
+                json={"locked_by": doctor_name, "locked_at": now},
+                timeout=5
+            )
+            return {"success": r.status_code in (200, 204), "locked": True, "locked_by": doctor_name, "locked_at": now}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def unlock_record(self, record_id: str, doctor_name: Optional[str] = None) -> bool:
+        """Release a review lock on a record in PostgreSQL."""
+        try:
+            r = self._session.patch(
+                f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}",
+                headers=self._headers(),
+                json={"locked_by": None, "locked_at": None},
+                timeout=5
+            )
+            return r.status_code in (200, 204)
+        except Exception:
+            return False
+
+    def check_duplicate_record(
+        self,
+        camp_id: str,
+        person_name: str,
+        phone: Optional[str] = None,
+        exclude_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Check for an existing patient with the same name in the camp in PostgreSQL."""
+        if not person_name or not person_name.strip():
+            return {"is_duplicate": False}
+        norm_camp = self._normalize_camp_id(camp_id) if camp_id else None
+        if not norm_camp:
+            return {"is_duplicate": False}
+        q_name = urllib.parse.quote(person_name.strip(), safe="")
+        url = (
+            f"{self.supabase_url}/rest/v1/records"
+            f"?camp_id=eq.{urllib.parse.quote(str(norm_camp))}"
+            f"&person_name=ilike.{q_name}"
+            f"&select=id,person_name,age,gender,created_at"
+            f"&order=created_at.desc&limit=1"
+        )
+        if exclude_id:
+            url += f"&id=neq.{urllib.parse.quote(str(exclude_id))}"
+        try:
+            r = self._session.get(url, headers=self._headers(), timeout=5)
+            if r.status_code == 200 and r.json():
+                row = r.json()[0]
+                return {"is_duplicate": True, "existing_record": row}
+        except Exception:
+            pass
+        return {"is_duplicate": False}
 
     def log_record_audit(
         self,

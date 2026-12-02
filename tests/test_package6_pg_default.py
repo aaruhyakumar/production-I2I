@@ -117,7 +117,7 @@ def test_postgres_sanitize_and_update_record_coerces_units_dates_and_fk():
     assert clean["pulse"] is None
     assert clean["spinal_caliper_atr"] == 10.0
     assert clean["dob"] == "2021-06-05"
-    assert "reviewed_by" not in clean
+    assert clean["reviewed_by"] == "Ink2Insights"
     assert clean["approved_by"] == "11111111-1111-1111-1111-111111111111"
 
     svc = PostgresService(url="https://example.supabase.co", key="test_key")
@@ -135,3 +135,30 @@ def test_postgres_sanitize_and_update_record_coerces_units_dates_and_fk():
     })
     assert updated is not None
     assert svc._session.patch.call_count == 3
+
+
+def test_review_endpoint_unlocks_via_postgres_without_sqlite(monkeypatch, tmp_path):
+    """Ensure PUT /api/records/<id>/review succeeds in Postgres mode without hitting uninitialized SQLite tables."""
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    from backend.services import postgres_service as pg_mod
+
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
+    empty_sqlite = str(tmp_path / "empty_pg_mode.db")
+    app = app_module.create_app(db_path=empty_sqlite, database_backend="postgresql")
+    app.config["TESTING"] = True
+    app.config["SUPABASE_ENABLED"] = True
+    client = app.test_client()
+
+    tok_adm = create_access_token(user_id="u_adm_rev", role="community_admin", org_id="comm_rev", email="adm@rev.org")
+    monkeypatch.setattr(pg_mod.postgres_service, "get_doctor_by_email_or_auth", lambda ident: {"id": ident, "community_id": "comm_rev", "community_role": "community_admin"})
+    monkeypatch.setattr(pg_mod.postgres_service, "get_record_by_id", lambda rid: {"id": rid, "person_name": "KAVI", "community_id": "comm_rev", "status": "needs_review"})
+    monkeypatch.setattr(pg_mod.postgres_service, "update_reviewed_record", lambda rid, upd, rev: {"id": rid, "person_name": "KAVI", "status": "reviewed", "version": 2})
+
+    unlock_calls = []
+    monkeypatch.setattr(pg_mod.postgres_service, "unlock_record", lambda rid, doc=None: unlock_calls.append((rid, doc)) or True)
+
+    res = client.put("/api/records/rec_rev_1/review", json={"person_name": "KAVI", "uncertain_fields": []}, headers={"Authorization": f"Bearer {tok_adm}"})
+    assert res.status_code == 200
+    assert res.get_json()["status"] == "reviewed"
+    assert len(unlock_calls) == 1

@@ -1210,10 +1210,12 @@ def ensure_camp_exists(
     db_path: str = DEFAULT_DB_PATH
 ) -> str:
     """Ensure a camp row exists in the SQLite camps table to satisfy foreign keys."""
-    init_db(db_path)
     clean_cid = str(camp_id or "").strip()
     if not clean_cid or clean_cid.lower() in ("none", "null", ""):
         clean_cid = "camp_default"
+    if is_postgres_mode(db_path):
+        return clean_cid
+    init_db(db_path)
 
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -2392,6 +2394,10 @@ def update_reviewed_record(record_id: str, update_data: Dict[str, Any], reviewer
 
 def check_duplicate_patient(camp_id: str, person_name: str, phone: Optional[str] = None, exclude_id: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Check if a patient with similar name or phone was already scanned in this camp."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        res = postgres_service.check_duplicate_record(camp_id, person_name, phone, exclude_id)
+        return res.get("existing_record") if isinstance(res, dict) and res.get("is_duplicate") else None
     init_db(db_path)
     clean_name = (person_name or "").strip().lower()
     if not clean_name or len(clean_name) < 2:
@@ -2808,6 +2814,9 @@ def update_doctor_profile(doctor_id_or_email: str, full_name: str, specializatio
 
 def lock_record(record_id: str, doctor_name: str, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Acquire an exclusive review lock on a record to prevent split-brain edits."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.lock_record(record_id, doctor_name)
     init_db(db_path)
     now = datetime.now(timezone.utc)
     with get_db_connection(db_path) as conn:
@@ -2839,6 +2848,9 @@ def lock_record(record_id: str, doctor_name: str, db_path: str = DEFAULT_DB_PATH
 
 def unlock_record(record_id: str, doctor_name: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> bool:
     """Release a review lock on a record."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.unlock_record(record_id, doctor_name)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -2853,6 +2865,9 @@ def unlock_record(record_id: str, doctor_name: Optional[str] = None, db_path: st
 
 def check_duplicate_record(camp_id: str, person_name: str, phone: Optional[str] = None, exclude_id: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Check if a patient with the same name or contact was already scanned in this camp today."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.check_duplicate_record(camp_id, person_name, phone, exclude_id)
     init_db(db_path)
     if not person_name or not person_name.strip():
         return {"is_duplicate": False}
@@ -4554,6 +4569,9 @@ def migrate_uploads_to_private_storage(
 
 def erase_patient_record(record_id: str, db_path: str = DEFAULT_DB_PATH) -> bool:
     """Erase record data and physically delete all associated files under DPDP Act."""
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        return postgres_service.delete_record(record_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
