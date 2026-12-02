@@ -4909,21 +4909,25 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         worker_email = f"{worker_id}@worker.camp"
         now = datetime.now(timezone.utc).isoformat()
 
-        with database.get_db_connection(db_path) as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT id FROM doctors WHERE id = ? LIMIT 1;", (worker_id,))
-            if cur.fetchone():
-                cur.execute(
-                    "UPDATE doctors SET full_name = ?, community_id = ?, community_role = 'worker', is_active = 1, updated_at = ? WHERE id = ?;",
-                    (worker_name, camp_comm, now, worker_id)
-                )
-            else:
-                cur.execute(
-                    """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, is_active, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'worker', 1, ?, ?);""",
-                    (worker_id, worker_id, worker_email, worker_name, "Field Worker", camp_comm, camp.get("camp_code"), now, now)
-                )
-            conn.commit()
+        if not database.is_postgres_mode(db_path):
+            try:
+                with database.get_db_connection(db_path) as conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT id FROM doctors WHERE id = ? LIMIT 1;", (worker_id,))
+                    if cur.fetchone():
+                        cur.execute(
+                            "UPDATE doctors SET full_name = ?, community_id = ?, community_role = 'worker', is_active = 1, updated_at = ? WHERE id = ?;",
+                            (worker_name, camp_comm, now, worker_id)
+                        )
+                    else:
+                        cur.execute(
+                            """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, is_active, created_at, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, 'worker', 1, ?, ?);""",
+                            (worker_id, worker_id, worker_email, worker_name, "Field Worker", camp_comm, camp.get("camp_code"), now, now)
+                        )
+                    conn.commit()
+            except Exception as sql_wrk_err:
+                logger.debug("SQLite worker doctor mirror skipped in auth_worker_join: %s", sql_wrk_err)
 
         database.join_camp_by_code(
             code=code,

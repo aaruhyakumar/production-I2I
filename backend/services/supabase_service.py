@@ -6,6 +6,7 @@ Falls back seamlessly to local SQLite if Supabase credentials are not configured
 """
 
 import os
+import re
 import json
 import time
 import uuid
@@ -992,10 +993,10 @@ class SupabaseService:
             "id": rec_id,
             "camp_id": camp_uuid,
             "person_name": record_data.get("person_name") or "Unknown Patient",
-            "age": str(record_data.get("age")) if record_data.get("age") is not None else None,
-            "gender": record_data.get("gender"),
-            "height": str(record_data.get("height")) if record_data.get("height") is not None else None,
-            "weight": str(record_data.get("weight")) if record_data.get("weight") is not None else None,
+            "age": int(re.search(r"\d+", str(record_data.get("age"))).group(0)) if (record_data.get("age") is not None and str(record_data.get("age")).strip() and re.search(r"\d+", str(record_data.get("age")))) else None,
+            "gender": record_data.get("gender") or None,
+            "height": float(re.search(r"\d+(?:\.\d+)?", str(record_data.get("height"))).group(0)) if (record_data.get("height") is not None and str(record_data.get("height")).strip() and re.search(r"\d+(?:\.\d+)?", str(record_data.get("height")))) else None,
+            "weight": float(re.search(r"\d+(?:\.\d+)?", str(record_data.get("weight"))).group(0)) if (record_data.get("weight") is not None and str(record_data.get("weight")).strip() and re.search(r"\d+(?:\.\d+)?", str(record_data.get("weight")))) else None,
             "blood_pressure": record_data.get("blood_pressure"),
             "examination_details": record_data.get("examination_details"),
             "referral_details": record_data.get("referral_details"),
@@ -1059,6 +1060,39 @@ class SupabaseService:
                 f"{self.url}/rest/v1/records",
                 headers=self._headers(),
                 json=payload,
+                timeout=10
+            )
+        if res.status_code == 409 and "_fkey" in (res.text or ""):
+            err_txt = res.text or ""
+            fixed_p = dict(payload)
+            for fk_col in ("scanned_by", "reviewed_by", "approved_by", "locked_by"):
+                if fixed_p.get(fk_col):
+                    val = str(fixed_p[fk_col])
+                    if not (_is_uuid(val) or val.startswith("wrk_")):
+                        fixed_p[fk_col] = None
+                    elif fk_col in err_txt:
+                        try:
+                            self._session.post(
+                                f"{self.url}/rest/v1/doctors",
+                                headers={**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                                json={
+                                    "id": val,
+                                    "email": f"{val}@clinic.camp",
+                                    "full_name": "Clinician",
+                                    "specialization": "Medical Officer",
+                                    "community_id": comm_uuid,
+                                    "is_active": True,
+                                    "created_at": now,
+                                    "updated_at": now,
+                                },
+                                timeout=5,
+                            )
+                        except Exception:
+                            fixed_p[fk_col] = None
+            res = self._session.post(
+                f"{self.url}/rest/v1/records",
+                headers=self._headers(),
+                json=fixed_p,
                 timeout=10
             )
         res.raise_for_status()
@@ -1200,10 +1234,10 @@ class SupabaseService:
         now = datetime.now(timezone.utc).isoformat()
         payload = {
             "person_name": update_data.get("person_name", "").strip() or "Unnamed Patient",
-            "age": str(update_data.get("age")) if update_data.get("age") is not None else None,
+            "age": int(re.search(r"\d+", str(update_data.get("age"))).group(0)) if (update_data.get("age") is not None and str(update_data.get("age")).strip() and re.search(r"\d+", str(update_data.get("age")))) else None,
             "gender": update_data.get("gender"),
-            "height": str(update_data.get("height")) if update_data.get("height") is not None else None,
-            "weight": str(update_data.get("weight")) if update_data.get("weight") is not None else None,
+            "height": float(re.search(r"\d+(?:\.\d+)?", str(update_data.get("height"))).group(0)) if (update_data.get("height") is not None and str(update_data.get("height")).strip() and re.search(r"\d+(?:\.\d+)?", str(update_data.get("height")))) else None,
+            "weight": float(re.search(r"\d+(?:\.\d+)?", str(update_data.get("weight"))).group(0)) if (update_data.get("weight") is not None and str(update_data.get("weight")).strip() and re.search(r"\d+(?:\.\d+)?", str(update_data.get("weight")))) else None,
             "blood_pressure": update_data.get("blood_pressure"),
             "examination_details": update_data.get("examination_details"),
             "referral_details": update_data.get("referral_details"),
@@ -3298,10 +3332,10 @@ class SupabaseService:
                 "camp_id": self._to_supabase_camp_uuid(r["camp_id"]),
                 "community_id": self._to_supabase_comm_uuid(r.get("community_id")),
                 "person_name": r.get("person_name") or "Unknown Patient",
-                "age": str(r.get("age")) if r.get("age") is not None else None,
+                "age": int(re.search(r"\d+", str(r.get("age"))).group(0)) if (r.get("age") is not None and str(r.get("age")).strip() and re.search(r"\d+", str(r.get("age")))) else None,
                 "gender": r.get("gender"),
-                "height": str(r.get("height")) if r.get("height") is not None else None,
-                "weight": str(r.get("weight")) if r.get("weight") is not None else None,
+                "height": float(re.search(r"\d+(?:\.\d+)?", str(r.get("height"))).group(0)) if (r.get("height") is not None and str(r.get("height")).strip() and re.search(r"\d+(?:\.\d+)?", str(r.get("height")))) else None,
+                "weight": float(re.search(r"\d+(?:\.\d+)?", str(r.get("weight"))).group(0)) if (r.get("weight") is not None and str(r.get("weight")).strip() and re.search(r"\d+(?:\.\d+)?", str(r.get("weight")))) else None,
                 "blood_pressure": r.get("blood_pressure"),
                 "examination_details": r.get("examination_details"),
                 "referral_details": r.get("referral_details"),
