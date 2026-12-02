@@ -5171,15 +5171,19 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                             logger.debug("Mirror Supabase community to SQLite skipped: %s", comm_sync_err)
 
         # Check local database for explicit community_role if not resolved from memberships
-        with database.get_db_connection(db_path) as conn:
-            cur = conn.cursor()
-            existing_row = cur.execute("SELECT id, community_role, community_id, community_code FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
-            if not active_role and existing_row and existing_row["community_role"]:
-                db_role = str(existing_row["community_role"]).strip().lower()
-                if db_role in ("community_admin", "doctor", "admin"):
-                    active_role = "community_admin"
-            if not comm and existing_row and existing_row["community_id"] and existing_row["community_id"] != "comm_default":
-                comm = database.get_community_by_id(existing_row["community_id"], db_path=db_path)
+        if not database.is_postgres_mode(db_path):
+            try:
+                with database.get_db_connection(db_path) as conn:
+                    cur = conn.cursor()
+                    existing_row = cur.execute("SELECT id, community_role, community_id, community_code FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
+                    if not active_role and existing_row and existing_row["community_role"]:
+                        db_role = str(existing_row["community_role"]).strip().lower()
+                        if db_role in ("community_admin", "doctor", "admin"):
+                            active_role = "community_admin"
+                    if not comm and existing_row and existing_row["community_id"] and existing_row["community_id"] != "comm_default":
+                        comm = database.get_community_by_id(existing_row["community_id"], db_path=db_path)
+            except Exception as sql_doc_err:
+                logger.debug("SQLite doctor lookup skipped in auth_login: %s", sql_doc_err)
 
         # Check user metadata for explicit valid role only if no server/DB role resolved
         if not active_role:
@@ -5263,24 +5267,28 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "code": "CAMP-2026"
             }
 
-        # Keep doctor / user record in SQLite keyed by Supabase UUID
+        # Keep doctor / user record in SQLite keyed by Supabase UUID (SQLite mode only)
         doc_name = user_meta.get("full_name") or email.split("@")[0].title()
         now = datetime.now(timezone.utc).isoformat()
-        with database.get_db_connection(db_path) as conn:
-            cur = conn.cursor()
-            existing_row = cur.execute("SELECT id FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
-            if existing_row:
-                cur.execute(
-                    "UPDATE doctors SET auth_id = ?, community_id = COALESCE(?, community_id), community_role = COALESCE(?, community_role), updated_at = ? WHERE id = ?;",
-                    (user_id, comm.get("id") if comm else None, active_role, now, existing_row["id"])
-                )
-            else:
-                cur.execute(
-                    """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-                    (user_id, user_id, email, doc_name, "General Physician" if active_role == "community_admin" else "Field Worker", comm.get("id") if comm else None, comm.get("code") if comm else None, active_role or "worker", now, now)
-                )
-            conn.commit()
+        if not database.is_postgres_mode(db_path):
+            try:
+                with database.get_db_connection(db_path) as conn:
+                    cur = conn.cursor()
+                    existing_row = cur.execute("SELECT id FROM doctors WHERE id = ? OR auth_id = ? OR LOWER(email) = LOWER(?);", (user_id, user_id, email)).fetchone()
+                    if existing_row:
+                        cur.execute(
+                            "UPDATE doctors SET auth_id = ?, community_id = COALESCE(?, community_id), community_role = COALESCE(?, community_role), updated_at = ? WHERE id = ?;",
+                            (user_id, comm.get("id") if comm else None, active_role, now, existing_row["id"])
+                        )
+                    else:
+                        cur.execute(
+                            """INSERT INTO doctors (id, auth_id, email, full_name, specialization, community_id, community_code, community_role, created_at, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                            (user_id, user_id, email, doc_name, "General Physician" if active_role == "community_admin" else "Field Worker", comm.get("id") if comm else None, comm.get("code") if comm else None, active_role or "worker", now, now)
+                        )
+                    conn.commit()
+            except Exception as sql_sync_err:
+                logger.debug("SQLite doctor mirror skipped in auth_login: %s", sql_sync_err)
 
         profile = database.get_doctor_profile(user_id, db_path=db_path) or {
             "id": user_id,
