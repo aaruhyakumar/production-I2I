@@ -4494,12 +4494,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 )
                 doc_res = supabase_service._session.get(
                     f"{supabase_service.url}/rest/v1/doctors"
-                    f"?community_id=eq.{comm_id}&select=id,auth_id,email,full_name,specialization,community_role,is_active",
+                    f"?community_id=eq.{comm_id}&is_active=eq.true&select=id,auth_id,email,full_name,specialization,community_role,is_active",
                     headers=supabase_service._headers(),
                     timeout=5,
                 )
                 doc_map = {}
-                for d in (doc_res.json() if doc_res.status_code == 200 else []):
+                active_docs = [d for d in (doc_res.json() if doc_res.status_code == 200 else []) if d.get("is_active", True) is not False]
+                for d in active_docs:
                     doc_map[str(d.get("id"))] = d
                     if d.get("auth_id"):
                         doc_map[str(d.get("auth_id"))] = d
@@ -4507,6 +4508,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 for m in (mem_res.json() if mem_res.status_code == 200 else []):
                     uid = str(m.get("user_id"))
                     d = doc_map.get(uid, {})
+                    if d and d.get("is_active") is False:
+                        continue
                     seen_ids.add(uid)
                     members.append({
                         "id": d.get("id") or uid,
@@ -4516,7 +4519,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                         "community_role": m.get("role_id") or d.get("community_role") or "worker",
                         "is_active": d.get("is_active", 1),
                     })
-                for d in (doc_res.json() if doc_res.status_code == 200 else []):
+                for d in active_docs:
                     did = str(d.get("id"))
                     aid = str(d.get("auth_id") or "")
                     if did not in seen_ids and aid not in seen_ids:
@@ -4620,7 +4623,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 from backend.services.postgres_service import postgres_service
                 records = postgres_service.list_records(community_id=comm_id, limit=500) or []
                 doc_res = supabase_service._session.get(
-                    f"{supabase_service.url}/rest/v1/doctors?community_id=eq.{comm_id}&select=id,auth_id,email,full_name,community_role,is_active",
+                    f"{supabase_service.url}/rest/v1/doctors?community_id=eq.{comm_id}&is_active=eq.true&select=id,auth_id,email,full_name,community_role,is_active",
                     headers=supabase_service._headers(),
                     timeout=5,
                 )
@@ -4910,6 +4913,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 timeout=5,
             )
             supabase_service.invalidate_membership_cache(target_uid)
+            if target_doc and target_doc.get("auth_id"):
+                supabase_service.invalidate_membership_cache(str(target_doc["auth_id"]))
+                supabase_service._session.delete(
+                    f"{supabase_service.url}/rest/v1/camp_members?user_id=eq.{_up.quote(str(target_doc['auth_id']), safe='')}",
+                    headers=supabase_service._headers(),
+                    timeout=5,
+                )
+            supabase_service.invalidate_read_cache()
             return jsonify({"success": True})
 
         # Resolve the target membership and its actual community from the database (SQLite fallback)
