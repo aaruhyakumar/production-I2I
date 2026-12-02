@@ -782,6 +782,16 @@ class PostgresService:
         if r_se.status_code == 200 and r_se.json():
             raise ValueError("CAMP_DELETE_FORBIDDEN: Camp contains screening history. Archive the camp instead.")
 
+        # Clean up camp_members for this empty camp before deleting the camp row
+        try:
+            self._session.delete(
+                f"{self.supabase_url}/rest/v1/camp_members?camp_id=eq.{camp_id}",
+                headers=self._headers(),
+                timeout=5
+            )
+        except Exception:
+            pass
+
         r = self._session.delete(
             f"{self.supabase_url}/rest/v1/camps?id=eq.{camp_id}",
             headers=self._headers(),

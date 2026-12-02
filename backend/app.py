@@ -2461,8 +2461,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 req_id, sqlite_persistence_ms
             )
 
-            # 2. Synchronous Cloud Sync (auto-heals missing parent camp in Supabase first)
-            if is_supabase_enabled():
+            # 2. Synchronous Cloud Sync (skipped when Postgres mode already persisted directly to Supabase)
+            if database.is_postgres_mode(db_path):
+                created["supabase_synced"] = True
+                supabase_service.invalidate_read_cache()
+            elif is_supabase_enabled():
                 t_sync_start = time.monotonic()
                 try:
                     rec_data = dict(payload)
