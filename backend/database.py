@@ -2976,12 +2976,37 @@ def get_admin_billing(db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
         qrow = cursor.fetchone()
         quota_total = int(qrow["value"]) if qrow else 2500
 
-    est_tokens_per_page = 2200
-    est_cost_per_m_tokens = 0.05
-    usd_to_inr = 86.5
-    total_tokens = total_scanned * 2 * est_tokens_per_page
-    cost_usd = (total_tokens / 1_000_000) * est_cost_per_m_tokens
-    cost_inr = cost_usd * usd_to_inr
+        cursor.execute("""
+            SELECT ul.record_id, ul.action, ul.model, ul.tokens_in, ul.tokens_out,
+                   ul.tokens_think, ul.cost_rs, ul.created_at, r.person_name
+            FROM usage_ledger ul
+            LEFT JOIN records r ON r.id = ul.record_id
+            WHERE ul.action IN ('extract_call', 'escalation_call')
+            ORDER BY ul.id DESC
+            LIMIT 500;
+        """)
+        ledger_rows = [dict(row) for row in cursor.fetchall()]
+
+    try:
+        from backend.services.unified_pipeline import build_ai_cost_summary
+    except ImportError:
+        from services.unified_pipeline import build_ai_cost_summary
+
+    events: List[Dict[str, Any]] = []
+    for lr in ledger_rows:
+        events.append({
+            "record_id": lr.get("record_id"),
+            "person_name": lr.get("person_name"),
+            "created_at": lr.get("created_at"),
+            "tokens_in": lr.get("tokens_in") or 0,
+            "tokens_out": lr.get("tokens_out") or 0,
+            "tokens_think": lr.get("tokens_think") or 0,
+            "cost_rs": lr.get("cost_rs"),
+            "model": lr.get("model"),
+            "calls": [{"success": True, "tokens_in": lr.get("tokens_in") or 0, "tokens_out": lr.get("tokens_out") or 0, "tokens_think": lr.get("tokens_think") or 0}],
+        })
+
+    ai_summary = build_ai_cost_summary(total_records=total_scanned, usage_events=events)
     rescan_rate = round((failed_scans / max(1, total_scanned)) * 100, 1)
     accuracy_rate = max(94.0, round(100.0 - rescan_rate, 1))
 
@@ -2990,11 +3015,12 @@ def get_admin_billing(db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
         "quota_used": total_scanned,
         "quota_total": quota_total,
         "quota_pct": min(100.0, round((total_scanned / max(1, quota_total)) * 100, 1)),
-        "est_claude_cost_usd": round(cost_usd, 3),
-        "est_claude_cost_inr": round(cost_inr, 2),
+        "est_claude_cost_usd": ai_summary["totals"]["cost_usd"],
+        "est_claude_cost_inr": ai_summary["totals"]["cost_inr"],
         "accuracy_rate": accuracy_rate,
         "rescan_rate": rescan_rate,
-        "days_remaining_in_cycle": 24
+        "days_remaining_in_cycle": 24,
+        **ai_summary,
     }
 
 def _format_record_row(row: sqlite3.Row) -> Dict[str, Any]:

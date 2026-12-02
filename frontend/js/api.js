@@ -488,7 +488,7 @@ export const api = {
     return request(`/api/records/${encodeURIComponent(recordId)}`);
   },
 
-  async extractPages(page1Blob, page2Blob, campId = null, qualityBypassed = false, templateIds = null, requestId = null) {
+  async extractPages(page1Blob, page2Blob, campId = null, qualityBypassed = false, templateIds = null, requestId = null, recordId = null) {
     // ── Offline path: encrypt + enqueue ────────────────────────────────────
     if (!navigator.onLine) {
       const apiHeaders = {};
@@ -517,6 +517,7 @@ export const api = {
     formData.append('page1', page1Blob, 'page1.jpg');
     formData.append('page2', page2Blob, 'page2.jpg');
     if (campId) formData.append('camp_id', campId);
+    if (recordId) formData.append('record_id', recordId);
     if (qualityBypassed) formData.append('quality_bypassed', '1');
     if (templateIds) {
       const tIds = Array.isArray(templateIds) ? templateIds.join(',') : templateIds;

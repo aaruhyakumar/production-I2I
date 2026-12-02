@@ -786,3 +786,234 @@ class UnifiedAIPipeline(AIService):
             }
         }
 
+
+def build_ai_cost_summary(
+    total_records: int,
+    usage_events: Optional[List[Dict[str, Any]]] = None,
+    model: Optional[str] = None,
+    usd_inr: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute per-scan, total, and app-wide token + INR cost breakdown for Admin telemetry."""
+    cfg = PROVIDER_DEFAULTS.get("claude", {})
+    active_model = (model or os.getenv("ANTHROPIC_MODEL") or cfg.get("primary_model") or "claude-sonnet-5-5").strip()
+    fallback_model = (os.getenv("ANTHROPIC_FALLBACK_MODEL") or cfg.get("fallback_model") or active_model).strip()
+    fx = float(usd_inr if usd_inr is not None else os.getenv("USD_INR", "97.0"))
+    p_in = float(cfg.get("price_in", 3.00))
+    p_out = float(cfg.get("price_out", 15.00))
+
+    # Observed single-pass paediatric baseline from production scan telemetry
+    base_in = 11914
+    base_out = 2599
+
+    def _cost_usd(t_in: int, t_out: int) -> float:
+        return ((t_in * p_in) + (t_out * p_out)) / 1_000_000.0
+
+    def _cost_inr(t_in: int, t_out: int) -> float:
+        return round(_cost_usd(t_in, t_out) * fx, 4)
+
+    events = [e for e in (usage_events or []) if isinstance(e, dict)]
+    metered_scans = len(events)
+
+    m_primary_calls = 0
+    m_primary_in = 0
+    m_primary_out = 0
+    m_retry_calls = 0
+    m_retry_in = 0
+    m_retry_out = 0
+    m_retake_scans = 0
+    m_retake_in = 0
+    m_retake_out = 0
+    seen_record_ids = set()
+    recent_scans: List[Dict[str, Any]] = []
+
+    for ev in events:
+        calls = ev.get("calls") or []
+        ev_in = int(ev.get("tokens_in") or 0)
+        ev_out = int(ev.get("tokens_out") or 0)
+        ev_think = int(ev.get("tokens_think") or 0)
+        ev_out_eff = ev_out + ev_think
+        ev_inr = float(ev.get("cost_rs") if ev.get("cost_rs") is not None else _cost_inr(ev_in, ev_out_eff))
+
+        rec_id = str(ev.get("record_id") or "").strip()
+        is_retake = bool(rec_id and rec_id in seen_record_ids)
+        if rec_id:
+            seen_record_ids.add(rec_id)
+
+        if calls and isinstance(calls, list):
+            c0 = calls[0] if isinstance(calls[0], dict) else {}
+            c0_in = int(c0.get("tokens_in") or 0)
+            c0_out = int(c0.get("tokens_out") or 0) + int(c0.get("tokens_think") or 0)
+            if is_retake:
+                m_retake_scans += 1
+                m_retake_in += c0_in
+                m_retake_out += c0_out
+            else:
+                m_primary_calls += 1
+                m_primary_in += c0_in
+                m_primary_out += c0_out
+            for rc in calls[1:]:
+                if isinstance(rc, dict) and rc.get("success"):
+                    m_retry_calls += 1
+                    m_retry_in += int(rc.get("tokens_in") or 0)
+                    m_retry_out += int(rc.get("tokens_out") or 0) + int(rc.get("tokens_think") or 0)
+        else:
+            if is_retake:
+                m_retake_scans += 1
+                m_retake_in += ev_in
+                m_retake_out += ev_out_eff
+            else:
+                m_primary_calls += 1
+                m_primary_in += ev_in
+                m_primary_out += ev_out_eff
+
+        if len(recent_scans) < 15:
+            recent_scans.append({
+                "record_id": rec_id or None,
+                "person_name": ev.get("person_name") or None,
+                "created_at": ev.get("created_at"),
+                "tokens_in": ev_in,
+                "tokens_out": ev_out_eff,
+                "total_tokens": ev_in + ev_out_eff,
+                "input_cost_inr": round((ev_in * p_in / 1_000_000.0) * fx, 2),
+                "output_cost_inr": round((ev_out_eff * p_out / 1_000_000.0) * fx, 2),
+                "cost_inr": round(ev_inr, 2),
+                "retries": max(0, len([c for c in calls[1:] if isinstance(c, dict) and c.get("success")])),
+                "is_retake": is_retake,
+                "model": ev.get("model") or active_model,
+            })
+
+    m_total_in = m_primary_in + m_retake_in + m_retry_in
+    m_total_out = m_primary_out + m_retake_out + m_retry_out
+
+    if metered_scans > 0:
+        avg_in = round(m_total_in / metered_scans)
+        avg_out = round(m_total_out / metered_scans)
+        is_measured = True
+    else:
+        avg_in = base_in
+        avg_out = base_out
+        is_measured = False
+
+    avg_in_inr = round((avg_in * p_in / 1_000_000.0) * fx, 2)
+    avg_out_inr = round((avg_out * p_out / 1_000_000.0) * fx, 2)
+    avg_total_inr = round(_cost_inr(avg_in, avg_out), 2)
+    avg_total_usd = round(_cost_usd(avg_in, avg_out), 4)
+
+    unmetered_scans = max(0, int(total_records or 0) - metered_scans)
+    est_unmetered_in = unmetered_scans * avg_in
+    est_unmetered_out = unmetered_scans * avg_out
+
+    grand_in = m_total_in + est_unmetered_in
+    grand_out = m_total_out + est_unmetered_out
+    grand_in_inr = round((grand_in * p_in / 1_000_000.0) * fx, 2)
+    grand_out_inr = round((grand_out * p_out / 1_000_000.0) * fx, 2)
+    grand_total_inr = round(_cost_inr(grand_in, grand_out), 2)
+    grand_total_usd = round(_cost_usd(grand_in, grand_out), 4)
+
+    primary_total_count = m_primary_calls + unmetered_scans
+    primary_total_in = m_primary_in + est_unmetered_in
+    primary_total_out = m_primary_out + est_unmetered_out
+    escalation_enabled = bool(fallback_model and fallback_model != active_model)
+
+    where_tokens_go = [
+        {
+            "key": "primary_scan",
+            "title": "2-Page Document Extraction (/api/extract)",
+            "calls": primary_total_count,
+            "tokens_in": primary_total_in,
+            "tokens_out": primary_total_out,
+            "total_tokens": primary_total_in + primary_total_out,
+            "cost_inr": round(_cost_inr(primary_total_in, primary_total_out), 2),
+            "reason": f"Sends 16,725-char clinical prompt + 2 preprocessed page photos (≤1400px JPEG Q80) and extracts 60+ JSON fields.",
+            "is_estimated": metered_scans == 0 or unmetered_scans > 0,
+        },
+        {
+            "key": "retake_rescan",
+            "title": "Page Retakes & Re-scans (/api/extract)",
+            "calls": m_retake_scans,
+            "tokens_in": m_retake_in,
+            "tokens_out": m_retake_out,
+            "total_tokens": m_retake_in + m_retake_out,
+            "cost_inr": round(_cost_inr(m_retake_in, m_retake_out), 2),
+            "reason": f"Each retake re-sends both pages + full prompt (~₹{avg_total_inr:.2f}/retake; 24h hash cache is off in Postgres mode).",
+            "is_estimated": False,
+        },
+        {
+            "key": "json_retries",
+            "title": "Malformed JSON Auto-Retries",
+            "calls": m_retry_calls,
+            "tokens_in": m_retry_in,
+            "tokens_out": m_retry_out,
+            "total_tokens": m_retry_in + m_retry_out,
+            "cost_inr": round(_cost_inr(m_retry_in, m_retry_out), 2),
+            "reason": "Runs 1 extra Claude call only when primary output is unparseable JSON.",
+            "is_estimated": False,
+        },
+        {
+            "key": "model_escalation",
+            "title": "Low-Confidence Model Escalation",
+            "calls": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "total_tokens": 0,
+            "cost_inr": 0.0,
+            "reason": (
+                f"Active fallback model: {fallback_model}"
+                if escalation_enabled
+                else f"Disabled (fallback model equals primary {active_model})."
+            ),
+            "is_estimated": False,
+        },
+        {
+            "key": "non_ai_ops",
+            "title": "Quality Check, Routing, BMI/BP/ATR, Review, PDF & Excel",
+            "calls": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "total_tokens": 0,
+            "cost_inr": 0.0,
+            "reason": "100% deterministic local Python & PostgreSQL operations (0 AI tokens spent).",
+            "is_estimated": False,
+        },
+    ]
+
+    return {
+        "model": active_model,
+        "fallback_model": fallback_model,
+        "usd_inr": fx,
+        "pricing": {
+            "input_usd_per_1m": p_in,
+            "output_usd_per_1m": p_out,
+            "input_inr_per_1m": round(p_in * fx, 2),
+            "output_inr_per_1m": round(p_out * fx, 2),
+        },
+        "per_scan": {
+            "tokens_in": avg_in,
+            "tokens_out": avg_out,
+            "total_tokens": avg_in + avg_out,
+            "input_cost_inr": avg_in_inr,
+            "output_cost_inr": avg_out_inr,
+            "cost_inr": avg_total_inr,
+            "cost_usd": avg_total_usd,
+            "is_measured": is_measured,
+        },
+        "totals": {
+            "total_scans": max(int(total_records or 0), metered_scans),
+            "metered_scans": metered_scans,
+            "unmetered_scans": unmetered_scans,
+            "tokens_in": grand_in,
+            "tokens_out": grand_out,
+            "total_tokens": grand_in + grand_out,
+            "input_cost_inr": grand_in_inr,
+            "output_cost_inr": grand_out_inr,
+            "cost_inr": grand_total_inr,
+            "cost_usd": grand_total_usd,
+        },
+        "why_this_cost": [
+            f"Input ({avg_in:,} tokens → ₹{avg_in_inr:.2f}/scan): Sends the 16,725-char clinical extraction prompt plus 2 page photos (resized up to 1400px JPEG Q80) on every scan at $3.00/1M tokens.",
+            f"Output ({avg_out:,} tokens → ₹{avg_out_inr:.2f}/scan): Claude generates [value, confidence] JSON for 60+ fields across 8 clinical tabs; output tokens cost 5× input ($15.00/1M tokens).",
+        ],
+        "where_tokens_go": where_tokens_go,
+        "recent_scans": recent_scans,
+    }
+

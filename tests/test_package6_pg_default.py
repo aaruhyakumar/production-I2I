@@ -189,3 +189,62 @@ def test_export_ticket_and_analytics_pdf_export_work_under_backend_package(monke
     assert r_pdf.status_code == 200
     assert r_pdf.content_type == "application/pdf"
     assert r_pdf.data.startswith(b"%PDF-")
+
+
+def test_admin_billing_returns_ai_cost_and_token_breakdown(monkeypatch):
+    """Ensure /api/admin/billing returns per-scan INR, totals, why_this_cost, and where_tokens_go."""
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    from backend.services import postgres_service as pg_mod
+    from backend.services.unified_pipeline import build_ai_cost_summary
+
+    summary = build_ai_cost_summary(
+        total_records=3,
+        usage_events=[
+            {
+                "record_id": "rec_1",
+                "person_name": "Aarav",
+                "tokens_in": 12000,
+                "tokens_out": 2600,
+                "cost_rs": 7.28,
+                "calls": [{"success": True, "tokens_in": 12000, "tokens_out": 2600}],
+            },
+            {
+                "record_id": "rec_1",
+                "person_name": "Aarav",
+                "tokens_in": 12000,
+                "tokens_out": 2600,
+                "cost_rs": 7.28,
+                "calls": [
+                    {"success": True, "tokens_in": 6000, "tokens_out": 1300},
+                    {"success": True, "tokens_in": 6000, "tokens_out": 1300},
+                ],
+            },
+        ],
+        usd_inr=97.0,
+    )
+    assert summary["totals"]["metered_scans"] == 2
+    assert summary["totals"]["unmetered_scans"] == 1
+    assert summary["per_scan"]["is_measured"] is True
+    assert summary["per_scan"]["cost_inr"] > 0
+    where_map = {w["key"]: w for w in summary["where_tokens_go"]}
+    assert where_map["retake_rescan"]["calls"] == 1
+    assert where_map["json_retries"]["calls"] == 1
+    assert where_map["non_ai_ops"]["cost_inr"] == 0.0
+
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
+    app = app_module.create_app(database_backend="postgresql")
+    app.config["TESTING"] = True
+    app.config["SUPABASE_ENABLED"] = True
+    client = app.test_client()
+
+    tok_adm = create_access_token(user_id="u_adm_bill", role="community_admin", org_id="comm_bill", email="adm@bill.org")
+    monkeypatch.setattr(pg_mod.postgres_service, "get_doctor_by_email_or_auth", lambda ident: {"id": ident, "community_id": "comm_bill", "community_role": "community_admin"})
+    monkeypatch.setattr(app.supabase_service, "get_user_communities", lambda uid: [{"community_id": "comm_bill", "role": "community_admin", "status": "active"}])
+    monkeypatch.setattr(pg_mod.postgres_service, "get_admin_ai_billing_summary", lambda comms: summary)
+
+    r_bill = client.get("/api/admin/billing", headers={"Authorization": f"Bearer {tok_adm}"})
+    assert r_bill.status_code == 200
+    body = r_bill.get_json()
+    assert body["per_scan"]["cost_inr"] == summary["per_scan"]["cost_inr"]
+    assert len(body["where_tokens_go"]) == 5

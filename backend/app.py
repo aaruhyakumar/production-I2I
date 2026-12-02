@@ -3132,18 +3132,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
             caller_comms = get_caller_communities()
             from backend.services.postgres_service import postgres_service
-            used = 0
-            for cid in caller_comms:
-                used += len(postgres_service.list_records(community_id=cid, limit=10000) or [])
-            return jsonify({
-                "quota_used": used,
-                "quota_total": 5000,
-                "used_scans": used,
-                "monthly_limit": 5000,
-                "est_claude_cost_inr": 0.0,
-                "cost_estimate_inr": 0.0,
-                "backend": "postgresql",
-            })
+            return jsonify(postgres_service.get_admin_ai_billing_summary(list(caller_comms)))
         # Aggregated admin, billing and operational telemetry
         billing_info = database.get_admin_billing(db_path)
         billing_info["used_scans"] = billing_info.get("quota_used", 0)
@@ -6422,6 +6411,45 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     "code": "EXTRACTION_MALFORMED",
                     "request_id": req_id,
                 }, 502
+
+            # Persist per-scan Claude token/INR metering in Postgres mode (including retries)
+            calls_made = [c for c in (result.get("calls") or []) if isinstance(c, dict) and c.get("success")]
+            if calls_made and database.is_postgres_mode(db_path) and is_valid_uuid(str(target_org)):
+                try:
+                    from backend.services.postgres_service import postgres_service
+                    t_in_sum = sum(int(c.get("tokens_in") or 0) for c in calls_made)
+                    t_out_sum = sum(int(c.get("tokens_out") or 0) for c in calls_made)
+                    t_think_sum = sum(int(c.get("tokens_think") or 0) for c in calls_made)
+                    cost_rs_sum = round(sum(float(c.get("cost_rs") or 0.0) for c in calls_made), 4)
+                    ext_data_dict = result.get("data") if isinstance(result.get("data"), dict) else {}
+                    postgres_service.log_ai_usage_event(
+                        org_id=str(target_org),
+                        record_id=record_id,
+                        usage_data={
+                            "request_id": req_id,
+                            "camp_id": camp_id,
+                            "record_id": record_id,
+                            "person_name": ext_data_dict.get("person_name"),
+                            "tokens_in": t_in_sum,
+                            "tokens_out": t_out_sum,
+                            "tokens_think": t_think_sum,
+                            "cost_rs": cost_rs_sum,
+                            "model": calls_made[-1].get("model") or (result.get("usage") or {}).get("model"),
+                            "calls": [
+                                {
+                                    "success": True,
+                                    "tokens_in": int(c.get("tokens_in") or 0),
+                                    "tokens_out": int(c.get("tokens_out") or 0),
+                                    "tokens_think": int(c.get("tokens_think") or 0),
+                                    "cost_rs": float(c.get("cost_rs") or 0.0),
+                                    "model": c.get("model"),
+                                }
+                                for c in calls_made
+                            ],
+                        },
+                    )
+                except Exception as meter_err:
+                    logger.warning("Failed to record AI metering event: %s", meter_err)
 
             if not result.get("success"):
                 http_code = result.get("http_status", 422)

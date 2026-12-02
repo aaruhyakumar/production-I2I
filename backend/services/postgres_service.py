@@ -1745,6 +1745,100 @@ class PostgresService:
         )
         return r.status_code in (200, 204)
 
+    def log_ai_usage_event(
+        self,
+        org_id: str,
+        usage_data: Dict[str, Any],
+        record_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Persist per-scan Claude token and INR usage telemetry in public.files."""
+        if not org_id or not _is_valid_uuid_str(org_id):
+            return None
+        event_id = f"aiuse_{int(datetime.now(timezone.utc).timestamp() * 1000)}_{secrets.token_hex(4)}"
+        payload = dict(usage_data)
+        payload.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        payload.setdefault("record_id", record_id)
+        serialized = json.dumps(payload)
+        try:
+            self.create_file_record({
+                "id": event_id,
+                "org_id": str(org_id),
+                "record_id": record_id,
+                "file_type": "ai_usage_log",
+                "original_filename": f"{event_id}.json",
+                "storage_path": serialized,
+                "mime_type": "application/json",
+                "file_size": len(serialized),
+            })
+            return event_id
+        except Exception as e:
+            logger.warning("Could not persist ai_usage_log event: %s", e)
+            return None
+
+    def list_ai_usage_events(self, community_ids: List[str], limit: int = 500) -> List[Dict[str, Any]]:
+        """Fetch stored per-scan Claude token metering events for the given communities."""
+        valid_comms = [str(c).strip() for c in (community_ids or []) if _is_valid_uuid_str(c)]
+        if not valid_comms:
+            return []
+        in_clause = ",".join(valid_comms)
+        url = (
+            f"{self.supabase_url}/rest/v1/files"
+            f"?file_type=eq.ai_usage_log"
+            f"&org_id=in.({urllib.parse.quote(in_clause, safe=',')})"
+            f"&select=id,org_id,record_id,storage_path,created_at"
+            f"&order=created_at.desc&limit={max(1, min(int(limit), 1000))}"
+        )
+        try:
+            r = self._session.get(url, headers=self._headers(), timeout=8)
+            if r.status_code != 200:
+                return []
+            events: List[Dict[str, Any]] = []
+            for row in (r.json() or []):
+                raw_sp = row.get("storage_path")
+                if not raw_sp:
+                    continue
+                try:
+                    ev = json.loads(raw_sp) if isinstance(raw_sp, str) else dict(raw_sp)
+                except Exception:
+                    continue
+                if isinstance(ev, dict):
+                    ev.setdefault("record_id", row.get("record_id"))
+                    ev.setdefault("created_at", row.get("created_at"))
+                    events.append(ev)
+            return events
+        except Exception:
+            return []
+
+    def get_admin_ai_billing_summary(self, community_ids: List[str]) -> Dict[str, Any]:
+        """Compute live AI token + INR billing summary across the admin's communities."""
+        from backend.services.unified_pipeline import build_ai_cost_summary
+
+        all_records: List[Dict[str, Any]] = []
+        for cid in (community_ids or []):
+            all_records.extend(self.list_records(community_id=cid, limit=10000) or [])
+        name_by_id = {
+            str(r.get("id")): r.get("person_name")
+            for r in all_records
+            if r.get("id") and r.get("person_name")
+        }
+
+        events = self.list_ai_usage_events(community_ids)
+        for ev in events:
+            rid = str(ev.get("record_id") or "")
+            if rid and not ev.get("person_name") and rid in name_by_id:
+                ev["person_name"] = name_by_id[rid]
+
+        summary = build_ai_cost_summary(total_records=len(all_records), usage_events=events)
+        summary["quota_used"] = len(all_records)
+        summary["used_scans"] = len(all_records)
+        summary["quota_total"] = 5000
+        summary["monthly_limit"] = 5000
+        summary["est_claude_cost_inr"] = summary["totals"]["cost_inr"]
+        summary["cost_estimate_inr"] = summary["totals"]["cost_inr"]
+        summary["est_claude_cost_usd"] = summary["totals"]["cost_usd"]
+        summary["backend"] = "postgresql"
+        return summary
+
     # -------------------------------------------------------------------------
     # TEST DATA CLEANUP
     # -------------------------------------------------------------------------

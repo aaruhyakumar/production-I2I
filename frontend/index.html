@@ -2996,6 +2996,59 @@
             </div>
           </div>
 
+          <!-- Claude AI Token & Cost Breakdown Card (Admin Only) -->
+          <div id="settings-ai-cost-card" class="clinical-card"
+            style="padding:16px;margin:14px 0 12px;border:1.5px solid #DDD6FE;background:linear-gradient(180deg,#FAF5FF 0%,#FFFFFF 38%);">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px;">
+              <div>
+                <small style="color:#6D28D9;text-transform:uppercase;font-size:10.5px;font-weight:800;letter-spacing:0.4px;">Claude AI Cost &amp; Token Metering</small>
+                <b id="ai-cost-model-line" style="font-size:14px;color:var(--ink);display:block;margin-top:2px;">claude-sonnet-5-5 · Loading…</b>
+              </div>
+              <button type="button" id="ai-cost-refresh-btn" class="btn ghost"
+                style="width:auto;padding:5px 10px;font-size:11.5px;height:30px;border:1px solid #DDD6FE;color:#6D28D9;background:#fff;"
+                onclick="window.app.refreshAdminBilling()">
+                ↻ Refresh
+              </button>
+            </div>
+
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center;background:#fff;border:1px solid #EDE9FE;border-radius:12px;padding:10px 6px;margin-bottom:12px;">
+              <div>
+                <small style="color:#64748B;font-size:10.5px;display:block;">Cost / Scan</small>
+                <b id="ai-cost-per-scan-inr" style="font-size:16px;color:#6D28D9;display:block;">₹—</b>
+                <small id="ai-cost-per-scan-tokens" style="color:#64748B;font-size:10px;">— tokens</small>
+              </div>
+              <div>
+                <small style="color:#64748B;font-size:10.5px;display:block;">Forms Scanned</small>
+                <b id="ai-cost-total-scans" style="font-size:16px;color:#0F172A;display:block;">0</b>
+                <small id="ai-cost-metered-badge" style="color:#64748B;font-size:10px;">0 metered</small>
+              </div>
+              <div>
+                <small style="color:#64748B;font-size:10.5px;display:block;">Total Spent</small>
+                <b id="ai-cost-total-inr" style="font-size:16px;color:#059669;display:block;">₹—</b>
+                <small id="ai-cost-total-usd" style="color:#64748B;font-size:10px;">$— USD</small>
+              </div>
+            </div>
+
+            <div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px 12px;margin-bottom:10px;">
+              <b style="font-size:12px;color:#0F172A;display:block;margin-bottom:6px;">Why Each Form Scan Costs This</b>
+              <div id="ai-cost-why-list" style="font-size:12px;color:#475569;line-height:1.5;display:flex;flex-direction:column;gap:5px;">
+                <div>Loading per-scan input &amp; output breakdown…</div>
+              </div>
+            </div>
+
+            <div style="background:#fff;border:1px solid #E2E8F0;border-radius:10px;padding:10px 12px;margin-bottom:10px;">
+              <b style="font-size:12px;color:#0F172A;display:block;margin-bottom:6px;">Where Tokens &amp; ₹ Are Spent Across the App</b>
+              <div id="ai-cost-where-list" style="display:flex;flex-direction:column;gap:8px;font-size:12px;">
+                <div style="color:#64748B;">Loading app-wide token breakdown…</div>
+              </div>
+            </div>
+
+            <div id="ai-cost-recent-wrap" style="display:none;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px 12px;">
+              <b style="font-size:12px;color:#0F172A;display:block;margin-bottom:6px;">Recent Metered Scans (Exact Claude Usage)</b>
+              <div id="ai-cost-recent-list" style="display:flex;flex-direction:column;gap:6px;font-size:11.5px;"></div>
+            </div>
+          </div>
+
           <!-- Live Quality & Blur Diagnostics (?debug=1) -->
           <div id="settings-debug-quality-card" class="clinical-card"
             style="display:none;padding:14px;margin-bottom:12px;border-left:4px solid #F59E0B;">

@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261202_v78_pdf_export_ticket_fix';
+const CACHE_VERSION = 'ink2i-v20261202_v79_admin_ai_cost_card';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

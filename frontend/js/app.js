@@ -3621,7 +3621,7 @@ export async function saveAndExtract() {
     ]);
     setExtStage(45, 'Vision AI Transcribing…', 'Uploading & reading clinical fields from both pages');
     const tUploadStart = performance.now();
-    const extractRes = await api.extractPages(uploadP1, uploadP2, campId, true, templateIds, requestId);
+    const extractRes = await api.extractPages(uploadP1, uploadP2, campId, true, templateIds, requestId, state.draftRecordId);
     const tUploadEnd = performance.now();
     const clientUploadDurationMs = Math.round((tUploadEnd - tUploadStart) * 10) / 10;
 
@@ -7262,8 +7262,122 @@ export async function renderSettings() {
         $('settings-supabase-status').className = (status.supabase_configured && status.supabase_available) ? 'tag ok' : 'tag w';
       }
     }
+
+    if ((getCurrentUserRole() || '') === 'community_admin') {
+      await refreshAdminBilling(true);
+    }
   } catch (err) {
     console.error('Error in renderSettings:', err);
+  }
+}
+
+export function renderAdminAiBillingCard(billing) {
+  if (!billing || typeof billing !== 'object') return;
+  const perScan = billing.per_scan || {};
+  const totals = billing.totals || {};
+  const pricing = billing.pricing || {};
+  const fx = Number(billing.usd_inr || 97);
+  const model = billing.model || 'claude-sonnet-5-5';
+
+  if ($('ai-cost-model-line')) {
+    const modeTag = perScan.is_measured ? 'Live Metered' : 'Telemetry Baseline';
+    $('ai-cost-model-line').textContent = `${model} · ₹${fx}/USD · $${pricing.input_usd_per_1m ?? 3}/1M in · $${pricing.output_usd_per_1m ?? 15}/1M out (${modeTag})`;
+  }
+  if ($('ai-cost-per-scan-inr')) {
+    $('ai-cost-per-scan-inr').textContent = `₹${Number(perScan.cost_inr || 0).toFixed(2)}`;
+  }
+  if ($('ai-cost-per-scan-tokens')) {
+    const tIn = Number(perScan.tokens_in || 0).toLocaleString();
+    const tOut = Number(perScan.tokens_out || 0).toLocaleString();
+    $('ai-cost-per-scan-tokens').textContent = `${tIn} in + ${tOut} out`;
+  }
+  if ($('ai-cost-total-scans')) {
+    $('ai-cost-total-scans').textContent = Number(totals.total_scans || billing.used_scans || 0).toLocaleString();
+  }
+  if ($('ai-cost-metered-badge')) {
+    const m = Number(totals.metered_scans || 0);
+    const u = Number(totals.unmetered_scans || 0);
+    $('ai-cost-metered-badge').textContent = u > 0 ? `${m} metered · ${u} prior est.` : `${m} metered`;
+  }
+  if ($('ai-cost-total-inr')) {
+    $('ai-cost-total-inr').textContent = `₹${Number(totals.cost_inr || billing.est_claude_cost_inr || 0).toFixed(2)}`;
+  }
+  if ($('ai-cost-total-usd')) {
+    $('ai-cost-total-usd').textContent = `$${Number(totals.cost_usd || billing.est_claude_cost_usd || 0).toFixed(3)} USD`;
+  }
+
+  const whyEl = $('ai-cost-why-list');
+  if (whyEl) {
+    const reasons = Array.isArray(billing.why_this_cost) ? billing.why_this_cost : [];
+    whyEl.innerHTML = reasons.length
+      ? reasons.map(r => `<div>• ${escapeHtml(r)}</div>`).join('')
+      : '<div>No breakdown available yet.</div>';
+  }
+
+  const whereEl = $('ai-cost-where-list');
+  if (whereEl) {
+    const rows = Array.isArray(billing.where_tokens_go) ? billing.where_tokens_go : [];
+    whereEl.innerHTML = rows.map(item => {
+      const tokStr = Number(item.total_tokens || 0).toLocaleString();
+      const inrStr = Number(item.cost_inr || 0).toFixed(2);
+      const callsStr = Number(item.calls || 0) > 0 ? `${item.calls} call${item.calls === 1 ? '' : 's'} · ` : '';
+      const estTag = item.is_estimated ? ' (est.)' : '';
+      return `
+        <div style="border-bottom:1px solid #F1F5F9;padding-bottom:7px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <b style="color:#0F172A;font-size:12px;">${escapeHtml(item.title || '')}</b>
+            <span style="white-space:nowrap;font-weight:800;color:${Number(item.cost_inr || 0) > 0 ? '#6D28D9' : '#059669'};">₹${inrStr}${estTag}</span>
+          </div>
+          <div style="color:#64748B;font-size:11px;margin-top:2px;">${callsStr}${tokStr} tokens — ${escapeHtml(item.reason || '')}</div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  const recentWrap = $('ai-cost-recent-wrap');
+  const recentEl = $('ai-cost-recent-list');
+  const recent = Array.isArray(billing.recent_scans) ? billing.recent_scans : [];
+  if (recentWrap && recentEl) {
+    if (recent.length > 0) {
+      recentWrap.style.display = 'block';
+      recentEl.innerHTML = recent.map(sc => {
+        const label = sc.person_name || (sc.record_id ? `Record ${String(sc.record_id).slice(0, 8)}` : 'Scan');
+        const tag = sc.is_retake ? ' · Retake' : (sc.retries > 0 ? ` · ${sc.retries} retry` : '');
+        return `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px dashed #E2E8F0;">
+            <div>
+              <b style="color:#0F172A;">${escapeHtml(label)}</b>
+              <span style="color:#64748B;"> (${Number(sc.tokens_in || 0).toLocaleString()} in + ${Number(sc.tokens_out || 0).toLocaleString()} out${tag})</span>
+            </div>
+            <b style="color:#6D28D9;white-space:nowrap;">₹${Number(sc.cost_inr || 0).toFixed(2)}</b>
+          </div>
+        `;
+      }).join('');
+    } else {
+      recentWrap.style.display = 'none';
+    }
+  }
+}
+
+export async function refreshAdminBilling(silent = false) {
+  const btn = $('ai-cost-refresh-btn');
+  if (btn && !silent) {
+    btn.disabled = true;
+    btn.textContent = '…';
+  }
+  try {
+    const billing = await api.getAdminBilling();
+    renderAdminAiBillingCard(billing);
+  } catch (err) {
+    console.warn('Could not load admin AI billing summary:', err);
+    if (!silent) {
+      toast('Could not refresh AI cost breakdown: ' + err.message, true);
+    }
+  } finally {
+    if (btn && !silent) {
+      btn.disabled = false;
+      btn.textContent = '↻ Refresh';
+    }
   }
 }
 
@@ -8589,6 +8703,7 @@ window.app = {
   closeNewCampModal,
   saveNewCamp,
   renderSettings,
+  refreshAdminBilling,
   toggleEditDoctorProfile,
   saveDoctorProfile,
   openTeamManagementModal,
