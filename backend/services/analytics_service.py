@@ -600,3 +600,126 @@ def generate_analytics_excel_workbook(stats: Dict[str, Any], camp_name: str = "A
     wb.close()
     output.seek(0)
     return output.getvalue()
+
+
+def generate_analytics_pdf_report(stats: Dict[str, Any], camp_name: str = "All Outreach Camps") -> bytes:
+    """Build a detailed multi-section PDF Clinical Analytics Report using ReportLab."""
+    import io
+    from datetime import datetime, timezone
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=16 * mm,
+        rightMargin=16 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title=f"Clinical Analytics - {camp_name}",
+    )
+    styles = getSampleStyleSheet()
+    title_st = ParagraphStyle("ATitle", parent=styles["Heading1"], fontSize=16, leading=20, textColor=colors.HexColor("#0F172A"), spaceAfter=2)
+    sub_st = ParagraphStyle("ASub", parent=styles["Normal"], fontSize=9, leading=12, textColor=colors.HexColor("#475569"), spaceAfter=10)
+    sec_st = ParagraphStyle("ASec", parent=styles["Heading2"], fontSize=11.5, leading=15, textColor=colors.HexColor("#0284C7"), spaceBefore=10, spaceAfter=4)
+    cell_st = ParagraphStyle("ACell", parent=styles["Normal"], fontSize=8.5, leading=11, textColor=colors.HexColor("#0F172A"))
+    hdr_st = ParagraphStyle("AHdr", parent=styles["Normal"], fontSize=8.5, leading=11, textColor=colors.white, fontName="Helvetica-Bold")
+
+    def _tbl(rows_kv: List[tuple], header_bg: str = "#0F172A") -> Table:
+        data = [[Paragraph("Clinical Metric / Indicator", hdr_st), Paragraph("Value / Count", hdr_st)]]
+        for k, v in rows_kv:
+            data.append([Paragraph(str(k), cell_st), Paragraph(str(v), cell_st)])
+        t = Table(data, colWidths=[125 * mm, 52 * mm], repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(header_bg)),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        return t
+
+    total = stats.get("total_patients", 0)
+    asmt = stats.get("assessment_summary") or {}
+    vit = stats.get("vitals_summary") or {}
+    ear = stats.get("ear_screening") or {}
+    den = stats.get("dental_detailed") or {}
+    den_conds = den.get("conditions") or {}
+    vis = stats.get("vision_screening") or {}
+    pal = stats.get("pallor_indicators") or {}
+    bp_cls = stats.get("bp_classification") or {}
+    bmi_dist = stats.get("bmi_distribution") or {}
+    g_dist = stats.get("gender_distribution") or {}
+    a_dist = stats.get("age_distribution") or {}
+    refs = stats.get("referral_breakdown") or {}
+    daily = stats.get("daily_volume") or []
+
+    gen_ts = datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")
+    story = [
+        Paragraph("INK 2 INSIGHT · CLINICAL ANALYTICS REPORT", title_st),
+        Paragraph(f"<b>Scope:</b> {camp_name} &nbsp;|&nbsp; <b>Generated:</b> {gen_ts}", sub_st),
+        Paragraph("1. Executive Summary & Demographics", sec_st),
+        _tbl([
+            ("Total Patients Screened", total),
+            ("Approved / Reviewed", stats.get("reviewed", 0)),
+            ("Needs Review (To Check)", stats.get("needs_review", 0)),
+            ("Failed / Quality Flagged", stats.get("failed", 0)),
+            ("Review Completion Rate", f"{stats.get('review_rate_pct', 0)}%"),
+            ("Overall Clear (No Clinical Flags)", asmt.get("overall_normal", 0)),
+            ("Overall Flagged (Any Finding)", asmt.get("overall_flagged", 0)),
+            ("Average Age", f"{stats.get('avg_age', 0)} yrs" if stats.get("avg_age") else "--"),
+            *[(f"Gender: {k}", v) for k, v in g_dist.items() if v],
+            *[(f"Age Group {k}", v) for k, v in a_dist.items() if v],
+        ], "#0284C7"),
+        Paragraph("2. Vitals, Blood Pressure & Growth (BMI / ATR)", sec_st),
+        _tbl([
+            ("Height Recorded / Avg", f"{vit.get('height_recorded', 0)} ({vit.get('avg_height_cm', 0)} cm)"),
+            ("Weight Recorded / Avg", f"{vit.get('weight_recorded', 0)} ({vit.get('avg_weight_kg', 0)} kg)"),
+            ("Waist Circumference Recorded", vit.get("waist_recorded", 0)),
+            ("Pulse Recorded / Avg", f"{vit.get('pulse_recorded', 0)} ({vit.get('avg_pulse_bpm', 0)} bpm)"),
+            ("Pulse Flagged (<55 or >120 bpm)", vit.get("pulse_abnormal", 0)),
+            ("Vital Signs Status (Normal / Abnormal)", f"{vit.get('vital_signs_normal', 0)} / {vit.get('vital_signs_abnormal', 0)}"),
+            ("Average BP (Systolic / Diastolic)", f"{int(vit.get('avg_systolic', 0))}/{int(vit.get('avg_diastolic', 0))} mmHg" if vit.get("avg_systolic") else "--"),
+            ("BP Normal / Elevated / HTN", f"{stats.get('bp_normal_pct', 0)}% / {stats.get('bp_prehypertension_pct', 0)}% / {stats.get('bp_hypertension_pct', 0)}%"),
+            *[(f"BP Stage: {k}", v) for k, v in bp_cls.items() if v],
+            ("BMI Underweight / Normal / Overweight+", f"{stats.get('bmi_underweight_pct', 0)}% / {stats.get('bmi_normal_pct', 0)}% / {stats.get('bmi_overweight_pct', 0)}%"),
+            ("BMI Counts (Under / Normal / Over+)", f"{bmi_dist.get('underweight', 0)} / {bmi_dist.get('normal', 0)} / {bmi_dist.get('overweight', 0)}"),
+            ("ATR Recorded / >=5 deg Flagged", f"{vit.get('atr_recorded', 0)} / {vit.get('atr_flagged', 0)} ({stats.get('atr_flagged_pct', 0)}%)"),
+        ], "#059669"),
+        Paragraph("3. Ears (Otoscopy) & Systemic ENT Assessment", sec_st),
+        _tbl([
+            ("Ears Examined", ear.get("examined", 0)),
+            ("Ears Normal / Abnormal", f"{ear.get('normal', 0)} / {ear.get('abnormal', 0)} ({ear.get('abnormal_pct', 0)}%)"),
+            ("Right / Left / Bilateral Abnormal", f"{ear.get('right_abnormal', 0)} / {ear.get('left_abnormal', 0)} / {ear.get('bilateral_abnormal', 0)}"),
+            ("Ear Findings: Wax / Discharge / Foreign Body", f"{ear.get('wax', 0)} / {ear.get('ear_discharge', 0)} / {ear.get('foreign_body', 0)}"),
+            ("Ear Findings: TM Perforation / Other", f"{ear.get('tm_perforation', 0)} / {ear.get('other_findings', 0)}"),
+            ("Gait (Normal / Abnormal)", f"{asmt.get('gait_normal', 0)} / {asmt.get('gait_abnormal', 0)}"),
+            ("Nose (Normal / Abnormal)", f"{asmt.get('nose_normal', 0)} / {asmt.get('nose_abnormal', 0)}"),
+            ("Throat (Normal / Abnormal)", f"{asmt.get('throat_normal', 0)} / {asmt.get('throat_abnormal', 0)}"),
+            ("Skin (Normal / Abnormal)", f"{asmt.get('skin_normal', 0)} / {asmt.get('skin_abnormal', 0)}"),
+            ("Hair (Normal / Abnormal)", f"{asmt.get('hair_normal', 0)} / {asmt.get('hair_abnormal', 0)}"),
+            ("Other Systems (Normal / Abnormal)", f"{asmt.get('other_systems_normal', 0)} / {asmt.get('other_systems_abnormal', 0)}"),
+        ], "#7C3AED"),
+        Paragraph("4. Dental, Vision & Pallor Screening", sec_st),
+        _tbl([
+            ("Dental Healthy / Abnormal", f"{den.get('healthy', 0)} / {den.get('abnormal', 0)} ({den.get('abnormal_pct', 0)}%)"),
+            *[(f"Dental: {k}", v) for k, v in den_conds.items() if v],
+            ("Vision Normal / Refraction Deficit / Cataract", f"{vis.get('normal', 0)} / {vis.get('refraction_deficit', 0)} / {vis.get('cataract_suspect', 0)}"),
+            ("Clinical Pallor Positive", f"{pal.get('pallor_positive', 0)} ({stats.get('pallor_positive_pct', 0)}%)"),
+        ], "#D81B60"),
+        Paragraph("5. Specialist Referrals & Daily Intake Volume", sec_st),
+        _tbl([
+            *[(f"Referral: {k}", v) for k, v in refs.items() if v],
+            *[(f"Intake Date {d['date']}", d["count"]) for d in daily[-10:]],
+        ] or [("Referrals / Volume", "No records yet")], "#D97706"),
+    ]
+    doc.build(story)
+    buf.seek(0)
+    return buf.getvalue()

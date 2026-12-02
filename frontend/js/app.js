@@ -8175,29 +8175,53 @@ export async function downloadAnalyticsReport() {
     btn.textContent = 'Exporting…';
   }
   try {
-    const qs = campId ? `?camp_id=${encodeURIComponent(campId)}` : '';
-    const res = await fetch(`/api/analytics/export${qs}`, {
-      headers: { Authorization: `Bearer ${token.trim()}` }
-    });
-    if (!res.ok) {
-      throw new Error(`Export failed (${res.status})`);
+    const qs = campId ? `?format=pdf&camp_id=${encodeURIComponent(campId)}` : '?format=pdf';
+    const relUrl = `/api/analytics/export${qs}`;
+    const filename = campId ? `Clinical_Analytics_${campId.slice(0, 8)}.pdf` : 'Clinical_Analytics_All_Camps.pdf';
+    const directUrl = `${relUrl}&token=${encodeURIComponent(token.trim())}`;
+    const absoluteDirectUrl = new URL(directUrl, window.location.origin).href;
+    const isMobile = /Android|iPhone|iPad|iPod|webOS/i.test(navigator.userAgent);
+
+    if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'DOWNLOAD_FILE',
+        url: absoluteDirectUrl,
+        filename
+      }));
+      toast('Downloading Clinical Analytics PDF…');
+    } else if (isMobile) {
+      const a = document.createElement('a');
+      a.href = directUrl;
+      a.setAttribute('download', filename);
+      a.target = '_blank';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 1000);
+      toast('Downloading Clinical Analytics PDF…');
+    } else {
+      const res = await fetch(relUrl, {
+        headers: { Authorization: `Bearer ${token.trim()}` }
+      });
+      if (!res.ok) {
+        throw new Error(`Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast('Clinical Analytics PDF downloaded');
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = campId ? `Clinical_Analytics_${campId.slice(0, 8)}.xlsx` : 'Clinical_Analytics_All_Camps.xlsx';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    toast('Clinical Analytics report downloaded (.xlsx)');
   } catch (err) {
-    toast(err.message || 'Failed to download analytics report', true);
+    toast(err.message || 'Failed to download analytics PDF', true);
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = origText || '⬇ Export (.xlsx)';
+      btn.textContent = origText || '⬇ Export PDF';
     }
   }
 }

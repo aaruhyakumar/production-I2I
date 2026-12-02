@@ -3901,13 +3901,22 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             stats = database.get_camp_analytics(camp_id=cid, db_path=db_path)
         else:
             stats = database.get_camp_analytics(camp_id=None, db_path=db_path, community_ids=list(caller_comms))
-        from backend.services.analytics_service import generate_analytics_excel_workbook
-        xlsx_bytes = generate_analytics_excel_workbook(stats, camp_name=camp_name)
+        fmt = (request.args.get("format") or "pdf").strip().lower()
         safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", camp_name).strip("_") or "All_Camps"
+        if fmt == "xlsx":
+            from backend.services.analytics_service import generate_analytics_excel_workbook
+            xlsx_bytes = generate_analytics_excel_workbook(stats, camp_name=camp_name)
+            return Response(
+                xlsx_bytes,
+                mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={"Content-Disposition": f'attachment; filename="Clinical_Analytics_{safe_slug}.xlsx"'}
+            )
+        from backend.services.analytics_service import generate_analytics_pdf_report
+        pdf_bytes = generate_analytics_pdf_report(stats, camp_name=camp_name)
         return Response(
-            xlsx_bytes,
-            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f'attachment; filename="Clinical_Analytics_{safe_slug}.xlsx"'}
+            pdf_bytes,
+            mimetype="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="Clinical_Analytics_{safe_slug}.pdf"'}
         )
 
     # --- Community (Organization / Outreach Network) API ---
