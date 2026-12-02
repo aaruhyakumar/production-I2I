@@ -17,7 +17,9 @@ import {
 import { WebView } from 'react-native-webview';
 import DocumentScanner, { ResponseType } from 'react-native-document-scanner-plugin';
 
-const DEFAULT_SERVER_URL = __DEV__ ? 'http://localhost:5000' : 'https://ink2insights-production-1.onrender.com';
+const PROD_SERVER_URL = 'https://ink2insights-production-2.onrender.com';
+const DEFAULT_SERVER_URL = PROD_SERVER_URL;
+const SHOW_DEV_TOP_BAR = false;
 
 export default function App() {
   const [currentUrl, setCurrentUrl] = useState(DEFAULT_SERVER_URL);
@@ -226,8 +228,8 @@ export default function App() {
       return /^https?:\/\//i.test(trimmed);
     }
     return (
-      trimmed === 'https://ink2insights-production-1.onrender.com' ||
-      trimmed.startsWith('https://ink2insights-production-1.onrender.com/')
+      trimmed === PROD_SERVER_URL ||
+      trimmed.startsWith(`${PROD_SERVER_URL}/`)
     );
   };
 
@@ -297,8 +299,8 @@ export default function App() {
     <SafeAreaView style={[styles.safeArea, statusBarHidden && styles.safeAreaFullscreen]}>
       <StatusBar hidden={statusBarHidden} translucent backgroundColor="transparent" barStyle="light-content" />
 
-      {/* Top Floating Control Bar - dev-only, hidden in production & full-screen intro */}
-      {__DEV__ && !statusBarHidden && (
+      {/* Top Floating Control Bar - hidden unless explicitly enabled */}
+      {SHOW_DEV_TOP_BAR && __DEV__ && !statusBarHidden && (
         <View style={styles.topBar}>
           <View style={styles.statusIndicator}>
             <View style={[styles.statusDot, { backgroundColor: hasError ? '#EF4444' : '#10B981' }]} />
@@ -376,7 +378,7 @@ export default function App() {
           allowFileAccess={__DEV__}
           allowFileAccessFromFileURLs={false}
           allowUniversalAccessFromFileURLs={false}
-          originWhitelist={__DEV__ ? ['*'] : ['https://ink2insights-production-1.onrender.com/*', 'ink2insight://*']}
+          originWhitelist={__DEV__ ? ['*'] : [`${PROD_SERVER_URL}/*`, 'ink2insight://*']}
           mixedContentMode={__DEV__ ? 'always' : 'never'}
           cacheEnabled={false}
           cacheMode="LOAD_NO_CACHE"
@@ -394,8 +396,8 @@ export default function App() {
             if (__DEV__) return true;
             const u = (request && request.url) || '';
             return (
-              u === 'https://ink2insights-production-1.onrender.com' ||
-              u.startsWith('https://ink2insights-production-1.onrender.com/') ||
+              u === PROD_SERVER_URL ||
+              u.startsWith(`${PROD_SERVER_URL}/`) ||
               u.startsWith('ink2insight://') ||
               u === 'about:blank'
             );
