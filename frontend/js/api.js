@@ -521,7 +521,7 @@ export const api = {
     const extractHeaders = qualityBypassed ? { 'X-Quality-Bypassed': '1' } : {};
     if (requestId) extractHeaders['X-Request-ID'] = requestId;
 
-    const initialRes = await request('/api/extract?async=1', {
+    const initialRes = await request('/api/extract', {
       method: 'POST',
       body: formData,
       headers: extractHeaders

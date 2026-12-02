@@ -6464,37 +6464,54 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         use_async = (request.args.get("async") or request.form.get("async") or "").strip().lower() in ("1", "true", "yes")
         if use_async:
+            import tempfile
             job_id = f"extjob_{int(time.time() * 1000)}_{os.urandom(4).hex()}"
             owner_id = str(getattr(g, "user_id", None) or "")
+            jobs_dir = os.path.join(tempfile.gettempdir(), "i2i_extract_jobs")
+            os.makedirs(jobs_dir, exist_ok=True)
+            job_file = os.path.join(jobs_dir, f"{job_id}.json")
             if not hasattr(app, "_extraction_jobs"):
                 app._extraction_jobs = {}
                 app._extraction_jobs_lock = threading.Lock()
             now_ts = time.time()
+            job_record = {
+                "job_id": job_id,
+                "owner_id": owner_id,
+                "org_id": str(target_org),
+                "status": "processing",
+                "stage": "calling_vision_ai",
+                "created_at": now_ts,
+                "result": None,
+                "http_status": 202,
+            }
             with app._extraction_jobs_lock:
-                # Prune completed/expired jobs older than 30 minutes
                 stale = [k for k, v in app._extraction_jobs.items() if now_ts - v.get("created_at", 0) > 1800]
                 for sk in stale:
                     app._extraction_jobs.pop(sk, None)
-                app._extraction_jobs[job_id] = {
-                    "job_id": job_id,
-                    "owner_id": owner_id,
-                    "org_id": str(target_org),
-                    "status": "processing",
-                    "stage": "calling_vision_ai",
-                    "created_at": now_ts,
-                    "result": None,
-                    "http_status": 202,
-                }
+                app._extraction_jobs[job_id] = dict(job_record)
+            try:
+                with open(job_file, "w", encoding="utf-8") as jf:
+                    json.dump(job_record, jf)
+            except Exception:
+                pass
 
             def _bg_worker():
                 payload_res, status_res = _execute_extract_sync()
                 with app._extraction_jobs_lock:
-                    job = app._extraction_jobs.get(job_id)
-                    if job is not None:
-                        job["status"] = "completed" if (200 <= status_res < 300) else "failed"
-                        job["stage"] = "completed" if job["status"] == "completed" else "failed"
-                        job["result"] = payload_res
-                        job["http_status"] = status_res
+                    job = app._extraction_jobs.get(job_id) or dict(job_record)
+                    job["status"] = "completed" if (200 <= status_res < 300) else "failed"
+                    job["stage"] = "completed" if job["status"] == "completed" else "failed"
+                    job["result"] = payload_res
+                    job["http_status"] = status_res
+                    app._extraction_jobs[job_id] = job
+                    updated_snapshot = dict(job)
+                try:
+                    tmp_path = f"{job_file}.tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as jf:
+                        json.dump(updated_snapshot, jf)
+                    os.replace(tmp_path, job_file)
+                except Exception:
+                    pass
 
             threading.Thread(target=_bg_worker, daemon=True).start()
             return jsonify({
@@ -6512,12 +6529,23 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     @app.route("/api/extract/jobs/<job_id>", methods=["GET"])
     def get_extraction_job_status(job_id):
         """Poll status and final payload for an asynchronous extraction job."""
+        if not re.fullmatch(r"extjob_[A-Za-z0-9_]+", str(job_id or "")):
+            return jsonify({"error": "not_found", "message": "Extraction job not found."}), 404
+        job = {}
         jobs = getattr(app, "_extraction_jobs", None)
         lock = getattr(app, "_extraction_jobs_lock", None)
-        if not jobs or not lock:
-            return jsonify({"error": "not_found", "message": "Extraction job not found."}), 404
-        with lock:
-            job = dict(jobs.get(job_id) or {})
+        if jobs and lock:
+            with lock:
+                job = dict(jobs.get(job_id) or {})
+        if not job:
+            import tempfile
+            job_file = os.path.join(tempfile.gettempdir(), "i2i_extract_jobs", f"{job_id}.json")
+            if os.path.exists(job_file):
+                try:
+                    with open(job_file, "r", encoding="utf-8") as jf:
+                        job = json.load(jf) or {}
+                except Exception:
+                    job = {}
         if not job:
             return jsonify({"error": "not_found", "message": "Extraction job not found."}), 404
         caller_id = str(getattr(g, "user_id", None) or "")
