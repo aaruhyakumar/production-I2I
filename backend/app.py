@@ -128,6 +128,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             break
 
     app = Flask(__name__, static_folder=frontend_dir, static_url_path="")
+    try:
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    except Exception:
+        pass
     
     # Assert database connectivity (fail-fast if PostgreSQL is configured)
     if pg_mode:
@@ -385,11 +390,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 return None
 
         # Check short-lived signed export ticket (?ticket=...) so full JWTs are never exposed in export URLs
-        if (path.startswith("/api/export") or (path.startswith("/api/camps/") and path.endswith("/export"))) and request.args.get("ticket"):
+        if (path.startswith("/api/export") or path == "/api/analytics/export" or (path.startswith("/api/camps/") and path.endswith("/export"))) and request.args.get("ticket"):
             try:
                 import jwt as pyjwt
+                from services.auth_service import get_jwt_secret
                 ticket = request.args.get("ticket")
-                sec = os.environ.get("JWT_SECRET") or os.environ.get("SUPABASE_JWT_SECRET") or app.secret_key
+                sec = get_jwt_secret()
                 t_claims = pyjwt.decode(ticket, sec, algorithms=["HS256"], options={"verify_exp": True})
                 if t_claims.get("purpose") == "export_ticket":
                     g.current_user = t_claims
@@ -1233,11 +1239,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         db_status = "error"
         try:
-            with database.get_db_connection(db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT 1;")
-                cursor.fetchone()
-                db_status = "ok"
+            if database.is_postgres_mode(db_path):
+                db_status = "ok" if supabase_service.is_available() else "unavailable"
+            else:
+                with database.get_db_connection(db_path) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT 1;")
+                    cursor.fetchone()
+                    db_status = "ok"
         except Exception as e:
             logger.error(f"Database health check error: {e}")
             db_status = f"error: {e}"
@@ -1248,7 +1257,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "provider": provider,
             "model": model_name,
             "database": db_status
-        }), (200 if db_status == "ok" else 500)
+        }), (200 if db_status == "ok" else 503 if db_status == "unavailable" else 500)
 
     @app.route("/api/status", methods=["GET"])
     def status():
@@ -1668,7 +1677,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 updated_camp = supabase_service.update_camp(camp_id, name, expected, date_str, location)
             except Exception as e:
                 logger.error("Supabase update_camp error: %s", e)
-        camp = database.update_camp(camp_id, name, expected, date_str, location, db_path)
+        camp = None
+        if not database.is_postgres_mode(db_path):
+            camp = database.update_camp(camp_id, name, expected, date_str, location, db_path)
         return jsonify(updated_camp or camp or existing)
 
     @app.route("/api/camps/<camp_id>/archive", methods=["POST"])
@@ -4617,6 +4628,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     members = doc_res.json() or []
             except Exception as e:
                 logger.warning("PG worker-activity query notice: %s", e)
+        elif pg_mode:
+            return jsonify({
+                "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                "code": "SUPABASE_UNAVAILABLE"
+            }), 503
         else:
             with database.get_db_connection(db_path) as conn:
                 cur = conn.cursor()
@@ -4735,6 +4751,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 recs = postgres_service.list_records(community_id=comm_id, limit=200) or []
             except Exception:
                 recs = []
+        elif pg_mode:
+            return jsonify({
+                "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                "code": "SUPABASE_UNAVAILABLE"
+            }), 503
         else:
             recs = database.list_records(community_id=comm_id, limit=200, db_path=db_path) or []
             if isinstance(recs, dict):
@@ -4789,6 +4810,31 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": "forbidden", "message": "Community Admin authorization required to rotate community code."}), 403
 
         new_code = data.get("new_code")
+        if database.is_postgres_mode(db_path):
+            if not is_supabase_enabled():
+                return jsonify({
+                    "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                    "code": "SUPABASE_UNAVAILABLE"
+                }), 503
+            import secrets as _secrets
+            generated_code = (new_code or _secrets.token_hex(3).upper()).strip()
+            try:
+                r_rot = supabase_service._session.patch(
+                    f"{supabase_service.url}/rest/v1/communities?id=eq.{comm_id}",
+                    headers={**supabase_service._headers(), "Prefer": "return=representation"},
+                    json={"community_code": generated_code},
+                    timeout=6,
+                )
+                rows = r_rot.json() if r_rot.status_code in (200, 201) else []
+                if not rows:
+                    return jsonify({"error": "not_found", "message": "Community not found."}), 404
+                return jsonify({"success": True, "community": rows[0]}), 200
+            except Exception as rot_err:
+                logger.warning("PG rotate_community_code error: %s", rot_err)
+                return jsonify({
+                    "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                    "code": "SUPABASE_UNAVAILABLE"
+                }), 503
         res = database.rotate_community_code(comm_id, new_code=new_code, db_path=db_path)
         if not res:
             return jsonify({"error": "not_found", "message": "Community not found."}), 404
@@ -5829,8 +5875,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 },
                 "email_verification_required": True
             }
-            if auth_res.get("action_link"):
-                resp_payload["verification_link"] = auth_res["action_link"]
             return jsonify(resp_payload), 201
 
         # Fallback for unconfigured development/testing environment only
@@ -5961,15 +6005,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "success": True,
             "message": f"Password recovery instructions sent to {email} if an account exists."
         }
-        if res.get("action_link"):
-            resp_data["recovery_link"] = res["action_link"]
-            try:
-                import requests as _raw_req
-                _ver_res = _raw_req.get(res["action_link"], allow_redirects=False, timeout=5)
-                if _ver_res.status_code in (301, 302, 303, 307, 308) and _ver_res.headers.get("Location"):
-                    resp_data["callback_url"] = _ver_res.headers["Location"]
-            except Exception as _res_err:
-                logger.warning("Could not pre-resolve recovery link: %s", _res_err)
         return jsonify(resp_data), 200
 
     @app.route("/api/auth/reset-password", methods=["POST"])
@@ -6235,19 +6270,20 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         )
 
         # Emergency AI Kill Switch Check (Fail fast before image analysis or reservations)
-        try:
-            with database.get_db_connection(db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT ai_paused FROM orgs WHERE id = ?;", (org_id,))
-                org_row = cursor.fetchone()
-                if org_row and org_row["ai_paused"]:
-                    return jsonify({
-                        "success": False,
-                        "error": "AI processing is currently paused by administrator kill switch.",
-                        "code": "AI_PAUSED"
-                    }), 403
-        except Exception as ai_pause_check_error:
-            logger.warning("Failed to check AI pause status for org %s: %s", org_id, ai_pause_check_error)
+        if not database.is_postgres_mode(db_path):
+            try:
+                with database.get_db_connection(db_path) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT ai_paused FROM orgs WHERE id = ?;", (org_id,))
+                    org_row = cursor.fetchone()
+                    if org_row and org_row["ai_paused"]:
+                        return jsonify({
+                            "success": False,
+                            "error": "AI processing is currently paused by administrator kill switch.",
+                            "code": "AI_PAUSED"
+                        }), 403
+            except Exception as ai_pause_check_error:
+                logger.warning("Failed to check AI pause status for org %s: %s", org_id, ai_pause_check_error)
 
         # Task 2: Server-side Quality Pre-flight Check
         from backend.services.quality_service import assess_image_quality
@@ -6710,9 +6746,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     def create_export_ticket():
         from flask import g
         import jwt as pyjwt
+        from services.auth_service import get_jwt_secret
         if getattr(g, "user_role", None) != "community_admin":
             return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
-        sec = os.environ.get("JWT_SECRET") or os.environ.get("SUPABASE_JWT_SECRET") or app.secret_key
+        sec = get_jwt_secret()
         now_ts = int(time.time())
         payload = {
             "purpose": "export_ticket",

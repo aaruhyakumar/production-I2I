@@ -219,6 +219,18 @@ export default function App() {
     }
   };
 
+  const isTrustedDownloadUrl = (rawUrl) => {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    const trimmed = rawUrl.trim();
+    if (__DEV__) {
+      return /^https?:\/\//i.test(trimmed);
+    }
+    return (
+      trimmed === 'https://ink2insights-production-1.onrender.com' ||
+      trimmed.startsWith('https://ink2insights-production-1.onrender.com/')
+    );
+  };
+
   const handleMessage = (event) => {
     try {
       const data = JSON.parse(event.nativeEvent.data);
@@ -228,7 +240,7 @@ export default function App() {
         setStatusBarHidden(false);
       } else if (data.type === 'START_NATIVE_SCAN') {
         handleNativeScan(data);
-      } else if (data.type === 'DOWNLOAD_FILE' && data.url && /^https?:\/\//i.test(data.url)) {
+      } else if (data.type === 'DOWNLOAD_FILE' && data.url && isTrustedDownloadUrl(data.url)) {
         Linking.openURL(data.url).catch((err) => {
           console.warn('File download openURL failed:', err);
           Alert.alert('Download Failed', 'Could not open the export link in your browser.');
@@ -364,7 +376,7 @@ export default function App() {
           allowFileAccess={__DEV__}
           allowFileAccessFromFileURLs={false}
           allowUniversalAccessFromFileURLs={false}
-          originWhitelist={__DEV__ ? ['*'] : ['https://ink2insights-production-1.onrender.com*', 'ink2insight://*']}
+          originWhitelist={__DEV__ ? ['*'] : ['https://ink2insights-production-1.onrender.com/*', 'ink2insight://*']}
           mixedContentMode={__DEV__ ? 'always' : 'never'}
           cacheEnabled={false}
           cacheMode="LOAD_NO_CACHE"
@@ -372,7 +384,7 @@ export default function App() {
           cameraPermissionExpires={Date.now() + 3600000}
           onOpenFileChooser={() => true}
           onFileDownload={({ nativeEvent }) => {
-            if (nativeEvent && nativeEvent.downloadUrl && /^https?:\/\//i.test(nativeEvent.downloadUrl)) {
+            if (nativeEvent && nativeEvent.downloadUrl && isTrustedDownloadUrl(nativeEvent.downloadUrl)) {
               Linking.openURL(nativeEvent.downloadUrl).catch((err) => {
                 console.warn('onFileDownload openURL failed:', err);
               });
@@ -382,12 +394,13 @@ export default function App() {
             if (__DEV__) return true;
             const u = (request && request.url) || '';
             return (
-              u.startsWith('https://ink2insights-production-1.onrender.com') ||
+              u === 'https://ink2insights-production-1.onrender.com' ||
+              u.startsWith('https://ink2insights-production-1.onrender.com/') ||
               u.startsWith('ink2insight://') ||
               u === 'about:blank'
             );
           }}
-          geolocationEnabled={true}
+          geolocationEnabled={false}
           setBuiltInZoomControls={false}
           setDisplayZoomControls={false}
           onLoadStart={() => {

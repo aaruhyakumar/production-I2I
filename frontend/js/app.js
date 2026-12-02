@@ -8178,11 +8178,25 @@ export async function downloadAnalyticsReport() {
     const qs = campId ? `?format=pdf&camp_id=${encodeURIComponent(campId)}` : '?format=pdf';
     const relUrl = `/api/analytics/export${qs}`;
     const filename = campId ? `Clinical_Analytics_${campId.slice(0, 8)}.pdf` : 'Clinical_Analytics_All_Camps.pdf';
-    const directUrl = `${relUrl}&token=${encodeURIComponent(token.trim())}`;
-    const absoluteDirectUrl = new URL(directUrl, window.location.origin).href;
     const isMobile = /Android|iPhone|iPad|iPod|webOS/i.test(navigator.userAgent);
 
     if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+      let ticketParam = '';
+      try {
+        const tRes = await fetch('/api/export/ticket', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token.trim()}` }
+        });
+        if (tRes.ok) {
+          const tData = await tRes.json();
+          if (tData && tData.ticket) ticketParam = `&ticket=${encodeURIComponent(tData.ticket)}`;
+        }
+      } catch {}
+      if (!ticketParam) {
+        toast('Could not authorize mobile export ticket. Please try again.', true);
+        return;
+      }
+      const absoluteDirectUrl = new URL(`${relUrl}${ticketParam}`, window.location.origin).href;
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'DOWNLOAD_FILE',
         url: absoluteDirectUrl,
@@ -8190,8 +8204,23 @@ export async function downloadAnalyticsReport() {
       }));
       toast('Downloading Clinical Analytics PDF…');
     } else if (isMobile) {
+      let ticketParam = '';
+      try {
+        const tRes = await fetch('/api/export/ticket', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token.trim()}` }
+        });
+        if (tRes.ok) {
+          const tData = await tRes.json();
+          if (tData && tData.ticket) ticketParam = `&ticket=${encodeURIComponent(tData.ticket)}`;
+        }
+      } catch {}
+      if (!ticketParam) {
+        toast('Could not authorize mobile export ticket. Please try again.', true);
+        return;
+      }
       const a = document.createElement('a');
-      a.href = directUrl;
+      a.href = `${relUrl}${ticketParam}`;
       a.setAttribute('download', filename);
       a.target = '_blank';
       document.body.appendChild(a);

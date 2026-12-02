@@ -1346,7 +1346,7 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
         "sys_other_systems": _extract_top(system_examination.get("sys_other_systems")) or _extract_top(system_examination.get("others")),
         "dental_status": _extract_top(dental.get("normal")),
         "dental_abnormality": _extract_top(dental.get("abnormality")),
-        "bmi": _extract_top(health_assessment.get("bmi")) or flags_meta["calculated_bmi"],
+        "bmi": (lambda _b: float(_b) if _b is not None and re.fullmatch(r"\d+(?:\.\d+)?", str(_b).strip()) else _b)(_extract_top(health_assessment.get("bmi")) or flags_meta["calculated_bmi"]),
         "bmi_classification": flags_meta.get("bmi_classification", {}),
         "bp_classification": flags_meta.get("bp_classification", {}),
         # Paediatric screening (IAP percentiles, ATR)

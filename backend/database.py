@@ -4446,9 +4446,17 @@ def delete_file_by_id(file_id: str, db_path: str = DEFAULT_DB_PATH, private_dir:
         return cursor.rowcount > 0
 
 
+def _get_signed_file_secret() -> str:
+    try:
+        from backend.services.auth_service import get_jwt_secret
+    except ImportError:
+        from services.auth_service import get_jwt_secret
+    return get_jwt_secret()
+
+
 def generate_signed_file_token(file_id: str, org_id: str, expires_in_seconds: int = 300) -> str:
     """Generate short-lived HMAC signed token for embedding in HTML image tags."""
-    secret = os.getenv("JWT_SECRET") or os.getenv("SUPABASE_JWT_SECRET") or "default_signed_file_secret"
+    secret = _get_signed_file_secret()
     exp = int((datetime.now(timezone.utc) + timedelta(seconds=expires_in_seconds)).timestamp())
     msg = f"{file_id}:{org_id}:{exp}"
     sig = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -4459,7 +4467,7 @@ def generate_signed_file_token(file_id: str, org_id: str, expires_in_seconds: in
 def verify_signed_file_token(token: str, file_id: str) -> Tuple[bool, Optional[str]]:
     """Verify short-lived signed token, returning (is_valid, org_id_or_error_tag)."""
     try:
-        secret = os.getenv("JWT_SECRET") or os.getenv("SUPABASE_JWT_SECRET") or "default_signed_file_secret"
+        secret = _get_signed_file_secret()
         pad = len(token) % 4
         padded_token = token + ("=" * (4 - pad) if pad else "")
         raw = base64.urlsafe_b64decode(padded_token.encode("utf-8")).decode("utf-8")
