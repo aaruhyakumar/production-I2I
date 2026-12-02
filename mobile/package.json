@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "android": "react-native run-android",
-    "start": "react-native start"
+    "start": "react-native start",
+    "postinstall": "node scripts/patch-document-scanner.js"
   },
   "dependencies": {
     "react": "19.3.0",

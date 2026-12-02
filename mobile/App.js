@@ -12,7 +12,8 @@ import {
   Alert,
   BackHandler,
   PermissionsAndroid,
-  Linking
+  Linking,
+  AppState
 } from 'react-native';
 import { WebView } from 'react-native-webview';
 import DocumentScanner, { ResponseType } from 'react-native-document-scanner-plugin';
@@ -35,6 +36,7 @@ export default function App() {
   const backTimeoutRef = useRef(null);
   const backRequestIdRef = useRef(0);
   const activeBackIdRef = useRef(null);
+  const isScanningRef = useRef(false);
 
   const showExitConfirmation = () => {
     Alert.alert(
@@ -172,7 +174,36 @@ export default function App() {
     return true;
   };
 
+  const waitForActiveAppState = (timeoutMs = 1500) => {
+    if (AppState.currentState === 'active') {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (sub && typeof sub.remove === 'function') {
+          sub.remove();
+        }
+        resolve();
+      };
+      const sub = AppState.addEventListener('change', (nextState) => {
+        if (nextState === 'active') {
+          finish();
+        }
+      });
+      timer = setTimeout(finish, timeoutMs);
+    });
+  };
+
   const handleNativeScan = async (data) => {
+    if (isScanningRef.current) {
+      return;
+    }
+    isScanningRef.current = true;
     try {
       const hasPermission = await requestCameraPermission();
       if (!hasPermission) {
@@ -188,8 +219,9 @@ export default function App() {
       const maxDocs = (data && typeof data.maxNumDocuments === 'number') ? data.maxNumDocuments : 2;
       const targetPageIndex = (data && data.targetPageIndex !== undefined) ? data.targetPageIndex : null;
 
-      // Allow Android Activity to resume cleanly after camera permission dialog
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      // Ensure Android Activity has resumed cleanly (e.g. after camera permission dialog)
+      await waitForActiveAppState();
+      await new Promise((resolve) => setTimeout(resolve, 150));
 
       const scanOpts = {
         maxNumDocuments: maxDocs,
@@ -197,15 +229,22 @@ export default function App() {
         responseType: ResponseType.Base64,
       };
 
+      const retryDelays = [250, 400, 600];
       let scanResult;
-      try {
-        scanResult = await DocumentScanner.scanDocument(scanOpts);
-      } catch (firstErr) {
-        if (String(firstErr?.message || firstErr).includes('NullPointerException')) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
+      for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+        try {
           scanResult = await DocumentScanner.scanDocument(scanOpts);
-        } else {
-          throw firstErr;
+          break;
+        } catch (err) {
+          const errStr = String(err?.message || err);
+          const isActivityTransitionError =
+            errStr.includes('NullPointerException') || errStr.includes('NO_ACTIVITY');
+          if (isActivityTransitionError && attempt < retryDelays.length) {
+            await waitForActiveAppState();
+            await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+            continue;
+          }
+          throw err;
         }
       }
 
@@ -233,6 +272,8 @@ export default function App() {
         error: err.message || 'Document scanning failed',
         targetPageIndex: (data && data.targetPageIndex !== undefined) ? data.targetPageIndex : null
       });
+    } finally {
+      isScanningRef.current = false;
     }
   };
 
