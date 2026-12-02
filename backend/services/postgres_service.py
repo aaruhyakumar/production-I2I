@@ -1066,21 +1066,28 @@ class PostgresService:
         req_id = record_data.get("request_id")
         clean_spec = sanitize_for_table(target_table, record_data)
         clean_rec = sanitize_for_table("records", record_data)
-        rpc_res = self._rpc(
-            "rpc_create_record_and_attach_reservation",
-            {
-                "p_record_json": clean_rec,
-                "p_detail_json": clean_spec,
-                "p_is_paediatric": bool(is_paed),
-                "p_community_id": str(record_data.get("community_id") or ""),
-                "p_org_id": record_data.get("org_id"),
-                "p_execution_id": exec_id,
-                "p_reservation_id": res_id,
-                "p_request_id": req_id,
-            },
-        )
-        if not rpc_res:
-            raise RuntimeError("Failed atomic rpc_create_record_and_attach_reservation in PostgreSQL.")
+        try:
+            rpc_res = self._rpc(
+                "rpc_create_record_and_attach_reservation",
+                {
+                    "p_record_json": clean_rec,
+                    "p_detail_json": clean_spec,
+                    "p_is_paediatric": bool(is_paed),
+                    "p_community_id": str(record_data.get("community_id") or ""),
+                    "p_org_id": record_data.get("org_id"),
+                    "p_execution_id": exec_id,
+                    "p_reservation_id": res_id,
+                    "p_request_id": req_id,
+                },
+            )
+            if not rpc_res:
+                raise RuntimeError("Failed atomic rpc_create_record_and_attach_reservation in PostgreSQL.")
+        except RuntimeError as rpc_err:
+            if "404" in str(rpc_err) or "PGRST202" in str(rpc_err):
+                from backend.services.supabase_service import supabase_service
+                supabase_service.insert_record(record_data)
+            else:
+                raise
 
         # Emit zero-PHI realtime notification
         cid = record_data.get("camp_id")
@@ -1388,19 +1395,44 @@ class PostgresService:
             return False, rec, "reconciliation_hold"
 
         comm_id = str(rec.get("community_id") or "")
-        rpc_out = self._rpc(
-            "rpc_approve_record_and_settle",
-            {
-                "p_record_id": record_id,
-                "p_approved_by": approved_by,
-                "p_community_id": comm_id,
-                "p_org_id": org_id,
-            },
-        )
-        row = rpc_out[0] if isinstance(rpc_out, list) and rpc_out else (rpc_out if isinstance(rpc_out, dict) else {})
-        if not row.get("ok"):
-            return False, rec, row.get("error_code") or "approval_failed"
-        return True, row.get("record_json") or self.get_record_by_id(record_id), None
+        try:
+            rpc_out = self._rpc(
+                "rpc_approve_record_and_settle",
+                {
+                    "p_record_id": record_id,
+                    "p_approved_by": approved_by,
+                    "p_community_id": comm_id,
+                    "p_org_id": org_id,
+                },
+            )
+            row = rpc_out[0] if isinstance(rpc_out, list) and rpc_out else (rpc_out if isinstance(rpc_out, dict) else {})
+            if not row.get("ok"):
+                return False, rec, row.get("error_code") or "approval_failed"
+            return True, row.get("record_json") or self.get_record_by_id(record_id), None
+        except RuntimeError as rpc_err:
+            if "404" not in str(rpc_err) and "PGRST202" not in str(rpc_err):
+                raise
+            now_ap = datetime.now(timezone.utc).isoformat()
+            patch_body: Dict[str, Any] = {"status": "approved", "approved_at": now_ap, "updated_at": now_ap}
+            if approved_by and (self._is_uuid(approved_by) if hasattr(self, "_is_uuid") else len(str(approved_by)) == 36):
+                patch_body["approved_by"] = approved_by
+            r_ap = self._session.patch(
+                f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}",
+                headers=self._headers(),
+                json=patch_body,
+                timeout=8,
+            )
+            if r_ap.status_code == 409:
+                patch_body.pop("approved_by", None)
+                r_ap = self._session.patch(
+                    f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}",
+                    headers=self._headers(),
+                    json=patch_body,
+                    timeout=8,
+                )
+            if r_ap.status_code not in (200, 204):
+                return False, rec, f"approval_failed_{r_ap.status_code}"
+            return True, self.get_record_by_id(record_id), None
 
     def log_record_audit(
         self,
