@@ -86,7 +86,12 @@ async function request(path, options = {}) {
     return data;
   } catch (err) {
     if (err.message && err.message.includes('Failed to fetch')) {
-      throw new Error('Could not connect to Doc Scanner server. Please ensure the backend is running on port 5001.');
+      const isLocal = !window.location.origin || !window.location.origin.startsWith('http') || /localhost|127\.0\.0\.1/.test(window.location.origin);
+      throw new Error(
+        isLocal
+          ? 'Could not connect to Doc Scanner server. Please ensure the backend is running on port 5000/5001.'
+          : 'Connection lost or server timed out. Please check your internet connection and try again.'
+      );
     }
     throw err;
   }
@@ -521,7 +526,7 @@ export const api = {
     const extractHeaders = qualityBypassed ? { 'X-Quality-Bypassed': '1' } : {};
     if (requestId) extractHeaders['X-Request-ID'] = requestId;
 
-    const initialRes = await request('/api/extract', {
+    const initialRes = await request('/api/extract?async=1', {
       method: 'POST',
       body: formData,
       headers: extractHeaders
@@ -529,9 +534,23 @@ export const api = {
 
     if (initialRes && initialRes.async && initialRes.job_id) {
       const deadline = Date.now() + 120000;
+      let transientPollErrors = 0;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 1200));
-        const job = await request(`/api/extract/jobs/${encodeURIComponent(initialRes.job_id)}`);
+        let job;
+        try {
+          job = await request(`/api/extract/jobs/${encodeURIComponent(initialRes.job_id)}`);
+          transientPollErrors = 0;
+        } catch (pollErr) {
+          if (pollErr && pollErr.status === 404) {
+            throw pollErr;
+          }
+          transientPollErrors += 1;
+          if (transientPollErrors >= 3) {
+            throw pollErr;
+          }
+          continue;
+        }
         if (job && job.status === 'completed' && job.result) {
           return job.result;
         }
