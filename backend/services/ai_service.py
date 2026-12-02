@@ -1028,7 +1028,8 @@ def validate_and_sanitize_extraction(raw_payload: Any) -> Dict[str, Any]:
             exam_ref = exam_ref.get("value")
         calc_age = _calculate_age_from_dob(personal_information["dob"]["value"], exam_ref)
         if calc_age is not None:
-            personal_information["age"] = _format_meta_field([str(calc_age), 0.95], 1)
+            age = str(calc_age)
+            personal_information["age"] = _format_meta_field([age, 0.95], 1)
 
     def _fval(*keys: str) -> Optional[List[Any]]:
         for k in keys:

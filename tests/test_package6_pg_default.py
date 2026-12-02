@@ -55,3 +55,39 @@ def test_pg_mode_disables_legacy_sqlite_to_supabase_sync(monkeypatch):
         mock_lk.assert_not_called()
         mock_un.assert_not_called()
         mock_sy.assert_not_called()
+
+
+def test_postgres_get_record_hydrates_stringified_json_fields():
+    """Ensure records returned from PostgreSQL parse stringified structured_record/arrays into objects."""
+    import json
+    from unittest.mock import MagicMock
+    from backend.services.postgres_service import PostgresService
+
+    svc = PostgresService(url="https://example.supabase.co", key="test_key")
+    mock_empty = MagicMock()
+    mock_empty.status_code = 200
+    mock_empty.json.return_value = []
+
+    sr_payload = {
+        "personal_information": {"full_name": {"value": "ADITI JAIN"}, "age": {"value": "4"}},
+        "medical_history": {"known_allergies": {"value": "No"}},
+        "family_history": {"family_adults_count": {"value": "4"}},
+    }
+    mock_rec = MagicMock()
+    mock_rec.status_code = 200
+    mock_rec.json.return_value = [{
+        "id": "rec_str_1",
+        "person_name": "ADITI JAIN",
+        "structured_record": json.dumps(sr_payload),
+        "original_ai_extraction": json.dumps(json.dumps(sr_payload)),
+        "missing_fields": json.dumps(["blood_pressure"]),
+        "uncertain_fields": json.dumps(["admission_id"]),
+    }]
+
+    svc._session.get = MagicMock(side_effect=[mock_empty, mock_empty, mock_rec])
+    rec = svc.get_record_by_id("rec_str_1")
+    assert isinstance(rec["structured_record"], dict)
+    assert rec["structured_record"]["medical_history"]["known_allergies"]["value"] == "No"
+    assert isinstance(rec["original_ai_extraction"], dict)
+    assert rec["missing_fields"] == ["blood_pressure"]
+    assert rec["uncertain_fields"] == ["admission_id"]

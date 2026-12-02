@@ -3671,7 +3671,7 @@ export async function saveAndExtract() {
       form_family: 'paediatric',
       target_group: 'paediatric',
       is_paediatric: 1,
-      age: ext.age || '',
+      age: ext.age || ext.personal_information?.age?.value || '',
       gender: (ext.gender && ext.gender.toLowerCase().startsWith('f')) ? 'Female' : ((ext.gender && ext.gender.toLowerCase().startsWith('m')) ? 'Male' : (ext.gender || '')),
       dob: ext.dob || '',
       blood_group: ext.blood_group || '',
@@ -3951,15 +3951,28 @@ export async function renderDynamicTemplateReview(record) {
       `).join('');
     }
 
+    const parseJsonObj = (val, fallback = {}) => {
+      let cur = val;
+      for (let i = 0; i < 2; i++) {
+        if (typeof cur === 'string') {
+          try { cur = JSON.parse(cur); } catch (_) { return fallback; }
+        } else {
+          break;
+        }
+      }
+      return (cur && typeof cur === 'object') ? cur : fallback;
+    };
+
     // Value helper
     const getDynVal = (key) => {
-      if (record.attributes && record.attributes[key] !== undefined && record.attributes[key] !== null) {
-        return record.attributes[key];
+      const attrs = parseJsonObj(record.attributes, null);
+      if (attrs && attrs[key] !== undefined && attrs[key] !== null) {
+        return attrs[key];
       }
       if (record[key] !== undefined && record[key] !== null) {
         return record[key];
       }
-      const sr = record.structured_record || {};
+      const sr = parseJsonObj(record.structured_record, {});
       for (const grp of Object.values(sr)) {
         if (grp && typeof grp === 'object' && grp[key] !== undefined) {
           const v = grp[key];
@@ -4100,10 +4113,24 @@ export function renderStaticReview(record) {
     if (s) s.style.display = '';
   });
 
-  // Populate Fields from structured_record
-  const sr = (record.structured_record && Object.keys(record.structured_record).length > 0)
-    ? record.structured_record
-    : (record.original_ai_extraction || {});
+  const parseJsonObj = (val, fallback = {}) => {
+    let cur = val;
+    for (let i = 0; i < 2; i++) {
+      if (typeof cur === 'string') {
+        try { cur = JSON.parse(cur); } catch (_) { return fallback; }
+      } else {
+        break;
+      }
+    }
+    return (cur && typeof cur === 'object') ? cur : fallback;
+  };
+
+  // Populate Fields from structured_record (hydrate stringified JSON if returned raw)
+  const parsedSr = parseJsonObj(record.structured_record, {});
+  const parsedOrig = parseJsonObj(record.original_ai_extraction, {});
+  const sr = (parsedSr && Object.keys(parsedSr).length > 0)
+    ? parsedSr
+    : parsedOrig;
   const p_info = sr.personal_information || {};
   const m_hist = sr.medical_history || {};
   const f_hist = sr.family_history || {};
@@ -4374,7 +4401,8 @@ export function renderStaticReview(record) {
   if ($('rev-doctor-notes')) $('rev-doctor-notes').value = record.reviewer_notes || '';
 
   // Uncertain fields badges
-  const uncertain = record.uncertain_fields || [];
+  const rawUncertain = parseJsonObj(record.uncertain_fields, []);
+  const uncertain = Array.isArray(rawUncertain) ? rawUncertain : [];
   if ($('badge-name')) $('badge-name').style.display = uncertain.includes('person_name') ? 'inline-flex' : 'none';
   if ($('badge-bp')) $('badge-bp').style.display = uncertain.includes('blood_pressure') ? 'inline-flex' : 'none';
   if ($('badge-allergies')) $('badge-allergies').style.display = uncertain.includes('known_allergies') ? 'inline-flex' : 'none';

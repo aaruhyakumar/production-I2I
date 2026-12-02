@@ -149,6 +149,49 @@ def sanitize_for_table(table_name: str, payload: Dict[str, Any]) -> Dict[str, An
         sanitized[k] = v
     return sanitized
 
+
+def _hydrate_record(rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Parse JSON-serialized text columns (e.g. from legacy records table) into dicts/lists."""
+    if not isinstance(rec, dict):
+        return rec
+    out = dict(rec)
+    json_defaults: Dict[str, Any] = {
+        "missing_fields": [],
+        "uncertain_fields": [],
+        "paediatric_alerts": [],
+        "edit_history": [],
+        "structured_record": {},
+        "original_ai_extraction": {},
+        "confidence_scores": {},
+    }
+    for key, default in json_defaults.items():
+        val = out.get(key)
+        if val is None:
+            continue
+        # Handle single- or double-encoded JSON strings
+        for _ in range(2):
+            if isinstance(val, str):
+                stripped = val.strip()
+                if not stripped:
+                    val = list(default) if isinstance(default, list) else dict(default)
+                    break
+                try:
+                    val = json.loads(stripped)
+                except Exception:
+                    val = list(default) if isinstance(default, list) else dict(default)
+                    break
+            else:
+                break
+        if isinstance(default, dict) and not isinstance(val, dict):
+            val = dict(default)
+        elif isinstance(default, list) and not isinstance(val, list):
+            val = list(default)
+        out[key] = val
+    sr = out.get("structured_record")
+    if isinstance(sr, dict) and isinstance(sr.get("paediatric_screening"), dict) and not out.get("paediatric_screening"):
+        out["paediatric_screening"] = sr["paediatric_screening"]
+    return out
+
 class PostgresService:
     def __init__(self, url: Optional[str] = None, key: Optional[str] = None, db_url: Optional[str] = None):
         self.backend_mode = os.getenv("DATABASE_BACKEND", "sqlite").strip().lower()
@@ -1118,7 +1161,7 @@ class PostgresService:
             rec = r_p.json()[0]
             rec["is_paediatric"] = True
             rec["target_group"] = "paediatric"
-            return rec
+            return _hydrate_record(rec)
 
         # Check adult_records
         r_a = self._session.get(
@@ -1130,7 +1173,7 @@ class PostgresService:
             rec = r_a.json()[0]
             rec["is_paediatric"] = False
             rec["target_group"] = "adult"
-            return rec
+            return _hydrate_record(rec)
 
         # Fallback to records table
         r_r = self._session.get(
@@ -1139,7 +1182,7 @@ class PostgresService:
             timeout=5
         )
         if r_r.status_code == 200 and r_r.json():
-            return r_r.json()[0]
+            return _hydrate_record(r_r.json()[0])
 
         return None
 
@@ -1153,7 +1196,7 @@ class PostgresService:
             rec = r.json()[0]
             rec["is_paediatric"] = True
             rec["target_group"] = "paediatric"
-            return rec
+            return _hydrate_record(rec)
         return None
 
     def get_adult_record_by_id(self, record_id: str) -> Optional[Dict[str, Any]]:
@@ -1166,7 +1209,7 @@ class PostgresService:
             rec = r.json()[0]
             rec["is_paediatric"] = False
             rec["target_group"] = "adult"
-            return rec
+            return _hydrate_record(rec)
         return None
 
     def list_records(
@@ -1224,7 +1267,7 @@ class PostgresService:
             camp_obj = row.pop("camps", None)
             if isinstance(camp_obj, dict) and camp_obj.get("name"):
                 row["camp_name"] = camp_obj["name"]
-            formatted.append(row)
+            formatted.append(_hydrate_record(row))
 
         if page is not None and page > 0:
             total_count = len(formatted)
@@ -1254,7 +1297,7 @@ class PostgresService:
             url += f"&community_id=eq.{community_id}"
         r = self._session.get(url, headers=self._headers(), timeout=5)
         if r.status_code == 200:
-            return r.json()
+            return [_hydrate_record(row) for row in r.json()]
         return []
 
     def list_adult_records(self, camp_id: Optional[str] = None, community_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1265,7 +1308,7 @@ class PostgresService:
             url += f"&community_id=eq.{community_id}"
         r = self._session.get(url, headers=self._headers(), timeout=5)
         if r.status_code == 200:
-            return r.json()
+            return [_hydrate_record(row) for row in r.json()]
         return []
 
     def update_record(self, record_id: str, update_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
