@@ -127,9 +127,65 @@ BOOLEAN_FIELDS = {
     "quality_warning_bypassed", "quality_bypassed", "is_paediatric", "is_active", "consent_given"
 }
 
+INT_RECORD_FIELDS = {"age", "pulse", "no_of_children", "version"}
+NUMERIC_RECORD_FIELDS = {
+    "height", "weight", "bmi", "bmi_centile", "bp_percentile",
+    "spinal_caliper_atr", "head_circumference", "muac", "rbs", "waist_circumference"
+}
+DATE_RECORD_FIELDS = {"dob"}
+DOCTOR_FK_FIELDS = {"reviewed_by", "approved_by", "scanned_by"}
+
+
+def _coerce_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(round(val))
+    s = str(val).strip()
+    if not s:
+        return None
+    m = re.search(r"-?\d+", s)
+    return int(m.group(0)) if m else None
+
+
+def _coerce_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    return float(m.group(0)) if m else None
+
+
+def _coerce_iso_date(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _is_valid_uuid_str(val: Any) -> bool:
+    if not val:
+        return False
+    return bool(re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(val).strip()))
+
+
 def sanitize_for_table(table_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize and format fields for the target PostgreSQL table."""
     valid_cols = TABLE_COLUMNS.get(table_name, set())
+    is_record_table = table_name in ("records", "paediatric_records", "adult_records")
     sanitized: Dict[str, Any] = {}
     for k, v in payload.items():
         if valid_cols and k not in valid_cols:
@@ -146,6 +202,19 @@ def sanitize_for_table(table_name: str, payload: Dict[str, Any]) -> Dict[str, An
                 v = json.loads(v)
             except Exception:
                 pass
+        elif is_record_table and k in INT_RECORD_FIELDS:
+            v = _coerce_int(v)
+        elif is_record_table and k in NUMERIC_RECORD_FIELDS:
+            v = _coerce_float(v)
+        elif is_record_table and k in DATE_RECORD_FIELDS:
+            v = _coerce_iso_date(v)
+        elif is_record_table and k in DOCTOR_FK_FIELDS:
+            s_fk = str(v).strip() if v is not None else ""
+            if not s_fk or not (_is_valid_uuid_str(s_fk) or s_fk.startswith("wrk_")):
+                continue
+            v = s_fk
+        elif is_record_table and k in ("community_id", "camp_id", "student_id", "screening_event_id") and v == "":
+            v = None
         sanitized[k] = v
     return sanitized
 
@@ -1323,27 +1392,35 @@ class PostgresService:
         clean_spec = sanitize_for_table(target_table, payload_in)
 
         # Update specialized table
-        if clean_spec:
-            r_spec = self._session.patch(
-                f"{self.supabase_url}/rest/v1/{target_table}?id=eq.{record_id}",
+        def _patch_table(tbl: str, body: Dict[str, Any]) -> None:
+            patch_data = dict(body)
+            r_patch = self._session.patch(
+                f"{self.supabase_url}/rest/v1/{tbl}?id=eq.{record_id}",
                 headers=self._headers(),
-                json=clean_spec,
-                timeout=5
+                json=patch_data,
+                timeout=8
             )
-            if r_spec.status_code not in (200, 201, 204):
-                raise RuntimeError(f"Failed updating {target_table} in PostgreSQL ({r_spec.status_code}): {r_spec.text}")
+            if r_patch.status_code == 409 and "_fkey" in (r_patch.text or ""):
+                err_txt = r_patch.text or ""
+                for fk_col in ("reviewed_by", "approved_by", "scanned_by"):
+                    if fk_col in err_txt:
+                        patch_data.pop(fk_col, None)
+                r_patch = self._session.patch(
+                    f"{self.supabase_url}/rest/v1/{tbl}?id=eq.{record_id}",
+                    headers=self._headers(),
+                    json=patch_data,
+                    timeout=8
+                )
+            if r_patch.status_code not in (200, 201, 204):
+                raise RuntimeError(f"Failed updating {tbl} in PostgreSQL ({r_patch.status_code}): {r_patch.text}")
+
+        if clean_spec:
+            _patch_table(target_table, clean_spec)
 
         # Update records table
         clean_rec = sanitize_for_table("records", payload_in)
         if clean_rec:
-            r_rec = self._session.patch(
-                f"{self.supabase_url}/rest/v1/records?id=eq.{record_id}",
-                headers=self._headers(),
-                json=clean_rec,
-                timeout=5
-            )
-            if r_rec.status_code not in (200, 201, 204):
-                raise RuntimeError(f"Failed updating records table in PostgreSQL ({r_rec.status_code}): {r_rec.text}")
+            _patch_table("records", clean_rec)
 
         # Emit zero-PHI realtime notification
         cid = existing.get("camp_id")

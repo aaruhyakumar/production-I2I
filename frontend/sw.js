@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261202_v76_hydrate_structured_record';
+const CACHE_VERSION = 'ink2i-v20261202_v77_approve_postgres_fix';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

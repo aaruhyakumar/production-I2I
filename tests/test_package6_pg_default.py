@@ -91,3 +91,47 @@ def test_postgres_get_record_hydrates_stringified_json_fields():
     assert isinstance(rec["original_ai_extraction"], dict)
     assert rec["missing_fields"] == ["blood_pressure"]
     assert rec["uncertain_fields"] == ["admission_id"]
+
+
+def test_postgres_sanitize_and_update_record_coerces_units_dates_and_fk():
+    """Ensure update_record coerces unit strings/blanks/DD-MM-YYYY dates and strips non-UUID FK values."""
+    from unittest.mock import MagicMock
+    from backend.services.postgres_service import PostgresService, sanitize_for_table
+
+    clean = sanitize_for_table("paediatric_records", {
+        "person_name": "ADITI JAIN",
+        "age": "",
+        "height": "109 cm",
+        "weight": "15.9 kg",
+        "bmi": "13.4",
+        "pulse": "",
+        "spinal_caliper_atr": "10°",
+        "dob": "05/06/2021",
+        "reviewed_by": "Ink2Insights",
+        "approved_by": "11111111-1111-1111-1111-111111111111",
+    })
+    assert clean["age"] is None
+    assert clean["height"] == 109.0
+    assert clean["weight"] == 15.9
+    assert clean["bmi"] == 13.4
+    assert clean["pulse"] is None
+    assert clean["spinal_caliper_atr"] == 10.0
+    assert clean["dob"] == "2021-06-05"
+    assert "reviewed_by" not in clean
+    assert clean["approved_by"] == "11111111-1111-1111-1111-111111111111"
+
+    svc = PostgresService(url="https://example.supabase.co", key="test_key")
+    svc.get_record_by_id = MagicMock(return_value={"id": "rec_u1", "is_paediatric": True, "camp_id": "c1", "community_id": "comm1"})
+    svc.emit_camp_live_event = MagicMock()
+    fk_409 = MagicMock(status_code=409, text='{"message":"violates foreign key constraint records_reviewed_by_fkey"}')
+    ok_204 = MagicMock(status_code=204, text="")
+    svc._session.patch = MagicMock(side_effect=[ok_204, fk_409, ok_204])
+
+    updated = svc.update_record("rec_u1", {
+        "person_name": "ADITI JAIN",
+        "height": "109 cm",
+        "weight": "15.9 kg",
+        "reviewed_by": "22222222-2222-2222-2222-222222222222",
+    })
+    assert updated is not None
+    assert svc._session.patch.call_count == 3

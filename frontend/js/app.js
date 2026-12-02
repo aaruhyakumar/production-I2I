@@ -6121,6 +6121,8 @@ export async function approveAndSaveRecord() {
       referral_details: $('rev-referral')?.value.trim() || state.activeRecord.referral_details,
       reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Verified and approved.',
       structured_record: fullStructured,
+      uncertain_fields: [],
+      unresolved_flags: [],
       consent_given: consentChecked ? 1 : 0
     };
 
