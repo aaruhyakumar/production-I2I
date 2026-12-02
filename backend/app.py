@@ -4929,14 +4929,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             except Exception as sql_wrk_err:
                 logger.debug("SQLite worker doctor mirror skipped in auth_worker_join: %s", sql_wrk_err)
 
-        database.join_camp_by_code(
-            code=code,
-            doctor_id=worker_id,
-            user_role="worker",
-            user_community_id=None,
-            is_verified=True,
-            db_path=db_path
-        )
         if is_supabase_enabled():
             try:
                 supabase_service.upsert_camp_member(
@@ -4948,6 +4940,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 )
             except Exception as cm_err:
                 logger.debug("Supabase camp_member upsert notice: %s", cm_err)
+
+        database.join_camp_by_code(
+            code=code,
+            doctor_id=worker_id,
+            user_role="worker",
+            user_community_id=None,
+            is_verified=True,
+            db_path=db_path
+        )
 
         from backend.services.auth_service import create_access_token
         token = create_access_token(

@@ -839,6 +839,29 @@ class PostgresService:
                 "community_id": camp_comm
             }
 
+        # Ensure worker/user exists in public.doctors to satisfy camp_members_user_id_fkey
+        try:
+            now_d = datetime.now(timezone.utc).isoformat()
+            doc_payload = sanitize_for_table("doctors", {
+                "id": user_id,
+                "email": f"{user_id}@worker.camp" if str(user_id).startswith("wrk_") else f"{user_id}@clinic.camp",
+                "full_name": "Field Worker",
+                "specialization": "Field Worker",
+                "community_id": camp_comm,
+                "community_role": "worker",
+                "is_active": True,
+                "created_at": now_d,
+                "updated_at": now_d,
+            })
+            self._session.post(
+                f"{self.supabase_url}/rest/v1/doctors",
+                headers={**self._headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                json=doc_payload,
+                timeout=5,
+            )
+        except Exception as doc_err:
+            logger.debug("Postgres worker doctor upsert notice: %s", doc_err)
+
         mid = f"cm_{os.urandom(8).hex()}"
         payload = sanitize_for_table("camp_members", {
             "id": mid,
