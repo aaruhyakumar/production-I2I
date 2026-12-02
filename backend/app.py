@@ -304,6 +304,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             # Public authentication lifecycle endpoints
             "/api/auth/login",
             "/api/auth/worker-join",
+            "/api/auth/worker-login",
             "/api/auth/signup",
             "/api/auth/refresh",
             "/api/auth/logout",
@@ -4890,6 +4891,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         data = request.get_json(silent=True) or {}
         code = (data.get("camp_code") or data.get("code") or "").strip().upper()
         worker_name = (data.get("worker_name") or data.get("name") or "Field Worker").strip() or "Field Worker"
+        raw_pass = (data.get("password") or "").strip()
+        if raw_pass and len(raw_pass) < 4:
+            return jsonify({"error": "Password must be at least 4 characters.", "code": "WEAK_PASSWORD"}), 400
         if not code:
             return jsonify({"error": "Please enter a Camp Join Code (e.g. CAMP-XXXXXX).", "code": "MISSING_CAMP_CODE"}), 400
 
@@ -4950,7 +4954,51 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             db_path=db_path
         )
 
-        from backend.services.auth_service import create_access_token
+        from backend.services.auth_service import create_access_token, hash_pin, verify_pin, check_account_locked, record_login_attempt
+        pin_hash_val, pin_salt_val = (hash_pin(raw_pass) if raw_pass else (None, None))
+        has_password = bool(pin_hash_val)
+        if pin_hash_val:
+            if is_supabase_enabled():
+                try:
+                    supabase_service._session.patch(
+                        f"{supabase_service.url}/rest/v1/doctors?id=eq.{worker_id}",
+                        headers=supabase_service._headers(),
+                        json={"pin_hash": pin_hash_val, "pin_salt": pin_salt_val, "updated_at": now},
+                        timeout=5,
+                    )
+                except Exception as pw_err:
+                    logger.debug("Supabase worker password save notice: %s", pw_err)
+            if not database.is_postgres_mode(db_path):
+                try:
+                    with database.get_db_connection(db_path) as conn:
+                        conn.execute(
+                            "UPDATE doctors SET pin_hash = ?, pin_salt = ?, updated_at = ? WHERE id = ?;",
+                            (pin_hash_val, pin_salt_val, now, worker_id),
+                        )
+                        conn.commit()
+                except Exception:
+                    pass
+        else:
+            if is_supabase_enabled():
+                try:
+                    r_pw = supabase_service._session.get(
+                        f"{supabase_service.url}/rest/v1/doctors?id=eq.{worker_id}&select=pin_hash&limit=1",
+                        headers=supabase_service._headers(),
+                        timeout=5,
+                    )
+                    if r_pw.status_code == 200 and r_pw.json():
+                        has_password = bool(r_pw.json()[0].get("pin_hash"))
+                except Exception:
+                    pass
+            if not has_password and not database.is_postgres_mode(db_path):
+                try:
+                    with database.get_db_connection(db_path) as conn:
+                        row_pw = conn.execute("SELECT pin_hash FROM doctors WHERE id = ? LIMIT 1;", (worker_id,)).fetchone()
+                        if row_pw and row_pw[0]:
+                            has_password = True
+                except Exception:
+                    pass
+
         token = create_access_token(
             user_id=worker_id,
             role="worker",
@@ -4971,22 +5019,178 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "token": token,
             "access_token": token,
             "token_type": "bearer",
+            "has_password": has_password,
             "user": {
                 "id": worker_id,
                 "email": worker_email,
                 "full_name": worker_name,
                 "role": "worker",
-                "account_type": "user"
+                "account_type": "user",
+                "has_password": has_password
             },
             "doctor": {
                 "id": worker_id,
                 "full_name": worker_name,
                 "community_id": camp_comm,
-                "community_role": "worker"
+                "community_role": "worker",
+                "has_password": has_password
             },
             "camp": camp,
             "community": comm,
             "assigned_camps": assigned_camps
+        }), 200
+
+    @app.route("/api/auth/worker-set-password", methods=["POST"])
+    def auth_worker_set_password():
+        """Allow a signed-in Field Worker to create or update their login password."""
+        from flask import g
+        from backend.services.auth_service import hash_pin
+        user_id = getattr(g, "user_id", None)
+        user_role = getattr(g, "user_role", None)
+        if not user_id or user_role != "worker":
+            return jsonify({"error": "Field Worker authentication required.", "code": "WORKER_REQUIRED"}), 403
+        data = request.get_json(silent=True) or {}
+        password = (data.get("password") or "").strip()
+        if len(password) < 4:
+            return jsonify({"error": "Password must be at least 4 characters.", "code": "WEAK_PASSWORD"}), 400
+        pin_hash_val, pin_salt_val = hash_pin(password)
+        now = datetime.now(timezone.utc).isoformat()
+        updated = False
+        if is_supabase_enabled():
+            try:
+                r = supabase_service._session.patch(
+                    f"{supabase_service.url}/rest/v1/doctors?id=eq.{user_id}",
+                    headers=supabase_service._headers(),
+                    json={"pin_hash": pin_hash_val, "pin_salt": pin_salt_val, "updated_at": now},
+                    timeout=5,
+                )
+                if r.status_code in (200, 204):
+                    updated = True
+            except Exception as e:
+                logger.warning("Failed updating worker password in Supabase: %s", e)
+        if not database.is_postgres_mode(db_path):
+            try:
+                with database.get_db_connection(db_path) as conn:
+                    conn.execute(
+                        "UPDATE doctors SET pin_hash = ?, pin_salt = ?, updated_at = ? WHERE id = ?;",
+                        (pin_hash_val, pin_salt_val, now, str(user_id)),
+                    )
+                    conn.commit()
+                updated = True
+            except Exception as e:
+                logger.warning("Failed updating worker password in SQLite: %s", e)
+        if not updated:
+            return jsonify({"error": "Could not save password.", "code": "SAVE_FAILED"}), 500
+        return jsonify({"success": True, "has_password": True, "message": "Password saved. You can now sign in with your name & password."}), 200
+
+    @app.route("/api/auth/worker-login", methods=["POST"])
+    @limiter.limit("15/minute")
+    def auth_worker_login():
+        """Field Worker sign-in using their Worker Name (username) and Password."""
+        from backend.services.auth_service import create_access_token, verify_pin, check_account_locked, record_login_attempt
+        data = request.get_json(silent=True) or {}
+        worker_name = (data.get("worker_name") or data.get("username") or data.get("name") or "").strip()
+        password = (data.get("password") or "").strip()
+        if not worker_name or not password:
+            return jsonify({"error": "Worker name and password are required.", "code": "CREDENTIALS_REQUIRED"}), 400
+
+        lock_key = f"wrk:{worker_name.lower()}"
+        is_locked, remaining_sec = check_account_locked(lock_key)
+        if is_locked:
+            return jsonify({
+                "error": "Too many failed attempts. Please try again later.",
+                "code": "ACCOUNT_LOCKED",
+                "remaining_seconds": remaining_sec,
+            }), 403
+
+        candidates = []
+        if is_supabase_enabled():
+            try:
+                import urllib.parse as _up
+                q_name = _up.quote(worker_name)
+                r = supabase_service._session.get(
+                    f"{supabase_service.url}/rest/v1/doctors?community_role=eq.worker&is_active=eq.true&full_name=ilike.{q_name}&select=id,email,full_name,community_id,community_code,pin_hash,pin_salt",
+                    headers=supabase_service._headers(),
+                    timeout=5,
+                )
+                if r.status_code == 200 and isinstance(r.json(), list):
+                    candidates.extend(r.json())
+            except Exception as e:
+                logger.warning("Supabase worker-login lookup error: %s", e)
+
+        if not candidates and not database.is_postgres_mode(db_path):
+            try:
+                with database.get_db_connection(db_path) as conn:
+                    rows = conn.execute(
+                        "SELECT id, email, full_name, community_id, community_code, pin_hash, pin_salt FROM doctors WHERE community_role = 'worker' AND LOWER(full_name) = LOWER(?) AND (is_active = 1 OR is_active IS NULL);",
+                        (worker_name,),
+                    ).fetchall()
+                    candidates.extend([dict(x) for x in rows])
+            except Exception:
+                pass
+
+        matched = None
+        for cand in candidates:
+            if cand.get("pin_hash") and verify_pin(password, cand["pin_hash"], cand.get("pin_salt")):
+                matched = cand
+                break
+
+        if not matched:
+            record_login_attempt(lock_key, success=False)
+            return jsonify({
+                "error": "Invalid worker name or password. If you haven't set a password yet, join with your Camp Code first.",
+                "code": "INVALID_CREDENTIALS",
+            }), 401
+
+        record_login_attempt(lock_key, success=True)
+        worker_id = matched["id"]
+        worker_email = matched.get("email") or f"{worker_id}@worker.camp"
+        resolved_name = matched.get("full_name") or worker_name
+        camp_comm = matched.get("community_id") or "comm_default"
+
+        assigned_camps = database.list_worker_assigned_camps(worker_id, db_path=db_path) or []
+        if not assigned_camps and is_supabase_enabled():
+            assigned_camps = supabase_service.list_worker_assigned_camps(worker_id) or []
+        if assigned_camps and assigned_camps[0].get("community_id"):
+            camp_comm = assigned_camps[0]["community_id"]
+
+        comm = database.get_community_by_id(camp_comm, db_path=db_path) or {
+            "id": camp_comm,
+            "name": (assigned_camps[0].get("name") if assigned_camps else None) or "Screening Camp",
+            "code": matched.get("community_code") or (assigned_camps[0].get("camp_code") if assigned_camps else "") or "",
+        }
+        token = create_access_token(
+            user_id=worker_id,
+            role="worker",
+            org_id=camp_comm,
+            email=worker_email,
+            name=resolved_name,
+            email_verified=True,
+        )
+        return jsonify({
+            "success": True,
+            "token": token,
+            "access_token": token,
+            "token_type": "bearer",
+            "has_password": True,
+            "user": {
+                "id": worker_id,
+                "email": worker_email,
+                "full_name": resolved_name,
+                "role": "worker",
+                "account_type": "user",
+                "has_password": True,
+            },
+            "doctor": {
+                "id": worker_id,
+                "full_name": resolved_name,
+                "community_id": camp_comm,
+                "community_role": "worker",
+                "has_password": True,
+            },
+            "camp": assigned_camps[0] if assigned_camps else None,
+            "community": comm,
+            "assigned_camps": assigned_camps,
         }), 200
 
     @app.route("/api/auth/login", methods=["POST"])

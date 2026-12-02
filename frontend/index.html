@@ -409,29 +409,65 @@
           </button>
         </form>
 
-        <!-- FIELD WORKER JOIN CODE ONLY FORM -->
+        <!-- FIELD WORKER LOGIN (CAMP CODE OR USERNAME & PASSWORD) -->
         <form id="auth-form-worker-code" style="display:none;"
           onsubmit="event.preventDefault(); window.app.workerJoinLogin();">
+          <div style="display:flex;gap:6px;margin-bottom:12px;background:#F1F5F9;padding:4px;border-radius:10px;">
+            <button type="button" id="wmode-btn-code" onclick="window.app.switchWorkerLoginMode('code')"
+              style="flex:1;padding:7px 8px;border:none;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer;background:#fff;color:#0F766E;box-shadow:0 1px 2px rgba(0,0,0,0.06);">
+              Camp Code
+            </button>
+            <button type="button" id="wmode-btn-password" onclick="window.app.switchWorkerLoginMode('password')"
+              style="flex:1;padding:7px 8px;border:none;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer;background:transparent;color:#64748B;">
+              Name &amp; Password
+            </button>
+          </div>
+
           <div class="signin-form-group">
-            <label class="signin-label" for="worker-login-name">Your Name</label>
+            <label class="signin-label" for="worker-login-name">Your Name (Username)</label>
             <div class="signin-input-wrap">
               <svg class="signin-input-icon" viewBox="0 0 24 24">
                 <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
                 <circle cx="12" cy="7" r="4" />
               </svg>
-              <input id="worker-login-name" type="text" placeholder="e.g. Alex" autocomplete="name" />
+              <input id="worker-login-name" type="text" placeholder="e.g. Alex" autocomplete="username" />
             </div>
           </div>
 
-          <div class="signin-form-group">
-            <label class="signin-label" for="worker-login-code">Camp Join Code</label>
-            <div class="signin-input-wrap">
-              <svg class="signin-input-icon" viewBox="0 0 24 24">
-                <path
-                  d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
-              </svg>
-              <input id="worker-login-code" type="text" placeholder="CAMP-XXXXXX" maxlength="11"
-                style="text-transform:uppercase;letter-spacing:2px;font-weight:800;" required />
+          <div id="worker-mode-code-fields">
+            <div class="signin-form-group">
+              <label class="signin-label" for="worker-login-code">Camp Join Code</label>
+              <div class="signin-input-wrap">
+                <svg class="signin-input-icon" viewBox="0 0 24 24">
+                  <path
+                    d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+                </svg>
+                <input id="worker-login-code" type="text" placeholder="CAMP-XXXXXX" maxlength="11"
+                  style="text-transform:uppercase;letter-spacing:2px;font-weight:800;" />
+              </div>
+            </div>
+            <div class="signin-form-group">
+              <label class="signin-label" for="worker-login-new-pass">Create Password <span style="font-weight:500;color:#64748B;">(Optional)</span></label>
+              <div class="signin-input-wrap">
+                <svg class="signin-input-icon" viewBox="0 0 24 24">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                </svg>
+                <input id="worker-login-new-pass" type="password" placeholder="Set a password for next login" autocomplete="new-password" />
+              </div>
+            </div>
+          </div>
+
+          <div id="worker-mode-password-fields" style="display:none;">
+            <div class="signin-form-group">
+              <label class="signin-label" for="worker-login-pass">Password</label>
+              <div class="signin-input-wrap">
+                <svg class="signin-input-icon" viewBox="0 0 24 24">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                </svg>
+                <input id="worker-login-pass" type="password" placeholder="Enter your worker password" autocomplete="current-password" />
+              </div>
             </div>
           </div>
 
@@ -2836,6 +2872,28 @@
           </div>
         </div>
 
+        <!-- Worker Account & Password Card (Worker Only) -->
+        <div class="clinical-card worker-only-section" id="settings-worker-password-card"
+          style="display:none;padding:16px;margin-bottom:12px;border:1.5px solid #CBD5E1;background:#FFFFFF;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <div>
+              <small style="color:#0F766E;text-transform:uppercase;font-size:10.5px;font-weight:700;">Worker Login Password</small>
+              <b id="worker-profile-username" style="font-size:14px;color:var(--ink);display:block;margin-top:2px;">Username: —</b>
+            </div>
+            <span id="worker-profile-pass-status" class="tag" style="background:#FEF3C7;color:#92400E;font-size:10.5px;font-weight:700;">Not Set</span>
+          </div>
+          <p style="font-size:12px;color:var(--mute);margin:0 0 10px;">Create a password for your name so you can log in directly with Name &amp; Password next time without re-entering the Camp Code.</p>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="worker-new-password" type="password" placeholder="Enter new password (min 4 chars)"
+              style="flex:1;font-size:13px;padding:8px 10px;height:38px;border-radius:10px;border:1.5px solid #CBD5E1;" />
+            <button type="button" id="worker-save-password-btn" class="btn"
+              style="width:auto;padding:8px 14px;font-size:12.5px;background:#0F766E;color:#fff;white-space:nowrap;"
+              onclick="window.app.saveWorkerPassword()">
+              Save Password
+            </button>
+          </div>
+        </div>
+
         <!-- Worker Joined Camp Card (Worker Only) -->
         <div class="clinical-card" id="settings-worker-camp-card"
           style="display:none;padding:16px;margin-bottom:12px;border:1.5px solid #99F6E4;background:#F0FDFA;">
@@ -3615,7 +3673,7 @@
   </div>
 
   <!-- Main Application Logic Module (Cache-Busted) -->
-  <script type="module" src="js/app.js?v=20261201_v71"></script>
+  <script type="module" src="js/app.js?v=20261202_v72"></script>
 </body>
 
 </html>

@@ -312,21 +312,58 @@ export function setLoginRole(role) {
   if (wrkErrEl) wrkErrEl.textContent = '';
 }
 
+let currentWorkerLoginMode = 'code';
+
+export function switchWorkerLoginMode(mode) {
+  currentWorkerLoginMode = mode === 'password' ? 'password' : 'code';
+  const isPass = currentWorkerLoginMode === 'password';
+  if ($('worker-mode-code-fields')) $('worker-mode-code-fields').style.display = isPass ? 'none' : 'block';
+  if ($('worker-mode-password-fields')) $('worker-mode-password-fields').style.display = isPass ? 'block' : 'none';
+  if ($('wmode-btn-code')) {
+    $('wmode-btn-code').style.background = isPass ? 'transparent' : '#fff';
+    $('wmode-btn-code').style.color = isPass ? '#64748B' : '#0F766E';
+    $('wmode-btn-code').style.boxShadow = isPass ? 'none' : '0 1px 2px rgba(0,0,0,0.06)';
+  }
+  if ($('wmode-btn-password')) {
+    $('wmode-btn-password').style.background = isPass ? '#fff' : 'transparent';
+    $('wmode-btn-password').style.color = isPass ? '#0F766E' : '#64748B';
+    $('wmode-btn-password').style.boxShadow = isPass ? '0 1px 2px rgba(0,0,0,0.06)' : 'none';
+  }
+  if ($('worker-login-submit-btn')) {
+    $('worker-login-submit-btn').textContent = isPass ? 'Login with Name & Password' : 'Join Camp & Start Scanning';
+  }
+  if ($('worker-login-error')) $('worker-login-error').textContent = '';
+}
+
 export async function workerJoinLogin() {
+  const isPassMode = currentWorkerLoginMode === 'password';
   const code = ($('worker-login-code')?.value || '').trim().toUpperCase();
-  const workerName = ($('worker-login-name')?.value || '').trim() || 'Field Worker';
+  const workerName = ($('worker-login-name')?.value || '').trim();
+  const newPass = ($('worker-login-new-pass')?.value || '').trim();
+  const loginPass = ($('worker-login-pass')?.value || '').trim();
   const errEl = $('worker-login-error');
   const submitBtn = $('worker-login-submit-btn');
 
-  if (!code) {
-    if (errEl) errEl.textContent = 'Please enter the Camp Join Code (e.g. CAMP-XXXXXX).';
-    return;
+  if (isPassMode) {
+    if (!workerName || !loginPass) {
+      if (errEl) errEl.textContent = 'Please enter your Name and Password.';
+      return;
+    }
+  } else {
+    if (!code) {
+      if (errEl) errEl.textContent = 'Please enter the Camp Join Code (e.g. CAMP-XXXXXX).';
+      return;
+    }
+    if (newPass && newPass.length < 4) {
+      if (errEl) errEl.textContent = 'Password must be at least 4 characters.';
+      return;
+    }
   }
   if (errEl) errEl.textContent = '';
 
   if (submitBtn) {
     submitBtn.disabled = true;
-    submitBtn.textContent = 'Joining Camp...';
+    submitBtn.textContent = isPassMode ? 'Signing In...' : 'Joining Camp...';
   }
 
   localStorage.removeItem('auth_token');
@@ -334,10 +371,12 @@ export async function workerJoinLogin() {
   localStorage.removeItem('refresh_token');
 
   try {
-    const res = await api.workerJoin(code, workerName);
+    const res = isPassMode
+      ? await api.workerPasswordLogin(workerName, loginPass)
+      : await api.workerJoin(code, workerName || 'Field Worker', newPass);
     const token = res?.token || res?.access_token;
     if (!res || !token || res.success === false) {
-      throw new Error(res?.error || 'Could not join camp with that code.');
+      throw new Error(res?.error || (isPassMode ? 'Invalid name or password.' : 'Could not join camp with that code.'));
     }
 
     localStorage.setItem('auth_token', token);
@@ -345,7 +384,7 @@ export async function workerJoinLogin() {
     state.doctorProfile = res.doctor || null;
     state.role = 'user';
     state.userRole = 'worker';
-    state.doctorName = res.user?.full_name || workerName;
+    state.doctorName = res.user?.full_name || workerName || 'Field Worker';
     if (Array.isArray(res.assigned_camps) && res.assigned_camps.length > 0) {
       state.camps = res.assigned_camps;
     } else if (res.camp) {
@@ -358,6 +397,7 @@ export async function workerJoinLogin() {
     localStorage.setItem('clinic_community_role', 'worker');
     localStorage.setItem('clinic_doctor_name', state.doctorName);
     localStorage.setItem('clinic_doctor_email', res.user?.email || '');
+    localStorage.setItem('clinic_worker_has_password', res.has_password ? '1' : '0');
     if (res.community?.id) localStorage.setItem('clinic_community_id', res.community.id);
     if (res.community?.name || res.camp?.name) {
       localStorage.setItem('clinic_community_name', res.camp?.name || res.community?.name || 'Camp');
@@ -368,16 +408,49 @@ export async function workerJoinLogin() {
 
     updateDoctorDisplays();
     go('home');
-    toast(`Joined ${res.camp?.name || 'camp'} as ${state.doctorName}`);
+    if (isPassMode) {
+      toast(`Welcome back, ${state.doctorName}`);
+    } else if (!res.has_password) {
+      toast(`Joined ${res.camp?.name || 'camp'}! Tip: set a password in Profile for quick login next time.`);
+    } else {
+      toast(`Joined ${res.camp?.name || 'camp'} as ${state.doctorName}`);
+    }
   } catch (e) {
-    const msg = e?.data?.error || e?.message || 'Invalid Camp Join Code.';
+    const msg = e?.data?.error || e?.message || (isPassMode ? 'Invalid name or password.' : 'Invalid Camp Join Code.');
     if (errEl) errEl.textContent = msg;
     toast(msg, true);
   } finally {
     if (submitBtn) {
       submitBtn.disabled = false;
-      submitBtn.textContent = 'Join Camp & Start Scanning';
+      submitBtn.textContent = isPassMode ? 'Login with Name & Password' : 'Join Camp & Start Scanning';
     }
+  }
+}
+
+export async function saveWorkerPassword() {
+  const input = $('worker-new-password');
+  const btn = $('worker-save-password-btn');
+  const pass = (input?.value || '').trim();
+  if (pass.length < 4) {
+    toast('Password must be at least 4 characters.', true);
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  try {
+    const res = await api.workerSetPassword(pass);
+    if (!res || !res.success) throw new Error(res?.error || 'Could not save password.');
+    localStorage.setItem('clinic_worker_has_password', '1');
+    if (input) input.value = '';
+    if ($('worker-profile-pass-status')) {
+      $('worker-profile-pass-status').textContent = 'Password Set ✓';
+      $('worker-profile-pass-status').style.background = '#ECFDF5';
+      $('worker-profile-pass-status').style.color = '#065F46';
+    }
+    toast('Password saved! You can now log in using Name & Password.');
+  } catch (err) {
+    toast(err?.data?.error || err?.message || 'Failed to save password.', true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Save Password'; }
   }
 }
 
@@ -1976,6 +2049,21 @@ export function applyRoleBasedUI() {
   document.querySelectorAll('.admin-only-section, #settings-admin-billing, #settings-admin-community').forEach(el => {
     el.style.display = isAdmin ? '' : 'none';
   });
+
+  // Worker-only profile sections (e.g. Worker Password setup)
+  document.querySelectorAll('.worker-only-section').forEach(el => {
+    el.style.display = isWorker ? 'block' : 'none';
+  });
+  if (isWorker) {
+    const uname = state.doctorName || localStorage.getItem('clinic_doctor_name') || 'Field Worker';
+    if ($('worker-profile-username')) $('worker-profile-username').textContent = `Username: ${uname}`;
+    const hasPw = state.user?.has_password || state.doctorProfile?.has_password || localStorage.getItem('clinic_worker_has_password') === '1';
+    if ($('worker-profile-pass-status')) {
+      $('worker-profile-pass-status').textContent = hasPw ? 'Password Set ✓' : 'Not Set';
+      $('worker-profile-pass-status').style.background = hasPw ? '#ECFDF5' : '#FEF3C7';
+      $('worker-profile-pass-status').style.color = hasPw ? '#065F46' : '#92400E';
+    }
+  }
 }
 
 function renderCampsList() {
@@ -8345,6 +8433,8 @@ window.app = {
   openRecord: openReview,
   toggleReviewDocs,
   switchReviewTab,
+  switchWorkerLoginMode,
+  saveWorkerPassword,
   initSignaturePad,
   clearSignature,
   approveAndSaveRecord,

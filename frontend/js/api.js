@@ -232,11 +232,29 @@ export const api = {
     });
   },
 
-  async workerJoin(campCode, workerName = '') {
+  async workerJoin(campCode, workerName = '', password = '') {
+    const payload = { camp_code: campCode, worker_name: workerName };
+    if (password) payload.password = password;
     return request('/api/auth/worker-join', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ camp_code: campCode, worker_name: workerName })
+      body: JSON.stringify(payload)
+    });
+  },
+
+  async workerPasswordLogin(workerName, password) {
+    return request('/api/auth/worker-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ worker_name: workerName, password })
+    });
+  },
+
+  async workerSetPassword(password) {
+    return request('/api/auth/worker-set-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password })
     });
   },
 
