@@ -1626,7 +1626,10 @@ def extract(
 
     # Step 1: Duplicate image fingerprint check (24-hour cache reuse)
     img_hash = database.compute_scan_hash(student_form_bytes, health_assessment_bytes)
-    cached = database.get_recent_scan_by_hash(img_hash, org_id=org_id, max_hours=24, db_path=target_db)
+    pg_mode = database.is_postgres_mode(target_db)
+    cached = None
+    if not pg_mode:
+        cached = database.get_recent_scan_by_hash(img_hash, org_id=org_id, max_hours=24, db_path=target_db)
     if cached:
         logger.info("Identical images scanned within 24h; returning cached extraction without calling AI")
         cached["cached"] = True
@@ -1636,24 +1639,34 @@ def extract(
 
     # Step 2: Check free re-scan within 24 hours (limited to 3 free re-scans per record in 24 hours)
     is_free_rescan = False
-    pg_mode = database.is_postgres_mode(target_db)
     pg_billing_org = org_id
-    if pg_mode and not is_free_rescan:
+    pg_billing_active = False
+    if pg_mode and pg_billing_active and not is_free_rescan:
         from backend.services.postgres_service import postgres_service
-        mapped_org = postgres_service.resolve_billing_org(org_id)
-        if not mapped_org:
-            return {
-                "success": False,
-                "error": "Community is not mapped to a billing organization.",
-                "code": "BILLING_ORG_UNMAPPED",
-                "http_status": 403,
-            }
-        pg_billing_org = mapped_org
+        try:
+            r_bill_tbl = postgres_service._session.get(
+                f"{postgres_service.supabase_url}/rest/v1/community_billing_orgs?community_id=eq.{org_id}&select=org_id&limit=1",
+                headers=postgres_service._headers(),
+                timeout=5,
+            )
+            if r_bill_tbl.status_code == 200:
+                pg_billing_active = True
+                if r_bill_tbl.json():
+                    pg_billing_org = r_bill_tbl.json()[0].get("org_id") or org_id
+                else:
+                    return {
+                        "success": False,
+                        "error": "Community is not mapped to a billing organization.",
+                        "code": "BILLING_ORG_UNMAPPED",
+                        "http_status": 403,
+                    }
+        except Exception as bill_err:
+            logger.debug("PG billing check skipped (table unavailable): %s", bill_err)
 
     # Phase 3.1: Block blind rescan when record already has an unresolved uncertain/held extraction
-    if record_id and database.has_held_reservation(
+    if record_id and not pg_mode and database.has_held_reservation(
         record_id=record_id,
-        org_id=pg_billing_org if pg_mode else org_id,
+        org_id=org_id,
         db_path=target_db,
     ):
         return {
@@ -1663,7 +1676,7 @@ def extract(
             "http_status": 409,
         }
 
-    if record_id and database.is_recent_record_rescan(record_id, max_hours=24, db_path=target_db):
+    if record_id and not pg_mode and database.is_recent_record_rescan(record_id, max_hours=24, db_path=target_db):
         rescan_cnt = database.get_record_rescan_count(record_id, max_hours=24, db_path=target_db)
         if rescan_cnt < 3:
             is_free_rescan = True
@@ -1681,7 +1694,7 @@ def extract(
     pg_lease_token = None
     pg_attempt_id = f"att_{request_id or os.urandom(4).hex()}"
 
-    if pg_mode and not is_free_rescan:
+    if pg_mode and pg_billing_active and not is_free_rescan:
         from backend.services.postgres_service import postgres_service
         pg_res = postgres_service.reserve_paper(
             community_id=org_id,
@@ -1707,7 +1720,7 @@ def extract(
         has_reserved_paper = True
     else:
         has_reserved_paper = False
-        if not is_free_rescan:
+        if not pg_mode and not is_free_rescan:
             reserved, res_code, papers_left = database.reserve_paper(org_id=org_id, record_id=record_id, db_path=target_db)
             if not reserved:
                 if res_code == "ai_paused":
@@ -1871,7 +1884,7 @@ def extract(
             )
         elif outcome == "definite_failure":
             _safe_release_paper("definite_failure")
-        elif outcome == "uncertain":
+        elif outcome == "uncertain" and not pg_mode:
             database.log_usage_ledger(
                 org_id=org_id,
                 record_id=record_id or request_id or f"hold_{os.urandom(4).hex()}",
@@ -1917,7 +1930,7 @@ def extract(
             notes=f"template:{authoritative_primary_tid}",
             result_json=extraction_res.get("data") or {},
         )
-    else:
+    elif not pg_mode:
         for call_info in calls:
             if call_info:
                 action = "escalation_call" if call_info.get("model") == service.fallback_model else "extract_call"
@@ -2034,7 +2047,7 @@ def extract(
     extraction_res["http_status"] = 200
 
     # Cache scan hash for 24-hour duplicate suppression
-    if record_id:
+    if record_id and not pg_mode:
         database.save_scan_hash(img_hash, record_id, org_id, extraction_res, db_path=target_db)
 
     return extraction_res
