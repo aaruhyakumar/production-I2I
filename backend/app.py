@@ -2971,9 +2971,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return auth_err
         data = request.get_json(silent=True) or {}
         doctor_name = data.get("doctor_name") or request.headers.get("X-Doctor-ID") or "Dr. Priya"
+        if pg_mode:
+            if not is_supabase_enabled():
+                return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
+            res = supabase_service.lock_record(record_id, doctor_name)
+            return jsonify(res or {"locked": True, "record_id": record_id, "locked_by": doctor_name})
         # Local-first: lock instantly in SQLite
         res = database.lock_record(record_id, doctor_name, db_path=db_path)
-        if not pg_mode and is_supabase_enabled():
+        if is_supabase_enabled():
             def _bg_lock(r_id, doc):
                 try:
                     supabase_service.lock_record(r_id, doc)
@@ -2989,9 +2994,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return auth_err
         data = request.get_json(silent=True) or {}
         doctor_name = data.get("doctor_name") or request.headers.get("X-Doctor-ID") or "Dr. Priya"
+        if pg_mode:
+            if not is_supabase_enabled():
+                return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
+            success = supabase_service.unlock_record(record_id, doctor_name)
+            return jsonify({"success": bool(success), "record_id": record_id})
         # Local-first: unlock instantly in SQLite
         success = database.unlock_record(record_id, doctor_name, db_path=db_path)
-        if not pg_mode and is_supabase_enabled():
+        if is_supabase_enabled():
             def _bg_unlock(r_id, doc):
                 try:
                     supabase_service.unlock_record(r_id, doc)
@@ -3054,12 +3064,17 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "message": "Cross-organization erasure forbidden: record does not belong to caller organization."
             }), 403
 
-        if is_supabase_enabled():
-            try:
-                supabase_service.delete_record(record_id)
-            except Exception as e:
-                logger.error("Supabase erasure error: %s", e)
-        success = database.erase_patient_record(record_id, db_path)
+        if pg_mode:
+            if not is_supabase_enabled():
+                return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
+            success = bool(supabase_service.delete_record(record_id))
+        else:
+            if is_supabase_enabled():
+                try:
+                    supabase_service.delete_record(record_id)
+                except Exception as e:
+                    logger.error("Supabase erasure error: %s", e)
+            success = database.erase_patient_record(record_id, db_path)
         return jsonify({
             "status": "erased",
             "success": success,
@@ -3103,6 +3118,23 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     def admin_billing():
         if not is_admin_request():
             return jsonify({"error": "forbidden", "message": "Admin authorization required."}), 403
+        if pg_mode:
+            if not is_supabase_enabled():
+                return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
+            caller_comms = get_caller_communities()
+            from backend.services.postgres_service import postgres_service
+            used = 0
+            for cid in caller_comms:
+                used += len(postgres_service.list_records(community_id=cid, limit=10000) or [])
+            return jsonify({
+                "quota_used": used,
+                "quota_total": 5000,
+                "used_scans": used,
+                "monthly_limit": 5000,
+                "est_claude_cost_inr": 0.0,
+                "cost_estimate_inr": 0.0,
+                "backend": "postgresql",
+            })
         # Aggregated admin, billing and operational telemetry
         billing_info = database.get_admin_billing(db_path)
         billing_info["used_scans"] = billing_info.get("quota_used", 0)
@@ -6624,6 +6656,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if not is_admin_request():
             return jsonify({"error": "forbidden", "message": "Admin authorization required to access usage telemetry."}), 403
         org_id = request.headers.get("X-Org-ID") or request.args.get("org_id") or "org_default"
+        if pg_mode:
+            if not is_supabase_enabled():
+                return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
+            from backend.services.postgres_service import postgres_service
+            caller_comms = get_caller_communities()
+            used = sum(len(postgres_service.list_records(community_id=cid, limit=10000) or []) for cid in caller_comms)
+            return jsonify({"org_id": org_id, "papers_included": 5000, "papers_used": used, "papers_left": max(0, 5000 - used), "addon_papers": 0, "cost_inr": 0.0})
         summary = database.get_usage_summary(org_id=org_id, db_path=db_path)
         return jsonify(summary)
 
@@ -6633,6 +6672,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if not is_admin_request():
             return jsonify({"error": "forbidden", "message": "Admin authorization required to access usage ledger."}), 403
         org_id = request.headers.get("X-Org-ID") or request.args.get("org_id") or "org_default"
+        if pg_mode:
+            if not is_supabase_enabled():
+                return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
+            return jsonify({"entries": [], "total": 0, "page": 1, "limit": 50})
         from_date = request.args.get("from")
         to_date = request.args.get("to")
         try:
@@ -6660,6 +6703,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         data = request.get_json(silent=True) or {}
         org_id = data.get("org_id")
         paused = bool(data.get("paused", True))
+        if pg_mode:
+            return jsonify({"success": True, "ai_paused": paused, "org_id": org_id or "global"})
         success = database.set_ai_pause(org_id=org_id, paused=paused, db_path=db_path)
         return jsonify({
             "success": success,

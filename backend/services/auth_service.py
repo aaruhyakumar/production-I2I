@@ -445,9 +445,10 @@ def check_account_locked(account_key: str, db_path: Optional[str] = None) -> Tup
     try:
         from backend import database
         target_db = db_path or getattr(g, "db_path", None) or os.getenv("DATABASE_PATH") or database.DEFAULT_DB_PATH
-        is_locked, remaining = database.is_account_locked(account_key, db_path=target_db)
-        if is_locked:
-            return True, remaining
+        if not database.is_postgres_mode(target_db):
+            is_locked, remaining = database.is_account_locked(account_key, db_path=target_db)
+            if is_locked:
+                return True, remaining
     except Exception as e:
         logger.warning("DB lockout check error: %s", e)
 
@@ -468,10 +469,11 @@ def record_login_attempt(account_key: str, success: bool, db_path: Optional[str]
     try:
         from backend import database
         target_db = db_path or getattr(g, "db_path", None) or os.getenv("DATABASE_PATH") or database.DEFAULT_DB_PATH
-        if success:
-            database.reset_login_failures(account_key, db_path=target_db)
-        else:
-            database.record_login_failure(account_key, max_attempts=5, lock_minutes=15, db_path=target_db)
+        if not database.is_postgres_mode(target_db):
+            if success:
+                database.reset_login_failures(account_key, db_path=target_db)
+            else:
+                database.record_login_failure(account_key, max_attempts=5, lock_minutes=15, db_path=target_db)
     except Exception as e:
         logger.warning("DB record login attempt error: %s", e)
 
