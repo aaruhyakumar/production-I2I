@@ -72,6 +72,11 @@ async function request(path, options = {}) {
           }
         }
       }
+      if (res.status === 503 && data && data.code === 'SUPABASE_UNAVAILABLE') {
+        if (window.app && typeof window.app.toast === 'function') {
+          window.app.toast(data.error || 'Supabase Cloud is currently unavailable.', true);
+        }
+      }
       const errMsg = (data && data.error) ? data.error : `Request failed (${res.status})`;
       const errorObj = new Error(errMsg);
       errorObj.status = res.status;

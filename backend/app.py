@@ -281,6 +281,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if getattr(request, "endpoint", "__unknown__") in (None, "static"):
             return jsonify({"error": "not_found", "message": "Endpoint not found."}), 404
 
+        if (
+            database.is_postgres_mode(db_path)
+            and not is_supabase_enabled()
+            and path not in ("/api/health", "/api/status", "/api/config/quality", "/api/config/realtime")
+        ):
+            return jsonify({
+                "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                "code": "SUPABASE_UNAVAILABLE"
+            }), 503
+
         from flask import g
         g.current_user = None
         g.user_id = None
@@ -3384,6 +3394,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         inv = None
         if is_supabase_enabled():
             inv = supabase_service.get_invitation_by_id_or_code(invite_id)
+        elif database.is_postgres_mode(db_path):
+            return jsonify({
+                "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                "code": "SUPABASE_UNAVAILABLE"
+            }), 503
         else:
             with database.get_db_connection(db_path) as conn:
                 cur = conn.cursor()
@@ -4378,6 +4393,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
             return _map_invitation_rpc_error(res)
 
+        if database.is_postgres_mode(db_path):
+            return jsonify({
+                "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                "code": "SUPABASE_UNAVAILABLE"
+            }), 503
+
         # Offline / local SQLite fallback
         with database.get_db_connection(db_path) as conn:
             row = conn.cursor().execute(
@@ -4780,7 +4801,72 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if not doctor_id:
             return jsonify({"error": "bad_request", "message": "doctor_id is required."}), 400
 
-        # Resolve the target membership and its actual community from the database
+        if database.is_postgres_mode(db_path) or is_supabase_enabled():
+            if not is_supabase_enabled():
+                return jsonify({
+                    "error": "Supabase Cloud is currently unavailable. Please check your connection and try again.",
+                    "code": "SUPABASE_UNAVAILABLE"
+                }), 503
+
+            import urllib.parse as _up
+            q_doc = _up.quote(str(doctor_id), safe="")
+            r_doc = supabase_service._session.get(
+                f"{supabase_service.url}/rest/v1/doctors?or=(id.eq.{q_doc},auth_id.eq.{q_doc})&select=id,auth_id,email,full_name,community_id,community_role,is_active&limit=1",
+                headers=supabase_service._headers(),
+                timeout=5,
+            )
+            target_doc = r_doc.json()[0] if (r_doc.status_code == 200 and r_doc.json()) else None
+            target_comm_id = (target_doc or {}).get("community_id") or data.get("community_id")
+            if not target_doc and not target_comm_id:
+                return jsonify({"error": "not_found", "message": "Target community membership not found."}), 404
+
+            client_comm_id = data.get("community_id")
+            if client_comm_id and target_comm_id and str(client_comm_id).strip() != str(target_comm_id).strip():
+                return jsonify({"error": "forbidden", "message": "Target member does not belong to the specified community."}), 403
+            if not check_community_access(target_comm_id):
+                return jsonify({"error": "forbidden", "message": "Access denied: cannot manage members of another community."}), 403
+
+            caller_role = get_caller_community_role(target_comm_id)
+            if caller_role not in ("admin", "community_admin", "lead_doctor", "owner"):
+                return jsonify({"error": "forbidden", "message": "Community Admin authorization required to revoke members."}), 403
+
+            target_role = str((target_doc or {}).get("community_role") or "").strip().lower()
+            target_uid = str((target_doc or {}).get("id") or doctor_id)
+            if target_role in ("admin", "community_admin", "lead_doctor", "owner"):
+                r_adm = supabase_service._session.get(
+                    f"{supabase_service.url}/rest/v1/community_memberships?community_id=eq.{target_comm_id}&role_id=eq.community_admin&status=eq.active&select=user_id",
+                    headers=supabase_service._headers(),
+                    timeout=5,
+                )
+                admins = [a for a in (r_adm.json() if r_adm.status_code == 200 else []) if str(a.get("user_id")) != target_uid]
+                if not admins:
+                    return jsonify({
+                        "error": "cannot_revoke_last_admin",
+                        "message": "Cannot revoke the last administrator of the community. Please assign another administrator first."
+                    }), 400
+
+            now_rv = datetime.now(timezone.utc).isoformat()
+            supabase_service._session.patch(
+                f"{supabase_service.url}/rest/v1/community_memberships?community_id=eq.{target_comm_id}&user_id=eq.{_up.quote(target_uid, safe='')}",
+                headers=supabase_service._headers(),
+                json={"status": "revoked", "updated_at": now_rv},
+                timeout=5,
+            )
+            supabase_service._session.patch(
+                f"{supabase_service.url}/rest/v1/doctors?id=eq.{_up.quote(target_uid, safe='')}",
+                headers=supabase_service._headers(),
+                json={"is_active": False, "updated_at": now_rv},
+                timeout=5,
+            )
+            supabase_service._session.delete(
+                f"{supabase_service.url}/rest/v1/camp_members?user_id=eq.{_up.quote(target_uid, safe='')}",
+                headers=supabase_service._headers(),
+                timeout=5,
+            )
+            supabase_service.invalidate_membership_cache(target_uid)
+            return jsonify({"success": True})
+
+        # Resolve the target membership and its actual community from the database (SQLite fallback)
         with database.get_db_connection(db_path) as conn:
             cur = conn.cursor()
             cur.execute(

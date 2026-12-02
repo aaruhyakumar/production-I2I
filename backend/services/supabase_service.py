@@ -1232,6 +1232,7 @@ class SupabaseService:
             return None
         self.invalidate_read_cache()
         now = datetime.now(timezone.utc).isoformat()
+        safe_reviewer = reviewer if (reviewer and (_is_uuid(str(reviewer)) or str(reviewer).startswith("wrk_"))) else None
         payload = {
             "person_name": update_data.get("person_name", "").strip() or "Unnamed Patient",
             "age": int(re.search(r"\d+", str(update_data.get("age"))).group(0)) if (update_data.get("age") is not None and str(update_data.get("age")).strip() and re.search(r"\d+", str(update_data.get("age")))) else None,
@@ -1245,7 +1246,7 @@ class SupabaseService:
             "uncertain_fields": _to_json_str(update_data.get("uncertain_fields"), "[]"),
             "extraction_notes": update_data.get("extraction_notes"),
             "reviewer_notes": update_data.get("reviewer_notes"),
-            "reviewed_by": reviewer,
+            "reviewed_by": safe_reviewer,
             "reviewed_at": now,
             "status": "reviewed",
             "updated_at": now
