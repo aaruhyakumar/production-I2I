@@ -463,7 +463,18 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 pass
             if (not user_role or user_role in ("authenticated", "anon", "")) and (database.is_postgres_mode() or is_supabase_enabled()):
                 try:
-                    if database.is_postgres_mode():
+                    if is_supabase_enabled():
+                        mems = supabase_service.get_user_community_memberships(str(g.user_id), active_only=True)
+                        active_roles = {
+                            str(m.get("role") or m.get("role_id") or "").strip().lower()
+                            for m in (mems or [])
+                            if str(m.get("status", "")).strip().lower() == "active"
+                        }
+                        if "community_admin" in active_roles:
+                            user_role = "community_admin"
+                        elif "worker" in active_roles:
+                            user_role = "worker"
+                    if (not user_role or user_role in ("authenticated", "anon", "")) and database.is_postgres_mode():
                         from backend.services.postgres_service import postgres_service
                         doc = postgres_service.get_doctor_profile(str(g.user_id))
                         if doc and doc.get("is_active", True) and doc.get("community_role"):
@@ -472,14 +483,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                                 user_role = "community_admin"
                             elif r == "worker":
                                 user_role = "worker"
-                    if (not user_role or user_role in ("authenticated", "anon", "")) and is_supabase_enabled():
-                        mems = supabase_service.get_user_community_memberships(str(g.user_id), active_only=True)
-                        for m in mems or []:
-                            if str(m.get("status", "")).strip().lower() == "active":
-                                r = str(m.get("role") or m.get("role_id") or "").strip().lower()
-                                if r in ("community_admin", "worker"):
-                                    user_role = r
-                                    break
                 except Exception:
                     user_role = None
             if not user_role or user_role in ("authenticated", "anon", ""):
