@@ -162,3 +162,30 @@ def test_review_endpoint_unlocks_via_postgres_without_sqlite(monkeypatch, tmp_pa
     assert res.status_code == 200
     assert res.get_json()["status"] == "reviewed"
     assert len(unlock_calls) == 1
+
+
+def test_export_ticket_and_analytics_pdf_export_work_under_backend_package(monkeypatch):
+    """Ensure /api/export/ticket and /api/analytics/export?format=pdf&ticket=... import auth_service cleanly."""
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    from backend.services import postgres_service as pg_mod
+
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
+    app = app_module.create_app(database_backend="postgresql")
+    app.config["TESTING"] = True
+    app.config["SUPABASE_ENABLED"] = True
+    client = app.test_client()
+
+    tok_adm = create_access_token(user_id="u_adm_exp", role="community_admin", org_id="comm_exp", email="adm@exp.org")
+    monkeypatch.setattr(pg_mod.postgres_service, "get_doctor_by_email_or_auth", lambda ident: {"id": ident, "community_id": "comm_exp", "community_role": "community_admin"})
+    monkeypatch.setattr(pg_mod.postgres_service, "get_camp_analytics", lambda camp_id=None, community_ids=None: {"total_patients": 2, "reviewed": 2, "needs_review": 0, "failed": 0})
+    monkeypatch.setattr(app.supabase_service, "get_user_communities", lambda uid: [{"community_id": "comm_exp", "role": "community_admin", "status": "active"}])
+
+    r_ticket = client.post("/api/export/ticket", headers={"Authorization": f"Bearer {tok_adm}"})
+    assert r_ticket.status_code == 200
+    ticket = r_ticket.get_json()["ticket"]
+
+    r_pdf = client.get(f"/api/analytics/export?format=pdf&ticket={ticket}")
+    assert r_pdf.status_code == 200
+    assert r_pdf.content_type == "application/pdf"
+    assert r_pdf.data.startswith(b"%PDF-")

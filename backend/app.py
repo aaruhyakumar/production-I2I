@@ -393,7 +393,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if (path.startswith("/api/export") or path == "/api/analytics/export" or (path.startswith("/api/camps/") and path.endswith("/export"))) and request.args.get("ticket"):
             try:
                 import jwt as pyjwt
-                from services.auth_service import get_jwt_secret
+                try:
+                    from backend.services.auth_service import get_jwt_secret
+                except ImportError:
+                    from services.auth_service import get_jwt_secret
                 ticket = request.args.get("ticket")
                 sec = get_jwt_secret()
                 t_claims = pyjwt.decode(ticket, sec, algorithms=["HS256"], options={"verify_exp": True})
@@ -6866,7 +6869,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     def create_export_ticket():
         from flask import g
         import jwt as pyjwt
-        from services.auth_service import get_jwt_secret
+        try:
+            from backend.services.auth_service import get_jwt_secret
+        except ImportError:
+            from services.auth_service import get_jwt_secret
         if getattr(g, "user_role", None) != "community_admin":
             return jsonify({"error": "forbidden", "message": "Only community administrators are permitted to export records."}), 403
         sec = get_jwt_secret()

@@ -8194,7 +8194,10 @@ export async function downloadAnalyticsReport() {
   const btn = $('analytics-download-btn');
   const select = $('analytics-camp-select');
   const campId = select ? select.value : (state.analyticsCampId || '');
-  const token = localStorage.getItem('auth_token');
+  let token = (localStorage.getItem('auth_token') || localStorage.getItem('supabase_access_token') || '').trim();
+  if (!token && typeof api !== 'undefined' && typeof api.refreshAuthSession === 'function') {
+    token = (await api.refreshAuthSession()) || '';
+  }
   if (!token) {
     toast('Please sign in to export analytics.', true);
     return;
@@ -8204,6 +8207,25 @@ export async function downloadAnalyticsReport() {
     btn.disabled = true;
     btn.textContent = 'Exporting…';
   }
+  const fetchExportTicket = async () => {
+    let tRes = await fetch('/api/export/ticket', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token.trim()}` }
+    });
+    if (tRes.status === 401 && typeof api !== 'undefined' && typeof api.refreshAuthSession === 'function') {
+      const refreshed = await api.refreshAuthSession();
+      if (refreshed) {
+        token = refreshed.trim();
+        tRes = await fetch('/api/export/ticket', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      }
+    }
+    if (!tRes.ok) return '';
+    const tData = await tRes.json();
+    return (tData && tData.ticket) ? `&ticket=${encodeURIComponent(tData.ticket)}` : '';
+  };
   try {
     const qs = campId ? `?format=pdf&camp_id=${encodeURIComponent(campId)}` : '?format=pdf';
     const relUrl = `/api/analytics/export${qs}`;
@@ -8213,14 +8235,7 @@ export async function downloadAnalyticsReport() {
     if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
       let ticketParam = '';
       try {
-        const tRes = await fetch('/api/export/ticket', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token.trim()}` }
-        });
-        if (tRes.ok) {
-          const tData = await tRes.json();
-          if (tData && tData.ticket) ticketParam = `&ticket=${encodeURIComponent(tData.ticket)}`;
-        }
+        ticketParam = await fetchExportTicket();
       } catch {}
       if (!ticketParam) {
         toast('Could not authorize mobile export ticket. Please try again.', true);
@@ -8236,14 +8251,7 @@ export async function downloadAnalyticsReport() {
     } else if (isMobile) {
       let ticketParam = '';
       try {
-        const tRes = await fetch('/api/export/ticket', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token.trim()}` }
-        });
-        if (tRes.ok) {
-          const tData = await tRes.json();
-          if (tData && tData.ticket) ticketParam = `&ticket=${encodeURIComponent(tData.ticket)}`;
-        }
+        ticketParam = await fetchExportTicket();
       } catch {}
       if (!ticketParam) {
         toast('Could not authorize mobile export ticket. Please try again.', true);
@@ -8258,9 +8266,18 @@ export async function downloadAnalyticsReport() {
       setTimeout(() => a.remove(), 1000);
       toast('Downloading Clinical Analytics PDF…');
     } else {
-      const res = await fetch(relUrl, {
+      let res = await fetch(relUrl, {
         headers: { Authorization: `Bearer ${token.trim()}` }
       });
+      if (res.status === 401 && typeof api !== 'undefined' && typeof api.refreshAuthSession === 'function') {
+        const refreshed = await api.refreshAuthSession();
+        if (refreshed) {
+          token = refreshed.trim();
+          res = await fetch(relUrl, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+        }
+      }
       if (!res.ok) {
         throw new Error(`Export failed (${res.status})`);
       }

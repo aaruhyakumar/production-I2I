@@ -458,6 +458,14 @@ export default function App() {
               u === 'about:blank'
             );
           }}
+          onFileDownload={({ nativeEvent }) => {
+            const dlUrl = nativeEvent && nativeEvent.downloadUrl;
+            if (dlUrl && isTrustedDownloadUrl(dlUrl)) {
+              Linking.openURL(dlUrl).catch((err) => {
+                console.warn('WebView onFileDownload failed:', err);
+              });
+            }
+          }}
           geolocationEnabled={false}
           setBuiltInZoomControls={false}
           setDisplayZoomControls={false}
